@@ -38,12 +38,13 @@ const cli = path.join(root, 'bin', 'frakio-work-service.mjs');
 const env = { ...process.env, FRAKIO_WORK_HOME: home, FRAKIO_WORK_ADMIN_PASSWORD: password, PORT: String(port) };
 
 async function removeTemporaryPackage() {
+  const retryableCodes = new Set(['EBUSY', 'ENOTEMPTY', 'EPERM']);
   for (let attempt = 1; attempt <= 5; attempt += 1) {
     try {
       await rm(temporary, { recursive: true, force: true });
       return;
     } catch (error) {
-      if (error?.code !== 'EBUSY' || attempt === 5) throw error;
+      if (!retryableCodes.has(error?.code) || attempt === 5) throw error;
       await new Promise((resolve) => setTimeout(resolve, attempt * 250));
     }
   }
