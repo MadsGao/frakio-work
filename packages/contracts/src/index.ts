@@ -86,6 +86,8 @@ export type AgentDefaultRunSettings = {
   speedMode?: string;
 };
 
+export type ThreadKind = 'workspace' | 'home' | 'colleague-group' | 'exchange';
+
 export type ThreadAgentHarnessBinding = {
   agentId: string;
   harnessId: HarnessId;
@@ -100,7 +102,501 @@ export type AgentOwnership = {
   runtimeProfile: 'hermes' | 'none';
 };
 
-export type MemoryScope = 'user' | 'agent' | 'vault' | 'thread';
+export type CompanyStatus = 'setup_required' | 'ready' | 'paused';
+export type CompanyRoleSlug = 'chief_assistant' | 'ceo' | 'recruiting_lead' | (string & {});
+export type EmploymentStatus = 'active' | 'archived';
+export type EmployeePresence = 'available' | 'working' | 'waiting_approval' | 'stopping' | 'waiting_config' | 'paused' | 'offline' | 'archived';
+export type EmployeeWorkDimension = 'analysis' | 'creativity' | 'execution' | 'risk' | 'collaboration' | 'learning';
+
+export type EmployeeAvatarConfig = {
+  skinTone: string;
+  hairColor: string;
+  hairStyle: 'short' | 'wave' | 'crop' | 'bob';
+  accessory: 'none' | 'glasses' | 'headset';
+  background: string;
+};
+
+export type EmployeeProfile = Record<string, unknown> & {
+  color?: string;
+  avatarUrl?: string;
+  soul?: string;
+  scope?: string;
+  model?: string;
+  identity: { genderPresentation: '' | 'female' | 'male' | 'neutral'; ageBand: '' | '20s' | '30s' | '40s' | '50s_plus'; personality: string };
+  workDimensions: Record<EmployeeWorkDimension, number>;
+  companyFamiliarity: number;
+  verifiedPerformance: number;
+  capacity: number;
+  presenceOverride: 'auto' | 'paused' | 'offline';
+  avatarConfig: EmployeeAvatarConfig;
+  cv?: { version: number; entries: Array<{ id: string; projectId: string; title: string; summary: string; outcome: string; evidence: Array<Record<string, unknown>>; verifierEmployeeId: string; publishedAt: string }> };
+};
+
+export type CompanyPolicy = {
+  instructionPrecedence: string[];
+  autonomy: { mode: 'event_driven' | 'scheduled_review' | 'continuous'; reviewIntervalMinutes: number; maxActionsPerCycle: number; maxMeetingRounds: number; maxActiveRunsPerAgent: number };
+  recruitment: { mode: 'manual' | 'automatic'; maxEmployees: number | null; allowedModelIds: string[]; maxNewEmployeesPerProject: number | null };
+  approvals: { goalConfirmation: 'user'; projectLaunch: 'user'; externalActions: 'user' | 'policy'; destructiveActions: 'user'; budgetIncrease: 'user' };
+  billing: { baseCurrency: 'CNY'; acceptedPriceCurrencies: Array<'CNY' | 'USD'>; hardBudgetDefault: boolean };
+  timezone: string;
+};
+
+export type Company = {
+  id: string;
+  name: string;
+  status: CompanyStatus;
+  baseCurrency: 'CNY';
+  timezone: string;
+  policy: CompanyPolicy;
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type Employee = {
+  id: string;
+  agentId: string;
+  sourceAgentId: string;
+  name: string;
+  role: string;
+  employmentStatus: EmploymentStatus;
+  profile: EmployeeProfile;
+  revision: number;
+  presence?: EmployeePresence;
+  load?: { capacity: number; assigned: number; available: number; utilization: number; activeRuns: number };
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type EmployeeIdentityRevision = {
+  id: string;
+  employeeId: string;
+  revision: number;
+  snapshot: Employee;
+  reason: string;
+  createdAt: string;
+};
+
+export type EmployeeExperienceStatus = 'draft' | 'pending_verification' | 'verified' | 'disputed' | 'rejected' | 'published';
+export type EmployeeExperience = {
+  id: string;
+  employeeId: string;
+  companyId: string;
+  projectId: string;
+  taskId: string;
+  deliverableId: string;
+  status: EmployeeExperienceStatus;
+  title: string;
+  summary: string;
+  claimedOutcome: string;
+  evidence: Array<{ type?: string; id?: string; note?: string }>;
+  verifierEmployeeId: string;
+  verifierNote: string;
+  arbitrationNote: string;
+  cvVersion: number;
+  memoryId: string;
+  createdAt: string;
+  updatedAt: string;
+  verifiedAt: string | null;
+  publishedAt: string | null;
+  projectTitle?: string;
+  verifierName?: string;
+};
+
+export type CompanyRole = {
+  id: string;
+  slug: CompanyRoleSlug;
+  name: string;
+  required: boolean;
+  employeeId: string;
+  revision: number;
+  employee?: Employee | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type CompanySnapshot = {
+  company: Company;
+  roles: CompanyRole[];
+  employees: Employee[];
+};
+
+export type CompanyEvent = {
+  id: string;
+  cursor: number;
+  idempotencyKey: string;
+  type: string;
+  aggregateType: string;
+  aggregateId: string;
+  actorType: string;
+  actorId: string;
+  payload: Record<string, unknown>;
+  createdAt: string;
+};
+
+export type GoalStatus = 'draft' | 'pending_confirmation' | 'active' | 'at_risk' | 'paused' | 'achieved' | 'cancelled';
+export type GoalPriority = 'low' | 'normal' | 'high' | 'critical';
+export type GoalSource = 'manual' | 'iris' | 'conversation' | 'import';
+
+export type GoalMetric = {
+  id: string;
+  name: string;
+  current: number;
+  target: number;
+  unit: string;
+  weight: number;
+};
+
+export type GoalProjectLink = {
+  id: string;
+  goalId: string;
+  projectId: string;
+  weight: number;
+  progress: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type CompanyGoal = {
+  id: string;
+  companyId: string;
+  title: string;
+  description: string;
+  desiredOutcome: string;
+  source: GoalSource;
+  sourceThreadId: string;
+  parentGoalId: string;
+  ownerEmployeeId: string;
+  status: GoalStatus;
+  priority: GoalPriority;
+  dueAt: string | null;
+  metrics: GoalMetric[];
+  progress: number;
+  metricProgress: number | null;
+  projectProgress: number | null;
+  projectLinks: GoalProjectLink[];
+  revision: number;
+  confirmedAt: string | null;
+  achievedAt: string | null;
+  cancelledAt: string | null;
+  createdByActorType: 'user' | 'agent' | 'system';
+  createdByActorId: string;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type GoalRevision = {
+  id: string;
+  goalId: string;
+  revision: number;
+  snapshot: CompanyGoal;
+  reason: string;
+  actorType: 'user' | 'agent' | 'system';
+  actorId: string;
+  createdAt: string;
+};
+
+export type GoalSnapshot = {
+  goal: CompanyGoal;
+  revisions: GoalRevision[];
+  events: CompanyEvent[];
+};
+
+export type ProjectStatus =
+  | 'draft'
+  | 'pending_confirmation'
+  | 'starting'
+  | 'running'
+  | 'blocked'
+  | 'lead_review'
+  | 'max_review'
+  | 'publishing'
+  | 'completed'
+  | 'failed'
+  | 'paused'
+  | 'cancelled'
+  | 'archived'
+  /** @deprecated Lifecycle v1 compatibility. */
+  | 'proposal'
+  /** @deprecated Lifecycle v1 compatibility. */
+  | 'planning'
+  /** @deprecated Lifecycle v1 compatibility. */
+  | 'active'
+  /** @deprecated Lifecycle v1 compatibility. */
+  | 'at_risk'
+  /** @deprecated Lifecycle v1 compatibility. */
+  | 'in_review';
+export type ProjectAssignmentMode = 'auto' | 'manual';
+export type ProjectSize = 'small' | 'normal' | 'large';
+export type ProjectSource = 'manual' | 'iris' | 'max' | 'goal' | 'conversation' | 'import';
+export type ProjectMemberRole = 'lead' | 'member' | 'reviewer';
+export type ProjectChangeRequestStatus = 'pending_confirmation' | 'approved' | 'rejected' | 'cancelled';
+
+export type ProjectMilestone = {
+  id: string;
+  title: string;
+  dueAt: string | null;
+  status: 'pending' | 'active' | 'completed' | 'cancelled';
+  progress: number;
+};
+
+export type ProjectDeliverable = {
+  id: string;
+  title: string;
+  description: string;
+  status: 'pending' | 'in_progress' | 'in_review' | 'accepted' | 'rejected';
+  ownerEmployeeId: string;
+};
+
+export type CompanyProject = {
+  id: string;
+  companyId: string;
+  title: string;
+  description: string;
+  desiredOutcome: string;
+  source: ProjectSource;
+  sourceThreadId: string;
+  status: ProjectStatus;
+  lifecycleVersion: number;
+  assignmentMode: ProjectAssignmentMode;
+  threadId: string;
+  workspaceId: string;
+  workflowId: string;
+  size: ProjectSize;
+  capacityPoints: number;
+  priority: GoalPriority;
+  dueAt: string | null;
+  leadEmployeeId: string;
+  workspaceIds: string[];
+  milestones: ProjectMilestone[];
+  deliverables: ProjectDeliverable[];
+  revision: number;
+  proposedAt: string | null;
+  confirmedAt: string | null;
+  startedAt: string | null;
+  leadReviewedAt: string | null;
+  maxReviewedAt: string | null;
+  publishedAt: string | null;
+  completedAt: string | null;
+  failedAt: string | null;
+  cancelledAt: string | null;
+  createdByActorType: 'user' | 'agent' | 'system';
+  createdByActorId: string;
+  createdAt: string;
+  updatedAt: string;
+  load?: { assigned: number; capacity: number; available: number; utilization: number };
+  progress?: number;
+};
+
+export type ProjectLaunchOperation = {
+  id: string;
+  projectId: string;
+  idempotencyKey: string;
+  status: 'pending' | 'running' | 'completed' | 'failed';
+  phase: 'project_confirmed' | 'workspace_created' | 'thread_created' | 'workflow_created' | 'dispatched' | 'completed';
+  threadId: string;
+  workspaceId: string;
+  workflowId: string;
+  attempt: number;
+  lastError: string;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+};
+
+export type ProjectRevision = {
+  id: string;
+  projectId: string;
+  revision: number;
+  snapshot: CompanyProject;
+  reason: string;
+  actorType: 'user' | 'agent' | 'system';
+  actorId: string;
+  createdAt: string;
+};
+
+export type ProjectMembership = {
+  id: string;
+  projectId: string;
+  employeeId: string;
+  role: ProjectMemberRole;
+  allocationPoints: number;
+  status: 'proposed' | 'active' | 'paused' | 'removed';
+  createdAt: string;
+  updatedAt: string;
+  employee?: Employee | null;
+};
+
+export type ProjectChangeRequest = {
+  id: string;
+  projectId: string;
+  status: ProjectChangeRequestStatus;
+  title: string;
+  reason: string;
+  patch: Record<string, unknown>;
+  requestedByActorType: 'user' | 'agent' | 'system';
+  requestedByActorId: string;
+  decidedByActorType: 'user' | 'agent' | 'system' | '';
+  decidedByActorId: string;
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type ProjectSnapshot = {
+  project: CompanyProject;
+  launchOperation?: ProjectLaunchOperation | null;
+  revisions: ProjectRevision[];
+  memberships: ProjectMembership[];
+  changeRequests: ProjectChangeRequest[];
+  goalLinks: GoalProjectLink[];
+  events: CompanyEvent[];
+};
+
+export type RecruitmentRequestStatus = 'pending_approval' | 'approved' | 'onboarding' | 'hired' | 'rejected' | 'cancelled' | 'failed';
+export type RecruitmentCandidateStatus = 'proposed' | 'selected' | 'rejected' | 'hired';
+export type OnboardingAttemptStatus = 'pending' | 'running' | 'completed' | 'failed';
+
+export type RecruitmentCandidate = {
+  id: string;
+  requestId: string;
+  name: string;
+  role: string;
+  status: RecruitmentCandidateStatus;
+  seed: string;
+  profile: EmployeeProfile;
+  cv: {
+    version: number;
+    authoredByRole: 'recruiting_lead';
+    summary: string;
+    strengths: Array<{ dimension: EmployeeWorkDimension; score: number }>;
+    requirements: string[];
+    projectExperience: never[];
+    verifiedProjectExperience: never[];
+    companyFamiliarity: 0;
+    verifiedPerformance: 0;
+    evidenceNote: string;
+  };
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type OnboardingAttempt = {
+  id: string;
+  requestId: string;
+  candidateId: string;
+  idempotencyKey: string;
+  status: OnboardingAttemptStatus;
+  attempts: number;
+  agentId: string;
+  employeeId: string;
+  projectMembershipId: string;
+  input: { model?: string; defaultRuntimeId?: RuntimeId; defaultHarnessId?: HarnessId };
+  output: Record<string, unknown>;
+  error: string;
+  startedAt: string | null;
+  completedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type RecruitmentRequest = {
+  id: string;
+  companyId: string;
+  projectId: string;
+  title: string;
+  role: string;
+  description: string;
+  headcount: number;
+  status: RecruitmentRequestStatus;
+  requirements: string[];
+  selectedCandidateId: string;
+  onboardingConfig: { model?: string; defaultRuntimeId?: RuntimeId; defaultHarnessId?: HarnessId };
+  requestedBy: { type: 'user' | 'agent'; id: string };
+  idempotencyKey: string;
+  error: string;
+  revision: number;
+  approvedAt: string | null;
+  completedAt: string | null;
+  candidates?: RecruitmentCandidate[];
+  attempts?: OnboardingAttempt[];
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type DiscussionScope = 'company' | 'project' | 'goal';
+export type DiscussionType = 'discussion' | 'meeting' | 'blocker' | 'decision';
+export type DiscussionStatus = 'open' | 'escalated' | 'resolved' | 'closed';
+export type DiscussionAuthority = 'lead' | 'max' | 'user';
+export type DiscussionMessageKind = 'comment' | 'question' | 'proposal' | 'blocker' | 'decision' | 'status';
+
+export type CompanyDiscussion = {
+  id: string;
+  companyId: string;
+  scope: DiscussionScope;
+  scopeId: string;
+  projectId: string;
+  goalId: string;
+  type: DiscussionType;
+  status: DiscussionStatus;
+  title: string;
+  summary: string;
+  decisionAuthority: DiscussionAuthority;
+  escalationLevel: number;
+  currentRound: number;
+  maxRounds: number;
+  openedBy: { type: 'user' | 'agent'; id: string };
+  resolvedBy: { type: '' | 'user' | 'agent'; id: string };
+  resolution: string;
+  idempotencyKey: string;
+  revision: number;
+  resolvedAt: string | null;
+  messageCount?: number;
+  participantCount?: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type DiscussionParticipant = {
+  id: string;
+  discussionId: string;
+  employeeId: string;
+  actorType: 'user' | 'agent';
+  actorId: string;
+  role: 'initiator' | 'decision_owner' | 'participant';
+  status: 'active' | 'left';
+  employee?: Employee | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type DiscussionMessage = {
+  id: string;
+  discussionId: string;
+  parentId: string;
+  actorType: 'user' | 'agent';
+  actorId: string;
+  employeeId: string;
+  kind: DiscussionMessageKind;
+  body: string;
+  round: number;
+  idempotencyKey: string;
+  metadata: Record<string, unknown>;
+  employee?: Employee | null;
+  createdAt: string;
+};
+
+export type DiscussionSnapshot = {
+  discussion: CompanyDiscussion;
+  participants: DiscussionParticipant[];
+  messages: DiscussionMessage[];
+  authority: { type: 'user' | 'agent'; id: string; employee?: Employee | null };
+  events: CompanyEvent[];
+  idempotentReplay?: boolean;
+};
+
+export type MemoryScope = 'user' | 'agent' | 'company' | 'project' | 'vault' | 'thread';
 export type MemoryStatus = 'candidate' | 'accepted' | 'paused' | 'superseded' | 'rejected' | 'forgotten';
 
 export type MemoryEvent = {
@@ -427,6 +923,7 @@ export type RuntimeRun = {
   threadId: string;
   agentId: string;
   turnId: string;
+  companyProjectId: string;
   nativeRunId: string;
   nativeTurnId: string;
   lastNativeEventSequence: number;
@@ -676,7 +1173,7 @@ export type MemoryEntry = {
   id: string;
   scope: MemoryScope;
   subjectId: string;
-  kind: 'personal_fact' | 'preference' | 'agent_experience' | 'project_fact' | 'project_decision' | 'project_rule' | 'fact';
+  kind: 'personal_fact' | 'preference' | 'agent_experience' | 'company_fact' | 'company_decision' | 'company_rule' | 'project_fact' | 'project_decision' | 'project_rule' | 'fact';
   fact: string;
   origin: string;
   sourceAgentId: string;
@@ -684,6 +1181,10 @@ export type MemoryEntry = {
   sourceMessageId: string;
   threadId: string;
   vaultId: string;
+  companyId: string;
+  projectId: string;
+  authority: 'user_confirmed' | 'project_verified' | 'system_recorded' | 'agent_proposed' | 'inferred';
+  conflictIds: string[];
   provenance: MemoryProvenance[];
   confidence: number;
   status: MemoryEntryStatus;
@@ -700,6 +1201,104 @@ export type MemoryEntry = {
   deletionReason: string;
   createdAt: string;
   updatedAt: string;
+};
+
+export type CompanyKnowledgeBinding = {
+  id: string;
+  companyId: string;
+  vaultId: string;
+  status: 'ready' | 'needs_attention' | 'disabled';
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type CompanyKnowledgeSource = {
+  id: string;
+  companyId: string;
+  vaultId: string;
+  scope: 'company' | 'project';
+  projectId: string;
+  mode: 'read_only';
+  status: 'connected' | 'disconnected';
+  idempotencyKey: string;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type CompanyKnowledgeSnapshot = {
+  binding: CompanyKnowledgeBinding;
+  vault: {
+    id: string;
+    name: string;
+    path: string;
+    kind: 'company';
+    status: string;
+    documentCount: number;
+    lastIndexedAt: string | null;
+  };
+  stats: { documents: number; memories: number; pendingMemories: number; connectedSources: number };
+  memories: MemoryEntry[];
+  sources: CompanyKnowledgeSource[];
+};
+
+export type BillingUsageEntry = {
+  id: string;
+  idempotencyKey: string;
+  companyId: string;
+  runId: string;
+  threadId: string;
+  workflowId: string;
+  taskId: string;
+  agentId: string;
+  employeeId: string;
+  projectId: string;
+  goalAllocations: Array<{ goalId: string; weight: number }>;
+  providerId: string;
+  modelProfileId: string;
+  modelId: string;
+  currency: string;
+  pricingStatus: 'known' | 'partial' | 'unknown';
+  pricing: { input: number | null; output: number | null; cacheRead: number | null; cacheWrite: number | null; unit: 'million_tokens'; currency: string; capturedAt: string };
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  totalTokens: number;
+  costTotal: number | null;
+  estimated: boolean;
+  source: string;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type BillingBudget = {
+  id: string;
+  companyId: string;
+  scopeType: 'company' | 'project' | 'goal' | 'employee';
+  scopeId: string;
+  period: 'lifetime' | 'monthly';
+  currency: string;
+  softLimit: number | null;
+  hardLimit: number | null;
+  hardEnabled: boolean;
+  status: 'active' | 'disabled';
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type BillingScopeSummary = {
+  scopeType: BillingBudget['scopeType'];
+  scopeId: string;
+  currency: string;
+  spent: number;
+  tokenTotal: number;
+  usageCount: number;
+  unknownPriceCount: number;
+  softExceeded: boolean;
+  hardExceeded: boolean;
+  budget: BillingBudget | null;
 };
 
 export type AttachmentKind = 'image' | 'text' | 'document' | 'audio' | 'video' | 'archive';
@@ -1251,6 +1850,7 @@ export type CollaborationEventType =
 
 export type CollaborationWorkflow = {
   id: string;
+  companyProjectId?: string;
   name: string;
   boardSlug: string;
   nativeOnly?: boolean;
@@ -1304,6 +1904,7 @@ export type CollaborationWorkflow = {
 export type CollaborationTask = {
   id: string;
   workflowId: string;
+  companyProjectId?: string;
   assigneeAgentId?: string | null;
   status: CollaborationTaskStatus;
   activity?: {

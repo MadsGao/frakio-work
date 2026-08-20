@@ -1,9 +1,11 @@
 'use strict';
 
 const EXACT_EXTERNAL_PATHS = new Map([
+  ['auth.frakio.com', new Set(['/oidc/auth', '/oidc/session/end'])],
   ['auth.openai.com', new Set(['/codex/device'])],
   ['claude.ai', new Set(['/oauth/authorize'])],
   ['accounts.google.com', new Set(['/o/oauth2/v2/auth'])],
+  ['9.plus', new Set(['/shop/frakio-work', '/order'])],
 ]);
 
 function isAllowedExternalUrl(targetUrl) {

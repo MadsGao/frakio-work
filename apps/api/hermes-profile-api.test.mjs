@@ -10,6 +10,7 @@ test('Hermes Default stays hidden and protected while named profiles remain inde
   const hermesHome = path.join(parent, '.hermes');
   const irisHome = path.join(hermesHome, 'profiles', 'iris');
   await mkdir(path.join(home, 'data'), { recursive: true });
+  await mkdir(hermesHome, { recursive: true });
   await mkdir(irisHome, { recursive: true });
   await writeFile(path.join(hermesHome, 'config.yaml'), '{}\n');
   await writeFile(path.join(hermesHome, 'root-marker'), 'keep\n');
@@ -128,4 +129,35 @@ test('reserved names are rejected and a legacy reserved profile can be stopped, 
   assert.equal(rejected.status, 400);
   assert.match((await rejected.json()).error, /不能作为 Hermes Profile 名称/);
   await assert.rejects(access(legacyDir));
+});
+
+test('Hermes Agents accept Chinese display names while keeping a safe profile id', async (t) => {
+  const parent = await mkdtemp(path.join(os.tmpdir(), 'frakio-hermes-cjk-name-'));
+  const home = path.join(parent, '.frakio-work');
+  const hermesHome = path.join(parent, '.hermes');
+  await mkdir(path.join(home, 'data'), { recursive: true });
+  await mkdir(hermesHome, { recursive: true });
+  await writeFile(path.join(hermesHome, 'config.yaml'), '{}\n');
+  await writeFile(path.join(home, 'data', 'workbench-state.json'), `${JSON.stringify({ agents: [], models: [], integrations: {} })}\n`);
+  process.env.FRAKIO_WORK_HOME = home;
+  process.env.HERMES_HOME = hermesHome;
+  process.env.FRAKIO_WORK_DISABLE_AUTOSTART = '1';
+  process.env.PORT = '0';
+  const module = await import(`./server.mjs?hermes-cjk-name=${Date.now()}`);
+  const app = await module.createApp();
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise((resolve) => server.once('listening', resolve));
+  t.after(() => server.close());
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const session = await fetch(`${baseUrl}/api/session`);
+  const cookie = session.headers.get('set-cookie')?.split(';')[0];
+  const response = await fetch(`${baseUrl}/api/agents`, {
+    method: 'POST',
+    headers: { cookie, 'x-frakio-request': '1', 'content-type': 'application/json' },
+    body: JSON.stringify({ name: '林助理', runtimePolicy: { defaultRuntimeId: 'hermes', allowedRuntimeIds: ['hermes'] } }),
+  });
+  const body = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(body));
+  assert.equal(body.agent.name, '林助理');
+  assert.match(body.agent.profileName, /^agent-[a-f0-9]{16}$/);
 });

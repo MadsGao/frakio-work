@@ -28,7 +28,7 @@ async function startTestApp(t, prefix) {
   return { parent, home, hermesHome, baseUrl, writeHeaders: { cookie, 'x-frakio-request': '1' } };
 }
 
-test('fresh install creates a personal vault while models and Agents remain unconfigured', async (t) => {
+test('fresh install creates a company vault and two model-less founder Agents', async (t) => {
   const ctx = await startTestApp(t, 'frakio-blank-install-');
   const profileDir = path.join(ctx.hermesHome, 'profiles', 'local-agent');
   await mkdir(profileDir, { recursive: true });
@@ -40,15 +40,17 @@ test('fresh install creates a personal vault while models and Agents remain unco
   const conversations = await fetch(`${ctx.baseUrl}/api/conversations`).then((res) => res.json());
   const vaults = await fetch(`${ctx.baseUrl}/api/vaults`).then((res) => res.json());
   const state = await fetch(`${ctx.baseUrl}/api/state`).then((res) => res.json());
-  assert.deepEqual(agents.agents, []);
+  assert.deepEqual(agents.agents.map((agent) => agent.id), ['iris', 'max']);
+  assert.equal(agents.agents.every((agent) => agent.model === ''), true);
+  assert.equal(agents.agents.every((agent) => agent.runtimePolicy.defaultRuntimeId === 'pi'), true);
+  assert.equal(agents.agents.every((agent) => agent.runtimePolicy.defaultHarnessId === 'native'), true);
   assert.deepEqual(models.models, []);
   assert.deepEqual(conversations.conversations, []);
   assert.equal(vaults.vaults.length, 1);
-  assert.equal(vaults.vaults[0].kind, 'personal');
-  assert.equal(vaults.vaults[0].name, '个人资料库');
-  assert.equal(vaults.personalVaultId, vaults.vaults[0].id);
+  assert.equal(vaults.vaults.find((vault) => vault.kind === 'company')?.name, '公司资料库');
+  assert.equal(vaults.personalVaultId, null);
   assert.equal(vaults.onboarding.status, 'model_connection');
-  assert.equal(state.ui.defaultAgentId, '');
+  assert.equal(state.ui.defaultAgentId, 'iris');
   assert.equal(state.ui.defaultModel, '');
   assert.equal(state.ui.agentMentionMaxDepth, 2);
 
@@ -73,10 +75,11 @@ test('fresh install creates a personal vault while models and Agents remain unco
   assert.equal(importResponse.status, 200);
   const imported = await importResponse.json();
   assert.deepEqual(imported.importedProfiles, ['local-agent']);
-  assert.equal(imported.agents.length, 1);
-  assert.equal(imported.agents[0].model, '');
+  assert.equal(imported.agents.length, 3);
+  assert.equal(imported.agents.find((agent) => agent.id === 'local-agent')?.model, '');
+  assert.equal(imported.agents.filter((agent) => agent.source === 'frakio-founder').length, 2);
   const importedState = await fetch(`${ctx.baseUrl}/api/state`).then((res) => res.json());
-  assert.equal(importedState.ui.defaultAgentId, 'local-agent');
+  assert.equal(importedState.ui.defaultAgentId, 'iris');
 
   const conversationResponse = await fetch(`${ctx.baseUrl}/api/conversations`, {
     method: 'POST',
@@ -142,14 +145,13 @@ test('creating a model-less Agent writes no implicit model and persists gateway 
   assert.equal(result.agent.model, '');
   assert.ok('gateway' in result);
   assert.ok('runtime' in result);
-  const config = await readFile(path.join(ctx.hermesHome, 'profiles', 'fresh-agent', 'config.yaml'), 'utf8');
-  assert.doesNotMatch(config, /(^|\n)model:/);
-  assert.doesNotMatch(config, /gpt-|deepseek|Hermes default/i);
-  assert.match(config, /approvals:\s*\n\s+mode: smart/);
+  // A native Agent has no Hermes Profile until Hermes is explicitly selected.
+  await access(path.join(ctx.hermesHome, 'profiles', 'fresh-agent')).then(() => assert.fail('native Agent unexpectedly created a Hermes Profile')).catch((error) => assert.equal(error.code, 'ENOENT'));
   const state = JSON.parse(await readFile(path.join(ctx.home, 'data', 'workbench-state.json'), 'utf8'));
-  assert.equal(state.agents.length, 1);
-  assert.equal(state.ui.defaultAgentId, 'fresh-agent');
-  assert.deepEqual(state.integrations.hermesAgent.gatewayAutoStart.include, ['default', 'fresh-agent']);
+  assert.equal(state.agents.length, 3);
+  assert.deepEqual(state.agents.slice(0, 2).map((agent) => agent.id), ['iris', 'max']);
+  assert.equal(state.ui.defaultAgentId, 'iris');
+  assert.deepEqual(state.integrations.hermesAgent.gatewayAutoStart.include, []);
   assert.equal(state.integrations.hermesAgent.gatewayAutoStart.exclude.includes('fresh-agent'), false);
   const replayResponse = await fetch(`${ctx.baseUrl}/api/agents`, {
     method: 'POST',
@@ -161,7 +163,8 @@ test('creating a model-less Agent writes no implicit model and persists gateway 
   assert.equal(replay.idempotentReplay, true);
   assert.equal(replay.agent.id, 'fresh-agent');
   const replayState = JSON.parse(await readFile(path.join(ctx.home, 'data', 'workbench-state.json'), 'utf8'));
-  assert.equal(replayState.agents.length, 1);
+  assert.equal(replayState.agents.length, 3);
+  assert.equal(replayState.agents.filter((agent) => agent.id === 'fresh-agent').length, 1);
 });
 
 test('assigning the first configured model materializes its provider in the Hermes Profile', async (t) => {
@@ -199,13 +202,7 @@ test('assigning the first configured model materializes its provider in the Herm
   assert.equal(assignResponse.status, 200);
   const assigned = await assignResponse.json();
   assert.equal(assigned.agent.model, `${model.id}::deepseek-v4-flash`);
-  const profileDir = path.join(ctx.hermesHome, 'profiles', 'mark');
-  const config = await readFile(path.join(profileDir, 'config.yaml'), 'utf8');
-  const env = await readFile(path.join(profileDir, '.env'), 'utf8');
-  assert.match(config, /provider: deepseek/);
-  assert.match(config, /default: deepseek-v4-flash/);
-  assert.match(env, /^DEEPSEEK_API_KEY=/m);
-  assert.match(env, /^DEEPSEEK_BASE_URL=https:\/\/api\.deepseek\.com/m);
+  await access(path.join(ctx.hermesHome, 'profiles', 'mark')).then(() => assert.fail('native Agent unexpectedly created a Hermes Profile')).catch((error) => assert.equal(error.code, 'ENOENT'));
 
   const defaultsResponse = await fetch(`${ctx.baseUrl}/api/agents/mark`, {
     method: 'PATCH',
@@ -258,9 +255,9 @@ test('legacy cleanup removes only untouched built-in content and creates an idem
   assert.deepEqual(cleaned.agents.map((agent) => agent.id), ['max']);
   assert.deepEqual(cleaned.models.map((model) => model.id), []);
   assert.deepEqual(cleaned.threads, []);
-  assert.equal(cleaned.vaults.length, 1);
-  assert.equal(cleaned.vaults[0].kind, 'personal');
-  assert.equal(cleaned.personalVaultId, cleaned.vaults[0].id);
+  assert.equal(cleaned.vaults.length, 2);
+  assert.equal(cleaned.vaults.find((vault) => vault.kind === 'company')?.kind, 'company');
+  assert.ok(cleaned.vaults.some((vault) => vault.kind === 'personal'));
   assert.equal(cleaned.ui.defaultAgentId, 'max');
   assert.equal(cleaned.ui.defaultModel, '');
   assert.equal(cleaned.workspaces[0].activeThreadId, null);

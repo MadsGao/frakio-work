@@ -9,19 +9,22 @@ function isCurrentlyValid(entry, at = Date.now()) {
 }
 
 export function createMemoryLedger({ store }) {
-  function scopedEntries({ userId = 'default', agentId = '', vaultId = '', workspaceId = '', threadId = '', query = '', limit = 24 } = {}) {
+  function scopedEntries({ userId = 'default', agentId = '', companyId = 'company_default', projectId = '', vaultId = '', workspaceId = '', threadId = '', query = '', limit = 24 } = {}) {
     const projectSubjectId = vaultId || workspaceId;
     const read = (scope, subjectId) => subjectId ? store.listMemory({ scope, subjectId, query, limit: 500 }) : [];
     const candidates = [
       ...read('user', userId),
       ...read('agent', agentId),
+      ...read('project', projectId),
+      ...read('company', companyId),
       ...read('vault', projectSubjectId),
       ...read('workspace', projectSubjectId),
       ...read('thread', threadId),
     ];
     const excluded = [];
     const seen = new Set();
-    const eligible = candidates.filter((entry) => {
+    const scopeRank = { project: 6, vault: 5, company: 4, agent: 3, user: 2, thread: 1 };
+    const eligible = candidates.sort((left, right) => (scopeRank[right.scope] || 0) - (scopeRank[left.scope] || 0) || right.confidence - left.confidence || right.updatedAt.localeCompare(left.updatedAt)).filter((entry) => {
       if (entry.status !== 'accepted') {
         excluded.push({ id: entry.id, reason: `status_${entry.status}` });
         return false;
@@ -37,18 +40,18 @@ export function createMemoryLedger({ store }) {
       }
       seen.add(key);
       return true;
-    }).sort((left, right) => right.confidence - left.confidence || right.updatedAt.localeCompare(left.updatedAt));
+    }).sort((left, right) => right.confidence - left.confidence || (scopeRank[right.scope] || 0) - (scopeRank[left.scope] || 0) || right.updatedAt.localeCompare(left.updatedAt));
     const entries = eligible.slice(0, limit);
     for (const entry of eligible.slice(limit)) excluded.push({ id: entry.id, reason: 'context_limit' });
     return { entries, excluded };
   }
 
   return {
-    propose({ scope, subjectId, fact, kind = 'fact', origin = 'unknown', sourceAgentId = '', threadId = '', vaultId = '', sourceHash = '', confidence = 0.5, provenance = [], reason = '', statusReason = '', validFrom = null, validUntil = null, supersedesId = null }) {
+    propose({ scope, subjectId, fact, kind = 'fact', origin = 'unknown', sourceAgentId = '', threadId = '', vaultId = '', companyId = '', projectId = '', authority = 'inferred', conflictIds = [], sourceHash = '', confidence = 0.5, provenance = [], reason = '', statusReason = '', validFrom = null, validUntil = null, supersedesId = null }) {
       const normalizedScope = scope === 'workspace' ? 'vault' : scope;
-      if (!['user', 'agent', 'vault', 'thread'].includes(normalizedScope)) throw new Error('Memory scope must be user, agent, vault, or thread.');
+      if (!['user', 'agent', 'company', 'project', 'vault', 'thread'].includes(normalizedScope)) throw new Error('Memory scope must be user, agent, company, project, vault, or thread.');
       if (!subjectId) throw new Error('Memory subject is required.');
-      if (!['personal_fact', 'preference', 'agent_experience', 'project_fact', 'project_decision', 'project_rule', 'fact'].includes(kind)) throw new Error('Memory kind is not supported.');
+      if (!['personal_fact', 'preference', 'agent_experience', 'company_fact', 'company_decision', 'company_rule', 'project_fact', 'project_decision', 'project_rule', 'fact'].includes(kind)) throw new Error('Memory kind is not supported.');
       return store.putMemory({
         scope: normalizedScope,
         subjectId,
@@ -58,6 +61,10 @@ export function createMemoryLedger({ store }) {
         sourceAgentId,
         threadId,
         vaultId,
+        companyId,
+        projectId,
+        authority,
+        conflictIds,
         sourceHash,
         reason,
         statusReason,

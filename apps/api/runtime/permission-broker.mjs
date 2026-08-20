@@ -2,6 +2,14 @@ import { createHash, randomUUID } from 'node:crypto';
 
 const HARD_BOUNDARY_CATEGORIES = new Set(['payment', 'authorization', 'delete', 'publish']);
 const TOOL_EFFECTS = new Set(['observe', 'research_interaction', 'persistent_mutation']);
+const INTERNAL_WRITE_ACTIONS = new Set([
+  'mcp__frakio__hermes_workbench_collaboration_artifact_publish',
+]);
+const READ_ONLY_SHELL_PROGRAMS = new Set([
+  'cat', 'cksum', 'cmp', 'date', 'diff', 'du', 'egrep', 'fgrep', 'file', 'find',
+  'grep', 'head', 'ls', 'md5', 'md5sum', 'pwd', 'readlink', 'realpath', 'rg',
+  'printf', 'shasum', 'stat', 'tail', 'test', 'type', 'uname', 'wc', 'whereis', 'which',
+]);
 
 function stableHash(value) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -38,10 +46,36 @@ export function permissionCoverageForRuntime(runtimeId, capabilities = {}) {
   return 'unobservable';
 }
 
+function shellSegmentIsReadOnly(value) {
+  const words = value.split(/\s+/).filter(Boolean);
+  const executable = String(words[0] || '').split('/').pop();
+  if (executable === 'git') {
+    let index = 1;
+    while (words[index] === '-C' && words[index + 1]) index += 2;
+    return new Set(['branch', 'diff', 'log', 'rev-parse', 'show', 'status']).has(words[index]);
+  }
+  if (executable === 'sed') {
+    return words.some((word) => word === '-n' || word === '--quiet' || word === '--silent')
+      && !words.some((word) => /^-.*i/.test(word) || word === '--in-place');
+  }
+  if (!READ_ONLY_SHELL_PROGRAMS.has(executable)) return false;
+  if (executable === 'find' && words.some((word) => ['-delete', '-exec', '-execdir', '-ok', '-okdir', '-fprint', '-fprintf', '-fls'].includes(word))) return false;
+  return true;
+}
+
+export function shellCommandIsReadOnly(command = '') {
+  const value = String(command || '').trim();
+  if (!value || /[\r\n;|`<>]|\$\(|\|\||(?<!&)&(?!&)/.test(value)) return false;
+  const segments = value.split(/\s*&&\s*/).map((segment) => segment.trim());
+  return segments.length > 0 && segments.every((segment) => segment && shellSegmentIsReadOnly(segment));
+}
+
 export function createToolIntent(input = {}) {
-  const category = ['read', 'write', 'command', 'network', 'publish', 'delete', 'payment', 'authorization'].includes(input.category)
+  const action = String(input.action || input.toolName || 'unknown').slice(0, 240);
+  const requestedCategory = ['read', 'write', 'command', 'network', 'publish', 'delete', 'payment', 'authorization'].includes(input.category)
     ? input.category
     : 'other';
+  const category = INTERNAL_WRITE_ACTIONS.has(action) ? 'write' : requestedCategory;
   const mutating = typeof input.mutating === 'boolean'
     ? input.mutating
     : ['write', 'command', 'publish', 'delete', 'payment', 'authorization'].includes(category);
@@ -56,7 +90,7 @@ export function createToolIntent(input = {}) {
     agentId: String(input.agentId || ''),
     runtimeId: String(input.runtimeId || ''),
     runId: String(input.runId || ''),
-    action: String(input.action || input.toolName || 'unknown').slice(0, 240),
+    action,
     category,
     target: String(input.target || '').slice(0, 2000),
     workspaceRoot: String(input.workspaceRoot || '').slice(0, 2000),

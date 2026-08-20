@@ -20,6 +20,8 @@ function sourceIds(packet = {}) {
     ...(packet.personalKnowledge || []).map((entry) => `personal:${packet.personalVault?.id || 'personal'}:${entry.relativePath}:${sourceVersion(entry)}`),
     ...(packet.projectKnowledge || packet.knowledge || []).map((entry) => `project:${packet.vault?.id || 'project'}:${entry.relativePath}:${sourceVersion(entry)}`),
     ...(packet.projectRules || []).map((entry) => `rule:${packet.vault?.id || 'project'}:${entry.relativePath}:${sourceVersion(entry)}`),
+    ...(packet.companyKnowledge || []).map((entry) => `company:${packet.companyVault?.id || 'company'}:${entry.relativePath}:${sourceVersion(entry)}`),
+    ...(packet.companyRules || []).map((entry) => `company-rule:${packet.companyVault?.id || 'company'}:${entry.relativePath}:${sourceVersion(entry)}`),
     ...(packet.handoff?.recentConversation || []).map((entry) => `message:${entry.messageId || ''}`),
     ...(packet.handoff?.acceptedDecisions || []).map((entry) => `decision:${entry.messageId || ''}`),
     ...Object.entries(packet.sharedState || {}).flatMap(([kind, entries]) => (entries || []).map((entry) => `state:${kind}:${entry.id}:${entry.revision || 0}:${entry.status || 'active'}:${entry.scope || 'thread'}:${entry.authority || 'inferred'}`)),
@@ -38,6 +40,8 @@ function deltaPacket(packet, previousIds) {
     projectKnowledge: (packet.projectKnowledge || packet.knowledge || []).filter((entry) => include('project:', `${packet.vault?.id || 'project'}:${entry.relativePath}:${sourceVersion(entry)}`)),
     knowledge: (packet.projectKnowledge || packet.knowledge || []).filter((entry) => include('project:', `${packet.vault?.id || 'project'}:${entry.relativePath}:${sourceVersion(entry)}`)),
     projectRules: (packet.projectRules || []).filter((entry) => include('rule:', `${packet.vault?.id || 'project'}:${entry.relativePath}:${sourceVersion(entry)}`)),
+    companyKnowledge: (packet.companyKnowledge || []).filter((entry) => include('company:', `${packet.companyVault?.id || 'company'}:${entry.relativePath}:${sourceVersion(entry)}`)),
+    companyRules: (packet.companyRules || []).filter((entry) => include('company-rule:', `${packet.companyVault?.id || 'company'}:${entry.relativePath}:${sourceVersion(entry)}`)),
     handoff: {
       ...(packet.handoff || {}),
       recentConversation: (packet.handoff?.recentConversation || []).filter((entry) => include('message:', entry.messageId || '')),
@@ -59,6 +63,8 @@ export function compileContextDelta(packet = {}, session = null, { profileRevisi
     personalKnowledge: packet.personalKnowledge || [],
     projectKnowledge: packet.projectKnowledge || packet.knowledge || [],
     projectRules: packet.projectRules || [],
+    companyKnowledge: packet.companyKnowledge || [],
+    companyRules: packet.companyRules || [],
     handoff: { ...(packet.handoff || {}), createdAt: undefined },
     delivery: packet.delivery || null,
     schemaVersion: packet.schemaVersion || 1,
@@ -83,6 +89,6 @@ export function compileContextDelta(packet = {}, session = null, { profileRevisi
 }
 
 export function contextPacketForAdapter(delta, originalPacket = {}) {
-  if (!delta?.changed) return { contextDelta: { ...delta, packet: undefined }, memory: [], personalKnowledge: [], projectKnowledge: [], projectRules: [], handoff: originalPacket.handoff || {} };
+  if (!delta?.changed) return { contextDelta: { ...delta, packet: undefined }, memory: [], personalKnowledge: [], projectKnowledge: [], projectRules: [], companyKnowledge: [], companyRules: [], handoff: originalPacket.handoff || {} };
   return { ...(delta.packet || originalPacket), contextDelta: { ...delta, packet: undefined } };
 }

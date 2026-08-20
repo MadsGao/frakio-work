@@ -10,7 +10,7 @@ function profileInstructions(snapshot, contextPacket) {
   const personalKnowledge = (contextPacket?.personalKnowledge || []).map((entry) => `- ${entry.relativePath}: ${entry.summary || ''}`).join('\n') || '- None';
   const projectRules = (contextPacket?.projectRules || []).map((entry) => `### ${entry.relativePath}\n${entry.content}`).join('\n\n') || '- No project library is connected.';
   const projectKnowledge = (contextPacket?.projectKnowledge || contextPacket?.knowledge || []).map((entry) => `- ${entry.relativePath}: ${entry.summary || ''}`).join('\n') || '- None';
-  const delivery = contextPacket?.delivery ? `\nProject delivery contract:\nWorkspace root: ${contextPacket.delivery.workspaceRoot}\nWrite this task's user-facing files to: ${contextPacket.delivery.deliveryPath}\n` : '';
+  const delivery = contextPacket?.delivery ? `\nProject delivery contract:\nWorkspace root: ${contextPacket.delivery.workspaceRoot}\nWrite this task's user-facing files to: ${contextPacket.delivery.deliveryPath}\nOnly publish artifacts from inside the workspace root. If the user also requested a copy outside the workspace, keep the workspace copy as the published artifact and record the external path only as delivery evidence.\n` : '';
   const contextV2 = renderContextPacketV2(contextPacket);
   return `Frakio Agent identity for this thread:
 Name: ${snapshot.name}
@@ -40,6 +40,13 @@ Frakio Work owns durable identity, memory, project knowledge, task state and the
 export function approvalPolicy(mode) {
   if (mode === 'off') return 'never';
   return 'on-request';
+}
+
+export function mapCodexApprovalDecision(decision) {
+  if (['acceptForSession', 'approve_always', 'always'].includes(decision)) return 'acceptForSession';
+  if (['accept', 'approve_once', 'once', 'approve', 'allow'].includes(decision)) return 'accept';
+  if (decision === 'cancel') return 'cancel';
+  return 'decline';
 }
 
 export function sandboxPolicy(mode, cwd) {
@@ -368,7 +375,7 @@ function createCodexRealmBridge({ runtimeBinding, executionRealm, launchSpec, ru
       const approval = approvals.get(approvalId);
       if (!approval) throw new Error('Codex approval request does not exist.');
       approvals.delete(approvalId);
-      const mapped = ['accept', 'acceptForSession', 'decline', 'cancel'].includes(decision) ? decision : decision === 'approve_always' ? 'acceptForSession' : decision === 'reject' ? 'decline' : 'accept';
+      const mapped = mapCodexApprovalDecision(decision);
       write({ id: approval.requestId, result: { decision: mapped } });
       const holder = sessions.get(approval.sessionId);
       emitRuntime(holder, { type: 'approval.resolved', payload: { approvalId, decision: mapped } });

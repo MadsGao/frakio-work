@@ -132,7 +132,7 @@ test('workbench context, overview and change routes remain scoped to their threa
       reviewCommentIds: [review.id],
     }),
   });
-  assert.equal(rejectedRun.status, 400);
+  assert.equal(rejectedRun.status, 409);
   const draftAfterFailure = await fetch(`${baseUrl}/api/threads/${projectThread.id}/draft-context`).then((response) => response.json());
   assert.deepEqual(draftAfterFailure.draftContext.browserAnnotations.map((item) => item.id), [annotation.id]);
   assert.deepEqual(draftAfterFailure.draftContext.reviewComments.map((item) => item.id), [review.id]);

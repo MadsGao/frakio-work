@@ -153,3 +153,7 @@ Organize workspaces for product development, media operations, everyday chats, o
 ## Closing
 
 This is the current feature set and direction for Frakio Work. For questions or feedback, add the author on WeChat: `MadsGao`.
+
+## License
+
+From version 1.4.0, Frakio Work is licensed under the [Frakio Work Community License](./LICENSE). The unmodified official version may be used commercially. A commercial license is required before distributing, selling, or hosting a modified derivative. An unmodified copy may retain the Frakio Work name and logo; a derivative may not use or present itself as the official brand. For commercial licensing, contact `madsgaocc@gmail.com`.

@@ -8,6 +8,7 @@ import { resolveInsideRoot } from '../lib/path-boundary.mjs';
 const MANIFEST_PATH = '.frakio/vault.json';
 const MANIFEST_VERSION = 2;
 const LIBRARY_DIRS = ['收件箱', '来源', '来源/网页', '来源/文件', '来源/对话', '来源/资产', '知识', '知识/实体', '知识/概念', '知识/比较', '知识/查询', '规则', '.frakio', '.frakio/drafts', '.frakio/history/objects', '.frakio/history/operations', '.frakio/transactions'];
+const COMPANY_LIBRARY_DIRS = ['00_公司治理', '01_员工档案', '02_招聘与组织', '03_项目', '04_公司知识', '05_重要记录', '06_模板', '99_归档'];
 const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', 'release', '.cache', '.frakio']);
 const AUTONOMY_MODES = new Set(['fully_autonomous', 'tiered', 'all_review']);
 const MANAGEMENT_MODES = new Set(['managed', 'read_only']);
@@ -26,6 +27,13 @@ function defaultLibraryFiles(kind) {
   const today = new Date().toISOString().slice(0, 10);
   const root = kind === 'project'
     ? { 'FRAKIO.md': '# 项目规则\n\n这里记录当前项目的目标、路径、角色分工和执行流程。只有本文件及其明确引用的 `规则/` 文件会作为受信任规则。\n\n## 知识维护\n\n资料来源先进入待确认；确认后由无上的霸王龙整理到 `知识/`。\n' }
+    : kind === 'company'
+      ? {
+        '00_公司治理/公司规则.md': '# 公司规则\n\n这里记录公司级组织、审批和资料库规则。公司规则可以被项目继承，但项目规则不能反向修改公司规则。\n',
+        '00_公司治理/创始岗位.md': '# 创始岗位\n\n岗位通过稳定的 `role_slug` 绑定员工和 Agent。显示名称可以变化，不得作为权限或历史事件的唯一标识。\n\n| role_slug | 默认 Agent ID | 职责 |\n| --- | --- | --- |\n| `chief_assistant` | `iris` | 理解需求、整理 brief、维护上下文 |\n| `ceo` | `max` | 方案、资源协调、跨角色裁决 |\n\n招聘负责人是后续可选岗位，不属于第一版启动条件。\n',
+        '00_公司治理/协作规则.md': '# 协作规则\n\n项目执行统一使用 Frakio Work collaboration workflow。事件驱动的岗位唤醒必须幂等，并在模型缺失、预算阻断或重复失败时进入收件箱。\n',
+        '04_公司知识/README.md': '# 公司知识\n\n这里保存跨项目可复用的公司知识。只有经过确认的事实、决策、交付和复盘才进入长期知识。\n',
+      }
     : { '资料库说明.md': '# 个人资料库\n\n这里保存可以跨项目长期检索的个人知识。资料来源先确认，再由无上的霸王龙整理。\n' };
   return {
     ...root,
@@ -34,8 +42,12 @@ function defaultLibraryFiles(kind) {
   };
 }
 
+function vaultKind(vault) {
+  return ['personal', 'project', 'company'].includes(vault?.kind) ? vault.kind : 'project';
+}
+
 function defaultManifest(vault, { existing = false, managementMode, autonomy } = {}) {
-  const kind = vault.kind === 'personal' ? 'personal' : 'project';
+  const kind = vaultKind(vault);
   const resolvedManagement = MANAGEMENT_MODES.has(managementMode) ? managementMode : existing ? 'read_only' : 'managed';
   return {
     type: kind,
@@ -44,9 +56,9 @@ function defaultManifest(vault, { existing = false, managementMode, autonomy } =
     managementMode: resolvedManagement,
     autonomy: AUTONOMY_MODES.has(autonomy) ? autonomy : 'fully_autonomous',
     onboardingStatus: existing ? 'needs_upgrade_confirmation' : 'ready',
-    trustedRulePaths: kind === 'project' ? (vault.trustedRulePaths?.length ? vault.trustedRulePaths.map(normalizeRelative) : ['FRAKIO.md']) : [],
-    maintenanceRulePaths: kind === 'project' ? ['FRAKIO.md', '规则/知识维护.md'] : ['资料库说明.md', '规则/知识维护.md'],
-    writableRoots: ['知识', 'index.md', 'log.md'],
+    trustedRulePaths: kind === 'project' ? (vault.trustedRulePaths?.length ? vault.trustedRulePaths.map(normalizeRelative) : ['FRAKIO.md']) : kind === 'company' ? (vault.trustedRulePaths?.length ? vault.trustedRulePaths.map(normalizeRelative) : ['00_公司治理/公司规则.md']) : [],
+    maintenanceRulePaths: kind === 'project' ? ['FRAKIO.md', '规则/知识维护.md'] : kind === 'company' ? ['00_公司治理/公司规则.md', '规则/知识维护.md'] : ['资料库说明.md', '规则/知识维护.md'],
+    writableRoots: kind === 'company' ? ['01_员工档案', '04_公司知识', '05_重要记录', '06_模板', '03_项目', 'index.md', 'log.md'] : ['知识', 'index.md', 'log.md'],
     immutableRoots: ['来源'],
     tagTaxonomy: [],
     templateId: '',
@@ -62,7 +74,7 @@ function defaultManifest(vault, { existing = false, managementMode, autonomy } =
 
 function normalizeManifest(vault, raw = {}, options = {}) {
   const base = defaultManifest(vault, options);
-  const kind = vault.kind === 'personal' ? 'personal' : 'project';
+  const kind = vaultKind(vault);
   return {
     ...base,
     ...raw,
@@ -70,9 +82,11 @@ function normalizeManifest(vault, raw = {}, options = {}) {
     version: MANIFEST_VERSION,
     managementMode: MANAGEMENT_MODES.has(raw.managementMode) ? raw.managementMode : base.managementMode,
     autonomy: AUTONOMY_MODES.has(raw.autonomy) ? raw.autonomy : base.autonomy,
-    trustedRulePaths: kind === 'project' ? (Array.isArray(raw.trustedRulePaths) ? raw.trustedRulePaths.map(normalizeRelative) : base.trustedRulePaths) : [],
+    trustedRulePaths: kind === 'project' || kind === 'company' ? (Array.isArray(raw.trustedRulePaths) ? raw.trustedRulePaths.map(normalizeRelative) : base.trustedRulePaths) : [],
     maintenanceRulePaths: Array.isArray(raw.maintenanceRulePaths) ? raw.maintenanceRulePaths.map(normalizeRelative) : base.maintenanceRulePaths,
-    writableRoots: Array.isArray(raw.writableRoots) ? raw.writableRoots.map(normalizeRelative) : base.writableRoots,
+    writableRoots: kind === 'company'
+      ? Array.from(new Set([...base.writableRoots, ...(Array.isArray(raw.writableRoots) ? raw.writableRoots.map(normalizeRelative) : [])]))
+      : Array.isArray(raw.writableRoots) ? raw.writableRoots.map(normalizeRelative) : base.writableRoots,
     immutableRoots: Array.isArray(raw.immutableRoots) ? raw.immutableRoots.map(normalizeRelative) : base.immutableRoots,
     tagTaxonomy: Array.isArray(raw.tagTaxonomy) ? raw.tagTaxonomy.map(String) : base.tagTaxonomy,
     maintenanceModel: { ...base.maintenanceModel, ...(raw.maintenanceModel || {}) },
@@ -239,6 +253,10 @@ export function createKnowledgeGateway({ store }) {
 
   function requiresReview(manifest, files, metadata = {}) {
     if (manifest.managementMode !== 'managed') return true;
+    // System projections are authoritative event records, not agent-authored
+    // knowledge. They still go through the normal transaction/history path,
+    // but must not wait for a curator before the project state is visible.
+    if (metadata.systemProjection === true) return false;
     if (manifest.autonomy === 'all_review') return true;
     if (files.length > 10 || metadata.contradictionResolution) return true;
     if (files.some((file) => file.action === 'delete' || file.relativePath.startsWith('规则/') || ['FRAKIO.md', '资料库说明.md'].includes(file.relativePath))) return true;
@@ -379,12 +397,12 @@ export function createKnowledgeGateway({ store }) {
   const api = {
     async initializeVault(vault, options = {}) {
       const root = path.resolve(vault.path);
-      const kind = vault.kind === 'personal' ? 'personal' : 'project';
+      const kind = vaultKind(vault);
       const manifestTarget = resolveInsideRoot(root, path.join(root, MANIFEST_PATH));
       const existingManifestRaw = await readFile(manifestTarget, 'utf8').catch(() => '');
       const hadExistingContent = (await readdir(root).catch(() => [])).length > 0;
       await mkdir(root, { recursive: true });
-      await Promise.all(LIBRARY_DIRS.map((directory) => mkdir(path.join(root, directory), { recursive: true })));
+      await Promise.all([...LIBRARY_DIRS, ...(kind === 'company' ? COMPANY_LIBRARY_DIRS : [])].map((directory) => mkdir(path.join(root, directory), { recursive: true })));
       for (const [relativePath, content] of Object.entries(defaultLibraryFiles(kind))) await writeIfMissing(resolveInsideRoot(root, path.join(root, relativePath)), content);
       let previous = {};
       try { previous = existingManifestRaw ? JSON.parse(existingManifestRaw) : {}; } catch { previous = {}; }
@@ -477,20 +495,33 @@ export function createKnowledgeGateway({ store }) {
       await unlink(resolveInsideRoot(root, path.join(root, relativePath))).catch(() => {});
       return writeManifest(vault, { ...manifest, presentation: { ...manifest.presentation, avatarAssetPath: '' } });
     },
-    async search(vault, query, { limit = 20 } = {}) {
+    async search(vault, query, { limit = 20, pathPrefixes = [] } = {}) {
       const clean = String(query || '').trim().toLowerCase();
       if (!clean) return [];
       const manifest = await readManifest(vault);
-      const indexed = store.searchVaultDocuments?.(vault.id, clean, limit) || [];
-      if (indexed.length) return indexed.map((result) => ({ ...result, confident: result.score >= Number(manifest.search?.confidenceThreshold || 0.15) }));
+      const prefixes = (Array.isArray(pathPrefixes) ? pathPrefixes : [pathPrefixes]).map(normalizeRelative).filter(Boolean);
+      const indexed = store.searchVaultDocuments?.(vault.id, clean, limit, { pathPrefixes: prefixes }) || [];
+      if (indexed.length) return indexed.map((result) => {
+        const document = store.getVaultDocument?.(vault.id, result.relativePath);
+        return {
+          ...result,
+          citation: result.citation || `[[${result.relativePath.replace(/\.md$/i, '')}]]`,
+          contentHash: document?.contentHash || '',
+          frontmatter: document?.frontmatter || {},
+          sources: document?.sources || [],
+          confident: result.score >= Number(manifest.search?.confidenceThreshold || 0.15),
+        };
+      });
       const files = await markdownFiles(path.resolve(vault.path));
       const matches = [];
       for (const file of files) {
         const content = await readFile(file.fullPath, 'utf8').catch(() => '');
         const lower = content.toLowerCase();
         const index = lower.indexOf(clean);
+        if (prefixes.length && !prefixes.some((prefix) => file.relativePath === prefix || file.relativePath.startsWith(`${prefix}/`))) continue;
         if (index < 0 && !file.relativePath.toLowerCase().includes(clean)) continue;
-        matches.push({ relativePath: file.relativePath, sourcePath: file.relativePath, citation: `[[${file.relativePath.replace(/\.md$/i, '')}]]`, summary: index >= 0 ? content.slice(Math.max(0, index - 100), Math.min(content.length, index + clean.length + 300)).replace(/\s+/g, ' ').trim() : file.relativePath, updatedAt: file.updatedAt, score: 1, confident: true });
+        const metadata = documentMetadata(file.relativePath, content, file.updatedAt);
+        matches.push({ relativePath: file.relativePath, sourcePath: file.relativePath, citation: `[[${file.relativePath.replace(/\.md$/i, '')}]]`, summary: index >= 0 ? content.slice(Math.max(0, index - 100), Math.min(content.length, index + clean.length + 300)).replace(/\s+/g, ' ').trim() : file.relativePath, updatedAt: file.updatedAt, contentHash: metadata.contentHash, frontmatter: metadata.frontmatter, sources: metadata.sources, score: 1, confident: true });
         if (matches.length >= Math.max(1, Math.min(100, Number(limit) || 20))) break;
       }
       return matches;
@@ -514,16 +545,18 @@ export function createKnowledgeGateway({ store }) {
       return { relativePath: safeRelative, content, body: parsed.body, frontmatter: document?.frontmatter || parsed.frontmatter, links, backlinks: backlinks.map((link) => link.from), updatedAt: info.mtime.toISOString() };
     },
     async trustedRules(vault) {
-      if (!vault || vault.kind !== 'project') return [];
+      if (!vault || !['project', 'company'].includes(vault.kind)) return [];
       const root = path.resolve(vault.path);
       const manifest = await readManifest(vault);
-      const entryPaths = new Set((manifest.trustedRulePaths?.length ? manifest.trustedRulePaths : ['FRAKIO.md']).map(normalizeRelative));
-      const entry = await readFile(resolveInsideRoot(root, path.join(root, 'FRAKIO.md')), 'utf8').catch(() => '');
-      for (const linked of linkedMarkdownPaths(entry)) if (linked.startsWith('规则/')) entryPaths.add(linked);
+      const entryPaths = new Set((manifest.trustedRulePaths?.length ? manifest.trustedRulePaths : [vault.kind === 'company' ? '00_公司治理/公司规则.md' : 'FRAKIO.md']).map(normalizeRelative));
+      for (const entryPath of [...entryPaths]) {
+        const entry = await readFile(resolveInsideRoot(root, path.join(root, entryPath)), 'utf8').catch(() => '');
+        for (const linked of linkedMarkdownPaths(entry)) if (linked.startsWith('规则/')) entryPaths.add(linked);
+      }
       const rules = [];
       let total = 0;
       for (const relativePath of [...entryPaths].slice(0, 24)) {
-        if (relativePath !== 'FRAKIO.md' && !relativePath.startsWith('规则/')) continue;
+        if (vault.kind === 'company' ? !(relativePath.startsWith('00_公司治理/') || relativePath.startsWith('规则/')) : (relativePath !== 'FRAKIO.md' && !relativePath.startsWith('规则/'))) continue;
         const content = await readFile(resolveInsideRoot(root, path.join(root, relativePath)), 'utf8').catch(() => '');
         if (!content) continue;
         const clipped = content.slice(0, Math.max(0, 40_000 - total));
@@ -539,6 +572,7 @@ export function createKnowledgeGateway({ store }) {
       const origin = String(input.origin || input.url || '').trim();
       const contentHash = hashContent(content);
       const duplicate = store.findKnowledgeSource?.({ vaultId: vault.id, origin, contentHash });
+      if (duplicate?.contentHash === contentHash) return { ...duplicate, status: 'duplicate', duplicate: true };
       const status = duplicate?.contentHash === contentHash ? 'duplicate' : duplicate ? 'drifted' : 'pending';
       return store.putKnowledgeSource?.({
         vaultId: vault.id,

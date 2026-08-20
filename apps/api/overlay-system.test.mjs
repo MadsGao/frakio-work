@@ -84,23 +84,25 @@ test('Agent reply avatars own the current-thread model settings entry', () => {
 });
 
 test('conversation switching keeps the existing shell while loading the next thread', () => {
-  const openThread = mainSource.match(/async function openThread\(threadId: string\)[\s\S]*?(?=\n  async function )/)?.[0] || '';
+  const openThread = mainSource.match(/async function openThread\(threadId: string[\s\S]*?\)[\s\S]*?(?=\n  async function )/)?.[0] || '';
   assert.doesNotMatch(openThread, /setActiveThread\(null\)/);
   assert.match(openThread, /setOpeningThreadId\(threadId\)/);
+  assert.match(openThread, /threadCacheRef\.current\.get\(threadId\)/);
+  assert.match(openThread, /threadCacheRef\.current\.set\(threadId, openedThread\)/);
   assert.match(mainSource, /Boolean\(activeThread\) \|\| Boolean\(openingThreadId\)/);
-  assert.match(stylesSource, /\.thread-content:has\(> \.thread-opening-skeleton\) > :not\(\.thread-opening-skeleton\)/);
-  assert.match(mainSource, /!openingThreadId && <ThreadOverviewRail/);
-  assert.match(mainSource, /className=\{`composer \$\{attachmentDragActive \? 'attachment-drag-active' : ''\}\$\{openingThreadId \? ' thread-opening' : ''\}`\}/);
+  assert.doesNotMatch(stylesSource, /\.thread-content:has\(> \.thread-opening-skeleton\) > :not\(\.thread-opening-skeleton\)/);
+  assert.doesNotMatch(mainSource, /className=\{`composer \$\{attachmentDragActive \? 'attachment-drag-active' : ''\}\$\{openingThreadId \? ' thread-opening' : ''\}`\}/);
   assert.match(mainSource, /canSend=\{!openingThreadId && !workflowControlInProgress/);
 });
 
 test('pinned rail pages use the shared workspace surface without duplicating macOS chrome', () => {
-  assert.match(mainSource, /const workspaceSurfaceNavIds = new Set\(\['inbox', 'kanban'\]\)/);
+  assert.match(mainSource, /const workspaceSurfaceNavIds = new Set\(\['inbox', 'kanban', 'company'\]\)/);
   assert.match(mainSource, /const isWorkspaceSurfaceNav = workspaceSurfaceNavIds\.has\(activeNav\)/);
   assert.match(mainSource, /const isMacWorkspaceSurfaceShell = isMacConversationShell \|\| \(isMacDesktop && isWorkspaceSurfaceNav\)/);
   assert.match(mainSource, /\$\{isWorkspaceSurfaceNav \? 'workspace-surface-mode' : ''\}/);
   assert.match(mainSource, /activeNav === 'inbox' \? \(\s*<WorkspaceSurface>[\s\S]*?<InboxPage/);
   assert.match(mainSource, /activeNav === 'kanban' \? \(\s*<WorkspaceSurface><CollaborationCenterPage/);
+  assert.match(mainSource, /activeNav === 'company' \? \(\s*<WorkspaceSurface><CompanyCenterPage/);
   assert.match(mainSource, /function WorkspaceSurface\([\s\S]*?className="workspace-surface-content"/);
   assert.doesNotMatch(mainSource, /className="management-page collaboration-center-page"/);
   assert.match(mainSource, /\{!isMacWorkspaceSurfaceShell && workbenchLeftActions\}/);
@@ -114,7 +116,7 @@ test('pinned rail pages use the shared workspace surface without duplicating mac
   assert.match(stylesSource, /\.app:not\(\.settings-mode\):not\(\.workspace-create-mode\):not\(\.workspace-surface-mode\) > \.sidebar\s*\{/);
   assert.match(stylesSource, /\.app:not\(\.workspace-create-mode\):not\(\.workspace-surface-mode\):not\(\.sidebar-collapsed\) > \.sidebar\s*\{/);
   assert.match(settingsSource, /\.workspace-surface-content\s*\{[\s\S]*?overflow:\s*auto;[\s\S]*?mask-image:/);
-  assert.match(settingsSource, /\.mac-desktop-shell\.workspace-surface-mode \.workspace-surface-content\s*\{\s*padding-top:\s*calc\(var\(--scroll-boundary-fade-size\) \+ 50px\);/);
+  assert.match(settingsSource, /\.mac-desktop-shell\.workspace-surface-mode \.workspace-surface-content\s*\{\s*padding-top:\s*calc\(var\(--scroll-boundary-fade-size\) \+ var\(--ui-workspace-content-top\)\);/);
   assert.match(settingsSource, /\.app\.workspace-surface-mode \.inbox-page\s*\{[\s\S]*?padding:\s*0 0 24px;/);
   assert.match(settingsSource, /\.app\.workspace-surface-mode \.collaboration-center-page\s*\{[\s\S]*?overflow:\s*visible;/);
   assert.match(settingsSource, /\.app\[data-appearance='dark'\]\.workspace-surface-mode/);
@@ -123,14 +125,17 @@ test('pinned rail pages use the shared workspace surface without duplicating mac
 test('conversation and floating surfaces share one bounded geometry transition', () => {
   assert.match(mainSource, /const \[shellSurfaceTransitioning, setShellSurfaceTransitioning\] = useState\(false\)/);
   assert.match(mainSource, /function beginShellSurfaceTransition\(nextNav: string, nextView: 'thread' \| 'new-chat', forcedKind\?: 'conversation' \| 'floating'\)/);
-  assert.match(mainSource, /async function openThread\(threadId: string\)\s*\{\s*beginShellSurfaceTransition\('council', 'thread', 'conversation'\);/);
+  assert.match(mainSource, /async function openThread\(threadId: string[\s\S]*?\)(?:\s*:\s*Promise<Thread \| null>)?\s*\{\s*beginShellSurfaceTransition\('council', 'thread', 'conversation'\);/);
   assert.match(mainSource, /currentShellSurfaceKind === nextKind/);
   assert.match(mainSource, /prefers-reduced-motion: reduce/);
   assert.match(mainSource, /max-width: 760px/);
   assert.match(mainSource, /shellSurfaceTransitioning \? 'shell-surface-transitioning' : ''/);
   assert.match(mainSource, /onTransitionEnd=\{handleShellSurfaceTransitionEnd\}/);
-  assert.match(mainSource, /event\.propertyName !== 'padding-top'/);
-  assert.match(settingsSource, /@media \(prefers-reduced-motion: no-preference\) and \(min-width: 761px\)[\s\S]*?\.mac-desktop-shell\.shell-surface-transitioning\s*\{[\s\S]*?padding-top \.36s cubic-bezier\(\.2, \.8, \.2, 1\);[\s\S]*?\.mac-desktop-shell\.shell-surface-transitioning > \.main\s*\{[\s\S]*?height \.36s cubic-bezier\(\.2, \.8, \.2, 1\);/);
+  assert.match(mainSource, /event\.propertyName !== 'margin-top'/);
+  assert.match(settingsSource, /@media \(prefers-reduced-motion: no-preference\) and \(min-width: 761px\)/);
+  assert.match(settingsSource, /\.mac-desktop-shell\.shell-surface-transitioning\s*\{[\s\S]*?grid-template-columns \.36s cubic-bezier\(\.2, \.8, \.2, 1\);/);
+  assert.match(settingsSource, /margin-top \.36s cubic-bezier\(\.2, \.8, \.2, 1\)[,;]/);
+  assert.match(settingsSource, /height \.36s cubic-bezier\(\.2, \.8, \.2, 1\);/);
 });
 
 test('profile editor owns its scroll, focus, and unsaved-change boundary', () => {

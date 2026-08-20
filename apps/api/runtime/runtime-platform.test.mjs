@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { access, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, stat, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -567,4 +567,125 @@ test('Claude channel preserves the Provider failure returned by the SDK', async 
     launchSpec: { baseUrl: 'http://127.0.0.1:8787/frakio', token: 'realm-token', modelId: 'claude-test' },
   });
   assert.equal((await terminal).payload.error, 'Provider rejected the request.');
+});
+
+test('Claude channel does not emit a terminal event before a rejected start can fall back', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'frakio-claude-start-failure-'));
+  const queryFactory = () => {
+    const generator = (async function* () {
+      throw new Error('No conversation found with session ID: stale');
+    })();
+    generator.interrupt = async () => {};
+    generator.close = () => {};
+    return generator;
+  };
+  const bridge = createClaudeAgentSdkBridge({ runtimeHomeRoot: path.join(root, 'claude-home'), queryFactory });
+  t.after(() => bridge.close());
+  const events = [];
+  bridge.on('event', ({ event }) => events.push(event));
+
+  await assert.rejects(bridge.startRun({
+    runId: 'claude-run-start-failed', sessionId: 'claude-frakio-start-failed', nativeSessionId: 'stale', cwd: root, permissionMode: 'manual',
+    profileSnapshot: { name: 'Kai', role: 'Marketing' }, contextPacket: { memory: [], knowledge: [] }, prompt: 'Hello', model: 'claude-test',
+    runtimeBinding: { executablePath: process.execPath }, executionRealm: { revision: 'claude-start-failed-realm' },
+    launchSpec: { baseUrl: 'http://127.0.0.1:8787/frakio', token: 'realm-token', modelId: 'claude-test' },
+  }), /No conversation found/);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(events.some((event) => ['run.failed', 'run.cancelled'].includes(event.type)), false);
+});
+
+test('Claude channel treats a pre-init failure result as a rejected start and releases the session', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'frakio-claude-pre-init-result-'));
+  let callCount = 0;
+  const queryFactory = () => {
+    callCount += 1;
+    const current = callCount;
+    const generator = (async function* () {
+      if (current === 1) {
+        yield { type: 'result', subtype: 'error_during_execution', is_error: true, result: 'No conversation found with session ID: stale' };
+        return;
+      }
+      yield { type: 'system', subtype: 'init', session_id: 'claude-session-fresh' };
+      yield { type: 'result', subtype: 'success', session_id: 'claude-session-fresh', is_error: false, result: 'Recovered' };
+    })();
+    generator.interrupt = async () => {};
+    generator.close = () => {};
+    return generator;
+  };
+  const bridge = createClaudeAgentSdkBridge({ runtimeHomeRoot: path.join(root, 'claude-home'), queryFactory });
+  t.after(() => bridge.close());
+  const events = [];
+  bridge.on('event', ({ runId, event }) => events.push({ runId, event }));
+  const shared = {
+    sessionId: 'claude-frakio-pre-init-result', cwd: root, permissionMode: 'manual',
+    profileSnapshot: { name: 'Max', role: 'CEO' }, contextPacket: { memory: [], knowledge: [] }, prompt: 'Review', model: 'claude-test',
+    runtimeBinding: { executablePath: process.execPath }, executionRealm: { revision: 'claude-pre-init-result-realm' },
+    launchSpec: { baseUrl: 'http://127.0.0.1:8787/frakio', token: 'realm-token', modelId: 'claude-test' },
+  };
+
+  await assert.rejects(bridge.startRun({ ...shared, runId: 'claude-run-stale', nativeSessionId: 'stale' }), /No conversation found/);
+  assert.equal(events.some(({ runId, event }) => runId === 'claude-run-stale' && ['run.failed', 'run.cancelled'].includes(event.type)), false);
+
+  const completed = new Promise((resolve) => bridge.on('event', ({ runId, event }) => {
+    if (runId === 'claude-run-fresh' && event.type === 'run.completed') resolve(event);
+  }));
+  const accepted = await bridge.startRun({ ...shared, runId: 'claude-run-fresh', nativeSessionId: '' });
+  assert.equal(accepted.nativeSessionId, 'claude-session-fresh');
+  assert.equal((await completed).payload.output, 'Recovered');
+});
+
+test('Claude channel opens a fresh native session when the Execution Realm changes', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'frakio-claude-realm-change-'));
+  const taskDirectory = path.join(root, 'deliverables', 'task-a');
+  const calls = [];
+  const queryFactory = ({ options }) => {
+    calls.push({ cwd: options.cwd, resume: options.resume, runtimeHome: options.env.CLAUDE_CONFIG_DIR });
+    const nativeSessionId = `claude-native-${calls.length}`;
+    const generator = (async function* () {
+      yield { type: 'system', subtype: 'init', session_id: nativeSessionId };
+      yield { type: 'result', subtype: 'success', session_id: nativeSessionId, is_error: false, result: `Run ${calls.length} complete` };
+    })();
+    generator.interrupt = async () => {};
+    generator.close = () => {};
+    return generator;
+  };
+  const bridge = createClaudeAgentSdkBridge({ runtimeHomeRoot: path.join(root, 'claude-home'), queryFactory });
+  t.after(() => bridge.close());
+
+  const waitForRun = (runId) => new Promise((resolve) => {
+    const listener = ({ runId: eventRunId, event }) => {
+      if (eventRunId !== runId || event.type !== 'run.completed') return;
+      bridge.off('event', listener);
+      setImmediate(resolve);
+    };
+    bridge.on('event', listener);
+  });
+  const shared = {
+    sessionId: 'claude-frakio-realm-change', cwd: taskDirectory, permissionMode: 'off',
+    profileSnapshot: { name: 'Max', role: 'Project CEO' }, contextPacket: { memory: [], knowledge: [] }, prompt: 'Plan the project.', model: 'model-test',
+    runtimeBinding: { executablePath: process.execPath },
+    launchSpec: { baseUrl: 'http://127.0.0.1:8787/frakio', token: 'realm-token', modelId: 'model-test' },
+  };
+
+  const firstCompleted = waitForRun('claude-run-realm-a');
+  const first = await bridge.startRun({ ...shared, runId: 'claude-run-realm-a', executionRealm: { revision: 'realm-a' } });
+  await firstCompleted;
+  const secondCompleted = waitForRun('claude-run-realm-b');
+  const second = await bridge.startRun({
+    ...shared,
+    runId: 'claude-run-realm-b',
+    nativeSessionId: first.nativeSessionId,
+    executionRealm: { revision: 'realm-b' },
+  });
+  await secondCompleted;
+
+  assert.equal(first.nativeSessionId, 'claude-native-1');
+  assert.equal(second.nativeSessionId, 'claude-native-2');
+  assert.equal(calls[0].cwd, taskDirectory);
+  assert.equal(calls[1].cwd, taskDirectory);
+  assert.equal((await stat(taskDirectory)).isDirectory(), true);
+  assert.equal(calls[0].resume, undefined);
+  assert.equal(calls[1].resume, undefined);
+  assert.equal(calls[0].runtimeHome, path.join(root, 'claude-home', 'realm-a'));
+  assert.equal(calls[1].runtimeHome, path.join(root, 'claude-home', 'realm-b'));
 });

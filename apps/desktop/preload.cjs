@@ -20,6 +20,23 @@ contextBridge.exposeInMainWorld('frakioDesktop', {
   openObsidianVault: (targetPath) => ipcRenderer.invoke('frakio:open-obsidian-vault', String(targetPath || '')),
   openRelease: (targetUrl) => ipcRenderer.invoke('frakio:open-release', String(targetUrl || '')),
   openExternal: (targetUrl) => ipcRenderer.invoke('frakio:open-external', String(targetUrl || '')),
+  auth: {
+    getState: () => ipcRenderer.invoke('frakio:auth-state'),
+    login: (mode) => ipcRenderer.invoke('frakio:auth-login', mode === 'switch' ? 'switch' : 'login'),
+    logout: () => ipcRenderer.invoke('frakio:auth-logout'),
+    onStateChanged: (listener) => {
+      if (typeof listener !== 'function') return () => {};
+      const handler = (_event, state) => listener(state);
+      ipcRenderer.on('frakio:auth-state-changed', handler);
+      return () => ipcRenderer.removeListener('frakio:auth-state-changed', handler);
+    },
+  },
+  cloud: {
+    getAccount: () => ipcRenderer.invoke('frakio:cloud-account'),
+    getUsage: (options) => ipcRenderer.invoke('frakio:cloud-usage', typeof options === 'number' ? Number(options) : (options || { limit: 50 })),
+    getModels: () => ipcRenderer.invoke('frakio:cloud-models'),
+    redeemVoucher: (code) => ipcRenderer.invoke('frakio:cloud-voucher-redeem', String(code || '')),
+  },
   browser: {
     onAnnotationCreated: (listener) => {
       if (typeof listener !== 'function') return () => {};

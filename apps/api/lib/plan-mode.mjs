@@ -277,6 +277,7 @@ function assertAcyclic(steps) {
 export function validatePlanDraftInput(input = {}, { targetExecutionMode = 'chat', agentIds = [] } = {}) {
   const title = text(input.title, 160);
   const summary = text(input.summary, 4000);
+  const projectLeadAgentId = text(input.projectLeadAgentId, 120);
   const steps = (Array.isArray(input.steps) ? input.steps : []).slice(0, 100).map(normalizePlanStep);
   if (!title || !summary || !steps.length) throw Object.assign(new Error('title, summary and at least one step are required.'), { status: 400, code: 'PLAN_DRAFT_INVALID' });
   if (steps.some((step) => !step.key || !step.title || !step.description || !step.expectedResult)) throw Object.assign(new Error('Every step requires key, title, description and expectedResult.'), { status: 400, code: 'PLAN_STEP_INVALID' });
@@ -288,12 +289,14 @@ export function validatePlanDraftInput(input = {}, { targetExecutionMode = 'chat
   if (targetExecutionMode === 'work' || targetExecutionMode === 'collaboration') {
     const allowedAgents = new Set(agentIds);
     if (steps.some((step) => !step.assigneeAgentId || !allowedAgents.has(step.assigneeAgentId))) throw Object.assign(new Error('Every Work plan step requires a valid assigneeAgentId.'), { status: 400, code: 'PLAN_ASSIGNEE_INVALID' });
+    if (projectLeadAgentId && !allowedAgents.has(projectLeadAgentId)) throw Object.assign(new Error('projectLeadAgentId must reference an available Agent.'), { status: 400, code: 'PLAN_LEAD_INVALID' });
   }
   assertAcyclic(steps);
   return {
     title,
     displayTitle: text(input.displayTitle, 36) || compactTitle(title, '协作方案'),
     summary,
+    projectLeadAgentId,
     steps,
     tests: (Array.isArray(input.tests) ? input.tests : []).map((item) => text(item, 1000)).filter(Boolean).slice(0, 100),
     assumptions: (Array.isArray(input.assumptions) ? input.assumptions : []).map((item) => text(item, 1000)).filter(Boolean).slice(0, 100),

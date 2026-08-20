@@ -24,3 +24,22 @@ test('memory service owns idempotent writes, receipts, and forgotten tombstones'
   store.close();
   await rm(root, { recursive: true, force: true });
 });
+
+test('project memory overrides company memory without leaking across projects', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'frakio-company-memory-'));
+  const store = createRuntimeStore(path.join(root, 'runtime.db'));
+  const service = createMemoryService({ ledger: createMemoryLedger({ store }), store });
+  const company = service.propose({ scope: 'company', subjectId: 'company_default', companyId: 'company_default', fact: '交付规则：发布前必须通过验收', kind: 'company_rule', origin: 'user', userConfirmed: true, confidence: 0.95, sourceMessageId: 'company-rule' });
+  const projectA = service.propose({ scope: 'project', subjectId: 'project-a', companyId: 'company_default', projectId: 'project-a', fact: '交付规则：发布前必须通过验收', kind: 'project_rule', origin: 'user', userConfirmed: true, confidence: 0.95, sourceMessageId: 'project-a-rule' });
+  const privateA = service.propose({ scope: 'project', subjectId: 'project-a', companyId: 'company_default', projectId: 'project-a', fact: 'A 项目使用未公开供应商', kind: 'project_fact', origin: 'user', userConfirmed: true, confidence: 0.95, sourceMessageId: 'project-a-private' });
+  const packetA = service.search({ companyId: 'company_default', projectId: 'project-a', query: '', limit: 20 });
+  assert.equal(packetA.entries.some((entry) => entry.id === projectA.id), true);
+  assert.equal(packetA.entries.some((entry) => entry.id === company.id), false);
+  assert.equal(packetA.entries.some((entry) => entry.id === privateA.id), true);
+  const packetB = service.search({ companyId: 'company_default', projectId: 'project-b', query: '', limit: 20 });
+  assert.equal(packetB.entries.some((entry) => entry.id === company.id), true);
+  assert.equal(packetB.entries.some((entry) => entry.id === projectA.id), false);
+  assert.equal(packetB.entries.some((entry) => entry.id === privateA.id), false);
+  store.close();
+  await rm(root, { recursive: true, force: true });
+});

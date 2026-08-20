@@ -53,8 +53,18 @@ test('state API persists the one-time macOS sidebar width migration', async (t) 
   assert.equal(migrated.ui.sidebarWidth, 240);
   assert.equal(migrated.ui.macSidebarWidth, 224);
   assert.equal(migrated.ui.macSidebarWidthVersion, 1);
-  assert.equal(migrated.version, 9);
+  assert.equal(migrated.version, 10);
   assert.deepEqual(migrated.features, {
+    companyFoundationV1: true,
+    companyDomainV1: true,
+    employeeCenterV1: true,
+    goalsV1: true,
+    projectsV1: true,
+    billingLedgerV1: false,
+    recruitmentV1: true,
+    companyAutonomyV1: true,
+    companyDiscussionsV1: true,
+    companyMemoryV1: true,
     runtimePlatformV2: true,
     runtimeSessionLanes: true,
     runtimeContextDelta: true,
@@ -97,7 +107,7 @@ test('state API persists the one-time macOS sidebar width migration', async (t) 
   const stored = JSON.parse(await readFile(statePath, 'utf8'));
   assert.equal(stored.ui.macSidebarWidth, 224);
   assert.equal(stored.ui.macSidebarWidthVersion, 1);
-  assert.equal(stored.version, 9);
+  assert.equal(stored.version, 10);
   assert.deepEqual(stored.agents[0].runtimePolicy.allowedRuntimeIds, ['hermes', 'pi', 'codex', 'claude']);
   assert.equal(stored.agents[0].runtimePolicy.defaultModelByRuntime, undefined);
   assert.equal(stored.agents[0].model, 'model_deepseek::deepseek-v4-flash');

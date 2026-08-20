@@ -1,21 +1,40 @@
-MIT License
+Frakio Work Community License
 
-Copyright (c) 2026 Mads Gao
+Copyright (c) 2026 - present Mads Gao. All rights reserved.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+From version 1.4.0 onward, Frakio Work is licensed under the Frakio Work
+Community License, based on the Apache License, Version 2.0, with the
+following additional conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. Commercial use of Frakio Work
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+   a. Frakio Work may be used commercially, including as a frontend or backend
+      service, provided that its source code has not been modified.
+
+   b. You must obtain a commercial license from the producer before developing,
+      distributing, selling, sublicensing, or providing as a hosted service a
+      derivative work based on Frakio Work.
+
+   Commercial licensing inquiries: madsgaocc@gmail.com
+
+2. Contributions
+
+   By submitting a contribution to Frakio Work, you agree that:
+
+   a. The producer may make this license more or less restrictive for future
+      versions of Frakio Work.
+
+   b. The producer may use your contribution for commercial purposes,
+      including in hosted and commercial editions of Frakio Work.
+
+3. Trademarks
+
+   This license permits the retention and display of the Frakio Work name,
+   logo, and other Frakio trademarks in an unmodified copy of Frakio Work. It
+   does not grant permission to modify those marks, use them for a derivative
+   work, or imply that a derivative work is an official Frakio Work product.
+
+Except for the additional conditions above, all rights, permissions, and
+limitations are governed by the Apache License, Version 2.0:
+
+https://www.apache.org/licenses/LICENSE-2.0

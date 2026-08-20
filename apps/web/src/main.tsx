@@ -16,9 +16,28 @@ import type {
   RunActivityItem,
   RunChangeSet,
   RunTranscript,
+  ThreadKind,
 } from '@frakio/contracts';
 import { createPortal } from 'react-dom';
 import { createRoot } from 'react-dom/client';
+import {
+  DndContext,
+  DragOverlay,
+  KeyboardSensor,
+  PointerSensor,
+  closestCenter,
+  pointerWithin,
+  useDroppable,
+  useSensor,
+  useSensors,
+  type CollisionDetection,
+  type DragCancelEvent,
+  type DragEndEvent,
+  type DragOverEvent,
+  type DragStartEvent,
+} from '@dnd-kit/core';
+import { SortableContext, arrayMove, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable';
+import { CSS as DndCSS } from '@dnd-kit/utilities';
 import { QRCodeSVG } from 'qrcode.react';
 import { RichMarkdown } from './rich-content/RichMarkdown';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
@@ -44,9 +63,15 @@ import {
 import type { RunPresentationPhase } from './run-presence.mjs';
 import { activityTimelineEntries, buildRunActivityTimeline } from './run-activity-timeline.mjs';
 import { publishThreadCollaborationSnapshot, refreshThreadCollaboration, useThreadCollaboration } from './collaboration-store';
+import { CompanyCenterPage } from './company-center';
 import { contrastForegroundForTint, workspaceTintAlpha } from './theme-contrast.mjs';
 import { buildProfileActivity } from './profile-activity.mjs';
 import type { ProfileActivityCell, ProfileActivityMode } from './profile-activity.mjs';
+import { formatColleagueTime } from './colleague-time.mjs';
+import { cloneColleagueSections, placeColleagueItem, sectionIdForColleagueItem } from './colleague-sort.mjs';
+import { buildColleagueBubblePositions, isColleagueTextBubble, shouldStartColleagueNewBoundary } from './colleague-bubbles.mjs';
+import type { ColleagueBubblePosition } from './colleague-bubbles.mjs';
+import { resolveAgentExchangeMarker } from './agent-exchange-marker.mjs';
 import {
   canApplyPresentation,
   canApplyRunSnapshot,
@@ -87,6 +112,9 @@ import {
   AppMenu,
   AppMenuContent,
   AppMenuItem,
+  AppMenuSub,
+  AppMenuSubContent,
+  AppMenuSubTrigger,
   AppMenuSeparator,
   AppMenuTrigger,
   AppPopover,
@@ -113,6 +141,7 @@ import {
   Archive,
   Bell,
   Bot,
+  BookOpen,
   BookOpenText,
   Boxes,
   Brain,
@@ -125,6 +154,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Circle,
+  CircleDollarSign,
   CircleHelp,
   Clock3,
   Code2,
@@ -143,10 +173,13 @@ import {
   Globe2,
   Hand,
   Image,
+  Info,
   Library,
   Link2,
   Lightbulb,
   LoaderCircle,
+  LogIn,
+  LogOut,
   Maximize2,
   MessageSquare,
   MessageSquarePlus,
@@ -203,13 +236,12 @@ import {
 import '@fontsource/doto/latin-400.css';
 import '@fontsource/doto/latin-600.css';
 import '@fontsource/doto/latin-700.css';
-import '@fontsource/space-grotesk/latin-400.css';
-import '@fontsource/space-grotesk/latin-500.css';
-import '@fontsource/space-grotesk/latin-700.css';
-import '@fontsource/space-mono/latin-400.css';
-import '@fontsource/space-mono/latin-700.css';
+import '@lobehub/webfont-geist/css/index.css';
+import '@lobehub/webfont-geist-mono/css/index.css';
+import '@lobehub/webfont-harmony-sans-sc/css/index.css';
 import './styles.css';
 import './settings.css';
+import './ui-tokens.css';
 
 installLocalApiFetchGuard();
 
@@ -232,6 +264,18 @@ declare global {
       openObsidianVault?: (targetPath: string) => Promise<{ ok?: boolean }>;
       openRelease?: (targetUrl: string) => Promise<{ ok?: boolean }>;
       openExternal?: (targetUrl: string) => Promise<{ ok?: boolean }>;
+      auth?: {
+        getState?: () => Promise<DesktopAuthState>;
+        login?: (mode?: 'login' | 'switch') => Promise<{ ok?: boolean }>;
+        logout?: () => Promise<{ ok?: boolean }>;
+        onStateChanged?: (listener: (state: DesktopAuthState) => void) => () => void;
+      };
+      cloud?: {
+        getAccount?: () => Promise<CloudAccountState>;
+        getUsage?: (options?: number | { limit?: number; cursor?: string; from?: string; to?: string }) => Promise<{ items: CloudUsageRecord[]; nextCursor: string | null; userSub?: string | null }>;
+        getModels?: () => Promise<CloudOfficialModel[]>;
+        redeemVoucher?: (code: string) => Promise<{ denominationMicroyuan: string; bonusMicroyuan: string; totalCreditMicroyuan: string }>;
+      };
       getUpdateState?: () => Promise<DesktopUpdateState>;
       checkForUpdates?: () => Promise<DesktopUpdateState>;
       downloadUpdate?: () => Promise<DesktopUpdateState>;
@@ -361,7 +405,7 @@ const harnessChoices: Array<{ id: HarnessId; runtimeId: RuntimeId; name: string 
 ];
 
 function HarnessChoiceGrid({ value, onChange, disabled = false, unavailable = {} }: { value: HarnessId; onChange: (value: HarnessId) => void; disabled?: boolean; unavailable?: Partial<Record<HarnessId, boolean>> }) {
-  return <div className="agent-runtime-grid harness-choice-grid" role="radiogroup" aria-label="默认 Harness">
+  return <div className="agent-runtime-grid harness-choice-grid" role="radiogroup" aria-label="运行内核">
     {harnessChoices.map((choice) => {
       const isUnavailable = Boolean(unavailable[choice.id]);
       const selected = value === choice.id;
@@ -419,7 +463,7 @@ type MemoryLedgerEntry = {
   updatedAt: string;
 };
 type MemoryReviewConfig = { enabled: boolean; provider: string; model: string; timeout: number; extraBody?: Record<string, unknown> };
-type Agent = { id: string; name: string; role: string; model: string; color: string; soul: string; scope: string; defaultReasoningEffort?: string; defaultSpeedMode?: string; profileName?: string; gatewayStatus?: string; source?: string; soulExcerpt?: string; userProfileExcerpt?: string; memoryExcerpt?: string; userProfile?: string; memory?: string; notes?: string; communicationStyle?: string; providerSummary?: HermesProviderSummary[]; skills?: ProfileModuleEntry[]; plugins?: ProfileModuleEntry[]; avatarUrl?: string; runtimePolicy?: AgentRuntimePolicy; profileRevision?: string; ownership?: { identity: 'frakio'; memory: 'frakio'; runtimeProfile: 'hermes' | 'none' }; projection?: { status: string; generatedAt?: string; error?: string } | null };
+type Agent = { id: string; name: string; role: string; model: string; color: string; soul: string; scope: string; defaultReasoningEffort?: string; defaultSpeedMode?: string; profileName?: string; gatewayStatus?: string; source?: string; soulExcerpt?: string; userProfileExcerpt?: string; memoryExcerpt?: string; userProfile?: string; memory?: string; notes?: string; communicationStyle?: string; providerSummary?: HermesProviderSummary[]; skills?: ProfileModuleEntry[]; plugins?: ProfileModuleEntry[]; avatarUrl?: string; avatarData?: string; avatarMimeType?: string; notifications?: boolean; homeThreadId?: string; homePreview?: string; homeUpdatedAt?: string; homeUnreadCount?: number; runtimePolicy?: AgentRuntimePolicy; profileRevision?: string; ownership?: { identity: 'frakio'; memory: 'frakio'; runtimeProfile: 'hermes' | 'none' }; projection?: { status: string; generatedAt?: string; error?: string } | null };
 type ModelKind = 'official' | 'relay' | 'local';
 type ModelProtocol = 'OpenAI Compatible' | 'Anthropic Compatible' | 'Custom';
 type ProviderApiMode = 'chat_completions' | 'openai_responses' | 'codex_responses' | 'anthropic_messages' | 'bedrock_converse' | 'codex_app_server' | '';
@@ -444,17 +488,18 @@ type DesktopUpdateState = {
   error?: string;
   progress: { percent: number; transferred: number; total: number; bytesPerSecond: number };
 };
-type ModelPricing = { input: number | null; output: number | null; cacheRead: number | null; cacheCreation: number | null };
+type ModelPricing = { currency: 'USD' | 'CNY'; input: number | null; output: number | null; cacheRead: number | null; cacheCreation: number | null };
 type FastMode = 'none' | 'openai_priority' | 'anthropic_fast';
 type ServiceTier = { id: string; name: string; description?: string; requestValue: string; billingNotice?: string };
 type ModelCompat = { thinkingFormat: string; requestOverrides: Record<string, unknown> };
 type ModelCapabilityOverride = { reasoning: boolean; reasoningEfforts: string[]; reasoningMap?: Record<string, string | null>; defaultReasoning?: string; serviceTiers?: ServiceTier[]; apiMode?: ProviderApiMode; thinkingFormat?: string; requestOverrides?: Record<string, unknown>; fastMode: FastMode; status?: 'confirmed' | 'unsupported' | 'unknown' };
 type ModelCapability = { modelId?: string; reasoning: boolean; reasoningType: 'none' | 'binary' | 'levels'; reasoningEfforts: string[]; reasoningMap: Record<string, string | null>; defaultReasoning?: string; serviceTiers: ServiceTier[]; speedModes: string[]; fastMode: FastMode; source: string; confidence: 'confirmed' | 'inferred' | 'unknown'; status: 'confirmed' | 'unsupported' | 'unknown' | 'verification_failed'; reasoningStatus?: 'confirmed' | 'unsupported' | 'unknown' | 'verification_failed'; serviceTierStatus?: 'confirmed' | 'unsupported' | 'unknown' | 'verification_failed'; apiMode?: ProviderApiMode; thinkingFormat?: string; requestOverrides?: Record<string, unknown>; updatedAt?: string | null; verificationError?: string };
+type ModelConnection = { status: 'unknown' | 'available' | 'unavailable' | 'queued' | 'running'; apiMode?: ProviderApiMode; baseUrl?: string; requestPath?: string; checkedAt?: string; httpStatus?: number; error?: string };
 type CapabilityProbeResult = { kind: 'connection' | 'reasoning' | 'service_tier'; option: string; mappedValue: string; status: 'accepted' | 'unsupported' | 'unknown'; error?: string };
 type CatalogInfo = { source: string; rich: boolean; modelIds?: string[]; url?: string; lastRefreshAt?: string | null; lastSuccessAt?: string | null; refreshError?: string; stale?: boolean };
-type ModelPayload = { name: string; provider: string; kind: ModelKind; protocol: ModelProtocol; model: string; models: string[]; baseUrl: string; apiKey: string; pricing: ModelPricing; providerKey?: string; oauthAccountId?: string; apiMode?: ProviderApiMode; apiModePreference?: ProviderApiModePreference; modelsUrl?: string; modelApiModes?: Record<string, ProviderApiMode>; compat?: ModelCompat; modelCompat?: Record<string, ModelCompat>; contextLimit?: number | null; capabilityMode: 'auto' | 'manual'; capabilityOverrides: Record<string, ModelCapabilityOverride>; runtimeRevision?: string };
-type ModelProfile = Omit<ModelPayload, 'apiKey'> & { id: string; hasApiKey: boolean; oauthAccountBindingRequired?: boolean; source?: 'demo' | 'hermes-studio' | 'hermes-profile' | 'manual'; profileName?: string; providerKey?: string; apiMode?: ProviderApiMode; apiModePreference?: ProviderApiModePreference; contextLimit?: number | null; runtimeRevision?: string };
-type ModelFetchResult = { models: string[]; capabilities: Record<string, ModelCapability>; catalog?: CatalogInfo };
+type ModelPayload = { name: string; provider: string; kind: ModelKind; protocol: ModelProtocol; model: string; models: string[]; baseUrl: string; apiKey: string; pricing: ModelPricing; pricingByModel: Record<string, ModelPricing>; modelConnections?: Record<string, ModelConnection>; availabilitySessionId?: string; providerKey?: string; oauthAccountId?: string; apiMode?: ProviderApiMode; apiModePreference?: ProviderApiModePreference; modelsUrl?: string; modelApiModes?: Record<string, ProviderApiMode>; compat?: ModelCompat; modelCompat?: Record<string, ModelCompat>; contextLimit?: number | null; capabilityMode: 'auto' | 'manual'; capabilityOverrides: Record<string, ModelCapabilityOverride>; runtimeRevision?: string };
+type ModelProfile = Omit<ModelPayload, 'apiKey'> & { id: string; hasApiKey: boolean; oauthAccountBindingRequired?: boolean; source?: 'demo' | 'hermes-studio' | 'hermes-profile' | 'manual' | 'cloud'; profileName?: string; providerKey?: string; apiMode?: ProviderApiMode; apiModePreference?: ProviderApiModePreference; contextLimit?: number | null; runtimeRevision?: string };
+type ModelFetchResult = { models: string[]; capabilities: Record<string, ModelCapability>; catalog?: CatalogInfo; baseUrl?: string; availabilitySessionId?: string; availability?: { id: string; active: boolean; counts: Record<string, number>; models: Record<string, ModelConnection> } };
 type ModelFetchContext = Partial<ModelPayload> & { modelId?: string };
 type FetchAvailableModels = (baseUrl: string, apiKey: string, context?: ModelFetchContext) => Promise<ModelFetchResult>;
 type SaveModel = (payload: ModelPayload, modelId?: string, persistedModels?: ModelProfile[]) => Promise<boolean>;
@@ -484,7 +529,7 @@ type Vault = {
   productCount: number;
   lastIndexedAt: string | null;
   needsRefresh: boolean;
-  kind: 'personal' | 'project';
+  kind: 'personal' | 'project' | 'company';
   manifestPath?: string;
   trustedRulePaths?: string[];
   indexVersion?: number;
@@ -516,7 +561,8 @@ type VaultSummary = {
   needsRefresh: boolean;
 };
 type WorkMessageArtifact = { id: string; name: string; kind?: string; path: string; relativePath?: string; size?: number };
-type ChatEvent = { id: string; agentId: string; agentName: string; agentAvatarUrl?: string; agentProfileRevision?: string; role: string; content: string; attachments?: Attachment[]; context?: MessageContext; changeSetId?: string; changeSummary?: { fileCount: number; additions: number; deletions: number }; workArtifacts?: WorkMessageArtifact[]; workFinalWorkflowId?: string; memoryIds?: string[]; handoffs?: Array<{ routeId: string; targetAgentId: string; targetAgentName: string; reason?: string; objective?: string; handoffReason?: string; status: 'pending' | 'starting' | 'running' | 'completed' | 'failed' | 'recorded'; error?: string }>; handoff?: { sourceAgentId?: string; sourceAgentName?: string; targetAgentId?: string; objective?: string; handoffReason?: string; reason?: string; sourceMessageId?: string }; reasoning?: string; externalRunId?: string; turnId?: string; mentionDepth?: number; parentMessageId?: string; routeReason?: string; runtimeId?: string; runtimeName?: string; modelId?: string; profileRevision?: string; resumeStrategy?: 'native_resumed' | 'handoff_resumed' | 'new_session' | 'unsupported' | 'failed' | ''; permissionCoverage?: 'host_enforced' | 'native_enforced' | 'partial' | 'unobservable' | ''; appliedSkillCount?: number; contentType?: 'plan' | 'plan_feedback' | 'collaboration_suggestion' | 'collaboration_plan_intro' | 'collaboration_plan_response' | 'workflow_final_delivery' | string; collaborationSuggestion?: { title: string; reason: string; sourceAgentId?: string }; planId?: string; planIntroForId?: string; planRevision?: number; processingDurationMs?: number; feedback?: 'up' | 'down' | null; createdAt?: string };
+type ColleagueDisplayBlock = { id: string; kind: 'text' | 'table' | 'chart' | 'code' | 'artifact' | 'exchange'; role?: string; content?: string; sourceAgentId?: string; targetAgentId?: string; metadata?: Record<string, unknown> };
+type ChatEvent = { id: string; agentId: string; agentName: string; agentAvatarUrl?: string; agentProfileRevision?: string; role: string; content: string; displayBlocks?: ColleagueDisplayBlock[]; presentationVersion?: number; presentationParsed?: boolean; attachments?: Attachment[]; context?: MessageContext; exchangeId?: string; messageKind?: 'normal' | 'exchange_started' | 'exchange_received' | 'exchange_message' | 'agent_user_notification' | 'exchange_result' | string; visibility?: 'user' | 'agent_exchange' | 'system' | string; targetAgentId?: string; sourceAgentId?: string; objective?: string; changeSetId?: string; changeSummary?: { fileCount: number; additions: number; deletions: number }; workArtifacts?: WorkMessageArtifact[]; workFinalWorkflowId?: string; memoryIds?: string[]; handoffs?: Array<{ routeId: string; targetAgentId: string; targetAgentName: string; reason?: string; objective?: string; handoffReason?: string; status: 'pending' | 'starting' | 'running' | 'completed' | 'failed' | 'recorded'; error?: string }>; handoff?: { sourceAgentId?: string; sourceAgentName?: string; targetAgentId?: string; objective?: string; handoffReason?: string; reason?: string; sourceMessageId?: string }; reasoning?: string; externalRunId?: string; turnId?: string; mentionDepth?: number; parentMessageId?: string; routeReason?: string; runtimeId?: string; runtimeName?: string; modelId?: string; profileRevision?: string; resumeStrategy?: 'native_resumed' | 'handoff_resumed' | 'new_session' | 'unsupported' | 'failed' | ''; permissionCoverage?: 'host_enforced' | 'native_enforced' | 'partial' | 'unobservable' | ''; appliedSkillCount?: number; contentType?: 'plan' | 'plan_feedback' | 'collaboration_suggestion' | 'collaboration_plan_intro' | 'collaboration_plan_response' | 'workflow_final_delivery' | string; collaborationSuggestion?: { title: string; reason: string; sourceAgentId?: string }; planId?: string; planIntroForId?: string; planRevision?: number; processingDurationMs?: number; feedback?: 'up' | 'down' | null; createdAt?: string };
 type RuntimeSessionSummary = { id: string; runtimeId: RuntimeId; agentId?: string; laneType: 'chat' | 'work_task'; laneId: string; lifecycleState: 'opening' | 'active' | 'parked' | 'restoring' | 'recovering' | 'stale' | 'closed' | 'failed'; nativeSessionId?: string; resumeStrategy?: string; lastError?: string };
 type AttachmentDraft = { localId: string; file: File; previewUrl: string; status: 'uploading' | 'ready' | 'error'; attachment?: Attachment; error?: string };
 const attachmentAcceptValue = [
@@ -553,7 +599,7 @@ type CollaborationTaskDetail = {
   artifacts: Array<{ id: string; taskId?: string; path: string; status: string; metadata?: Record<string, any>; publishedAt?: string | null; createdAt: string }>;
   interventions: Array<{ id: string; status: string; message: string; createdAt: string }>;
 };
-type InboxItem = { id: string; cursor: number; workspaceId: string; threadId: string; threadTitle?: string; workflowId?: string | null; taskId?: string | null; type: 'workflow_completed' | 'workflow_failed' | 'finalization_failed' | 'approval_required' | 'answer_required'; title: string; summary: string; priority: 'normal' | 'important' | 'urgent'; actionRequired: boolean; readAt?: string | null; resolvedAt?: string | null; createdAt: string; updatedAt: string };
+type InboxItem = { id: string; cursor: number; workspaceId: string; threadId: string; threadTitle?: string; workflowId?: string | null; taskId?: string | null; type: 'workflow_completed' | 'workflow_failed' | 'finalization_failed' | 'approval_required' | 'answer_required' | 'company_update'; title: string; summary: string; priority: 'normal' | 'important' | 'urgent'; actionRequired: boolean; metadata?: { company?: { nav?: string; tab?: 'overview' | 'organization' | 'goals' | 'projects' | 'recruitment' | 'discussions' | 'knowledge' | 'billing'; entityId?: string } }; readAt?: string | null; resolvedAt?: string | null; createdAt: string; updatedAt: string };
 type ThreadCollaboration = { kind: string; activeAgentId?: string | null; lastMentionedAgentId?: string | null; lastMentionedAgentName?: string; maxMentionDepth?: number | 'unlimited'; lastRoutedAt?: string | null; lastRouteReason?: string; workflows?: CollaborationWorkflow[]; activeWorkflowId?: string; eventCursor?: number; events?: CollaborationEvent[] };
 type ContextPacket = {
   title: string;
@@ -562,13 +608,17 @@ type ContextPacket = {
   policy: string;
 };
 type ThreadMode = 'workspace' | 'direct';
-type ConversationContext = { personal: { enabled: boolean; mode: 'inherit' | 'on' | 'off'; source: 'thread' | 'workspace' | 'direct'; label: string; vaultId?: string | null; vaultName?: string }; project: { id: string; name: string } | null; label: string };
+type ConversationContext = { personal: { enabled: boolean; mode: 'inherit' | 'on' | 'off'; source: 'thread' | 'workspace' | 'direct' | 'company'; label: string; vaultId?: string | null; vaultName?: string }; project: { id: string; name: string } | null; label: string };
 type PermissionMode = 'manual' | 'smart' | 'off';
 type AgentModelOverrides = Record<string, string>;
 type AgentRunOverride = { reasoningEffort?: string; speedMode?: string };
 type AgentRunOverrides = Record<string, AgentRunOverride>;
 type AgentRuntimeOverrides = Record<string, RuntimeId>;
 type UserProfile = { avatarUrl: string; nickname: string; bio: string; age: string; hobbies: string; occupation: string; defaultAgentAddress: string; otherAgentAddress: string; completedAt: string; updatedAt: string };
+type DesktopAuthState = { status: 'local' | 'connecting' | 'authenticated'; user: { sub: string; username?: string; name?: string; email?: string; avatar?: string } | null; error?: string };
+type CloudAccountState = { authenticated: boolean; userSub?: string | null; profile: { displayName?: string; plan?: 'normal' | 'pro'; planExpiresAt?: string | null } | null; wallet: { currency: 'CNY'; availableMicroyuan: string; reservedMicroyuan: string; availableYuan: string; paidAvailableMicroyuan?: string; bonusAvailableMicroyuan?: string; paidReservedMicroyuan?: string; bonusReservedMicroyuan?: string; totalRechargeMicroyuan: string; totalBonusMicroyuan: string; totalSpentMicroyuan: string; monthSpentMicroyuan: string } | null; error?: string };
+type CloudUsageRecord = { requestId: string; upstreamRequestId?: string | null; model: string; status: string; createdAt: string; inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheCreationTokens?: number; reasoningTokens?: number; totalTokens?: number; retailDeductionMicroyuan?: string };
+type CloudOfficialModel = { id: string; name: string; enabled: boolean; prices: { inputMicroyuanPerMillion: string; outputMicroyuanPerMillion: string; cacheReadMicroyuanPerMillion: string; cacheCreationMicroyuanPerMillion: string | null }; priceRange?: { inputMin: string | null; inputMax: string | null; outputMin: string | null; outputMax: string | null; cacheReadMin: string | null; cacheReadMax: string | null; cacheCreationMin: string | null; cacheCreationMax: string | null } | null };
 type Thread = {
   id: string;
   spaceId?: string | null;
@@ -614,8 +664,14 @@ type Thread = {
   forkedFromThreadId?: string | null;
   forkedFromMessageId?: string | null;
   branchRootThreadId?: string | null;
+  threadKind?: ThreadKind;
+  ownerAgentId?: string | null;
+  groupDescription?: string;
+  groupAvatarUrl?: string;
 };
-type ThreadSummary = { id: string; spaceId?: string | null; workspaceId: string | null; workspaceRootPath?: string; title: string; mode: ThreadMode; executionMode?: 'chat' | 'work'; collaborationMode?: CollaborationMode; activePlanId?: string; workerOutputMode?: 'summary' | 'all'; primaryAgentId: string | null; primaryAgentName?: string; defaultAgentId?: string | null; activeAgentId?: string | null; participantAgentIds: string[]; followMode?: FollowMode; permissionMode?: PermissionMode; agentModelOverrides?: AgentModelOverrides; agentRunOverrides?: AgentRunOverrides; agentRuntimeOverrides?: AgentRuntimeOverrides; agentHarnessBindings?: Record<string, { harnessId: HarnessId }>; runtimeId?: RuntimeId; vaultId: string | null; vaultName: string; personalKnowledgeMode?: 'inherit' | 'on' | 'off'; context?: ConversationContext; updatedAt: string; preview: string; engine?: 'simulate' | 'hermes-studio' | 'model-provider' | 'workspace-group' | 'hermes-agent'; artifactCount?: number; lastArtifactName?: string; runStatus?: 'idle' | 'running' | 'failed'; archivedAt?: string | null; pinnedAt?: string | null; forkedFromThreadId?: string | null; forkedFromMessageId?: string | null; branchRootThreadId?: string | null };
+type ThreadSummary = { id: string; spaceId?: string | null; workspaceId: string | null; workspaceRootPath?: string; title: string; mode: ThreadMode; executionMode?: 'chat' | 'work'; collaborationMode?: CollaborationMode; activePlanId?: string; workerOutputMode?: 'summary' | 'all'; primaryAgentId: string | null; primaryAgentName?: string; defaultAgentId?: string | null; activeAgentId?: string | null; participantAgentIds: string[]; followMode?: FollowMode; permissionMode?: PermissionMode; agentModelOverrides?: AgentModelOverrides; agentRunOverrides?: AgentRunOverrides; agentRuntimeOverrides?: AgentRuntimeOverrides; agentHarnessBindings?: Record<string, { harnessId: HarnessId }>; runtimeId?: RuntimeId; vaultId: string | null; vaultName: string; personalKnowledgeMode?: 'inherit' | 'on' | 'off'; context?: ConversationContext; updatedAt: string; preview: string; latestAgentReplyAt?: string; engine?: 'simulate' | 'hermes-studio' | 'model-provider' | 'workspace-group' | 'hermes-agent'; artifactCount?: number; lastArtifactName?: string; runStatus?: 'idle' | 'running' | 'failed'; archivedAt?: string | null; pinnedAt?: string | null; forkedFromThreadId?: string | null; forkedFromMessageId?: string | null; branchRootThreadId?: string | null; threadKind?: ThreadKind; ownerAgentId?: string | null; groupDescription?: string; groupAvatarUrl?: string };
+type ColleagueDraftSnapshot = { originThreadId: string; originScrollTop: number; originInput: string };
+type AgentExchange = { id: string; routeId: string; sourceAgentId: string; targetAgentId: string; sourceHomeThreadId?: string; targetHomeThreadId?: string; objective: string; reason: string; contextSummary?: string; status: 'created' | 'delivered' | 'running' | 'summarizing' | 'completed' | 'failed' | 'cancelled'; messages: Array<{ id: string; fromAgentId: string; toAgentId: string; content: string; createdAt: string }>; createdAt: string; updatedAt: string; error?: string };
 type ActiveHermesRun = { runId: string; hostRunId?: string; sessionId: string; threadId: string; turnId?: string };
 type ThreadRunState = {
   runId: string;
@@ -803,11 +859,19 @@ type Workspace = { id: string; spaceId?: string | null; name: string; rootPath: 
 type PinnedNav = Record<string, boolean>;
 type RailConfirm = { kind: 'thread' | 'workspace'; id: string; title: string } | null;
 type RenameDialogTarget = { kind: 'thread' | 'workspace'; id: string; title: string } | null;
-type RailContextMenuSource = { kind: 'thread'; thread: ThreadSummary } | { kind: 'workspace'; workspace: Workspace } | { kind: 'space'; space: Space };
+type RailContextMenuSource = { kind: 'thread'; thread: ThreadSummary } | { kind: 'workspace'; workspace: Workspace } | { kind: 'space'; space: Space } | { kind: 'agent'; agent: Agent };
 type RailContextMenuRect = { left: number; top: number; right: number; bottom: number; width: number; height: number };
 type RailContextMenuTarget = RailContextMenuSource & { x: number; y: number; anchorRect?: RailContextMenuRect; sidebarRect?: RailContextMenuRect };
+type ColleagueItemRef = `agent:${string}` | `thread:${string}`;
+type ColleagueSection = { id: string; name: string; itemIds: ColleagueItemRef[]; agentIds?: string[]; collapsed?: boolean };
+type ColleagueDropTarget = { sectionId: string; beforeItemId?: ColleagueItemRef };
+type ColleagueSectionEdit = { id: string; draft: string; originalName: string; isNew: boolean; originSections?: ColleagueSection[] };
+type ColleagueDragSnapshot = { sections: ColleagueSection[]; itemId: ColleagueItemRef };
 type AppLaunchPhase = LaunchPhase | 'done';
 type WorkbenchUiSettings = {
+  navigationMode?: 'workbench' | 'colleagues';
+  colleagueSections?: ColleagueSection[];
+  colleagueHiddenAgentIds?: string[];
   defaultProfile?: string;
   defaultModel?: string;
   defaultAgentId?: string;
@@ -826,6 +890,8 @@ type WorkbenchUiSettings = {
   agentMentionMaxDepth?: number | 'unlimited';
   libraryCollapsed?: boolean;
   sidebarCollapsed?: boolean;
+  colleagueSidebarCompact?: boolean;
+  colleagueLastThreadId?: string;
   sidebarWidth?: number;
   macSidebarWidth?: number;
   macSidebarWidthVersion?: number;
@@ -1163,16 +1229,16 @@ type KanbanBoard = {
   archived?: boolean;
 };
 type MonitoringLog = { source: string; file?: string; level: 'info' | 'warn' | 'error' | string; message: string };
-type ModelUsageRow = { key: string; provider: string; modelId: string; modelName: string; requests: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreationTokens: number; totalTokens: number; realTotalTokens: number; totalCost: number; pricing?: ModelPricing & { source?: string }; pricingSource?: string; estimatedRequests: number; lastUsedAt?: string | null; dataSources?: Record<string, number> };
-type UsageEntry = { id?: string; createdAt?: string; provider: string; modelId: string; modelName: string; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreationTokens: number; totalTokens: number; realTotalTokens: number; totalCost: number; pricing?: ModelPricing & { source?: string }; pricingSource?: string; estimated?: boolean; dataSource?: string; threadTitle?: string; agentNames?: string[]; profileName?: string };
+type ModelUsageRow = { key: string; provider: string; modelId: string; modelName: string; requests: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreationTokens: number; totalTokens: number; realTotalTokens: number; totalCost: number; currency?: 'USD' | 'CNY'; costType?: 'actual' | 'estimated' | 'none'; pricing?: ModelPricing & { source?: string }; pricingSource?: string; estimatedRequests: number; lastUsedAt?: string | null; dataSources?: Record<string, number> };
+type UsageEntry = { id?: string; createdAt?: string; provider: string; modelId: string; modelName: string; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreationTokens: number; totalTokens: number; realTotalTokens: number; totalCost: number; currency?: 'USD' | 'CNY'; costType?: 'actual' | 'estimated' | 'none'; status?: string; requestId?: string; pricing?: ModelPricing & { source?: string }; pricingSource?: string; estimated?: boolean; dataSource?: string; threadTitle?: string; agentNames?: string[]; profileName?: string };
 type UsageDay = { day: string; requests: number; totalTokens: number; realTotalTokens: number; totalCost: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreationTokens: number };
 type UsageSource = { source: string; requests: number; totalTokens: number; realTotalTokens: number; totalCost: number };
 type UsageProfile = { profileName: string; requests: number; totalTokens: number; realTotalTokens: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreationTokens: number; totalCost: number };
-type UsageRangeMode = 'today' | '7' | '15' | '30' | '90' | '180' | '365';
+type UsageRangeMode = 'today' | '3' | '7' | '15' | '30' | '90' | '365' | 'custom';
 type AnalysisTab = 'cost' | 'trend' | 'requests' | 'ranking';
 type UsageTrendPoint = { key: string; label: string; requests: number; inputTokens: number; outputTokens: number; cacheCreationTokens: number; cacheReadTokens: number; realTotalTokens: number; cost: number };
-type ModelMetricRow = { key: string; provider: string; modelName: string; requests: number; realTotalTokens: number; totalCost: number; share: number; color: string };
-type DonutMetricRow = { key: string; modelName: string; requests: number; realTotalTokens: number; totalCost: number; share: number; displayShare: number; color: string };
+type ModelMetricRow = { key: string; provider: string; modelName: string; requests: number; realTotalTokens: number; totalCost: number; currency?: 'USD' | 'CNY'; share: number; color: string };
+type DonutMetricRow = { key: string; modelName: string; requests: number; realTotalTokens: number; totalCost: number; currency?: 'USD' | 'CNY'; share: number; displayShare: number; color: string };
 type ModuleUsageRow = { name: string; category?: string; profiles?: number; enabledProfiles?: number; useCount: number; viewCount: number; patchCount: number; lastUsedAt?: string | null };
 type ModelRunDiagnostic = { id: string; runId?: string; createdAt: string; updatedAt?: string; completedAt?: string; agentName?: string; profileName?: string; provider: string; providerKey?: string; model: string; transport: string; requestedReasoning: string; effectiveReasoning: string; requestedServiceTier: string; effectiveServiceTier: string; mappedParameters?: Record<string, unknown>; status: 'starting' | 'sent' | 'completed' | 'failed' | 'cancelled'; evidenceStatus: 'pending' | 'confirmed' | 'unconfirmed' | 'not_applicable'; reasoningTokens?: number; confirmedServiceTier?: string; durationMs?: number; error?: string };
 type MonitoringSummary = {
@@ -1246,15 +1312,16 @@ const navItems = [
   { id: 'plugins', label: '插件中心', icon: Boxes, placement: 'settings' },
   { id: 'inbox', label: '收件箱', icon: Bell, placement: 'rail' },
   { id: 'kanban', label: '协作', icon: Boxes, placement: 'rail' },
+  { id: 'company', label: '公司', icon: Building2, placement: 'rail' },
   { id: 'jobs', label: '定时任务', icon: Clock3, placement: 'settings' },
-  { id: 'monitoring', label: '监控', icon: Activity, placement: 'settings' },
+  { id: 'monitoring', label: '用量与监控', icon: Activity, placement: 'settings' },
   { id: 'models', label: '模型配置', icon: Bot, placement: 'settings' },
   { id: 'org', label: 'Agent 配置', icon: Network, placement: 'hidden' },
   { id: 'settings', label: '设置', icon: Settings, placement: 'system' },
 ];
 const railNavItems = navItems.filter((item) => item.placement === 'rail');
-const managementNavIds = new Set(['settings', 'org', 'models', 'channels', 'plugins', 'inbox', 'kanban', 'jobs', 'monitoring']);
-const workspaceSurfaceNavIds = new Set(['inbox', 'kanban']);
+const managementNavIds = new Set(['settings', 'org', 'models', 'channels', 'plugins', 'inbox', 'kanban', 'company', 'jobs', 'monitoring']);
+const workspaceSurfaceNavIds = new Set(['inbox', 'kanban', 'company']);
 const defaultProductSpaceTheme: SpaceThemePalette = {
   accentColor: '#dce8e3',
   sidebarBg: '#f3f7f5',
@@ -1307,7 +1374,66 @@ const spaceIconLabels: Record<string, string> = {
   library: 'Library',
 };
 
+function AgentExchangeView({ exchange, agents, onClose }: { exchange: AgentExchange; agents: Agent[]; onClose: () => void }) {
+  const source = agents.find((agent) => agent.id === exchange.sourceAgentId);
+  const target = agents.find((agent) => agent.id === exchange.targetAgentId);
+  const reduceMotion = useReducedMotion();
+  const backdropTransition = { duration: reduceMotion ? 0 : .18, ease: [0.22, 1, 0.36, 1] as const };
+  const panelTransition = { duration: reduceMotion ? 0 : .26, ease: [0.22, 1, 0.36, 1] as const };
+  return (
+    <motion.div className="agent-exchange-backdrop" role="dialog" aria-modal="true" aria-labelledby="agent-exchange-title" initial={reduceMotion ? false : { opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={backdropTransition}>
+      <motion.section className="agent-exchange-view" initial={reduceMotion ? false : { y: '100%', opacity: .96 }} animate={{ y: 0, opacity: 1 }} exit={{ y: '100%', opacity: .96 }} transition={panelTransition}>
+        <header className="agent-exchange-head">
+          <div className="agent-exchange-participants">
+            {source && <AgentAvatar agent={source} size="md" />}
+            <span className="agent-exchange-arrow">↔</span>
+            {target && <AgentAvatar agent={target} size="md" />}
+            <div>
+              <h2 id="agent-exchange-title">{source?.name || exchange.sourceAgentId} ↔ {target?.name || exchange.targetAgentId}</h2>
+            </div>
+          </div>
+        </header>
+        <div className="agent-exchange-saved"><strong>Showing saved messages</strong><span>This conversation may be out of date and will refresh when the connection returns</span></div>
+        <main className="agent-exchange-transcript">
+          <div className="agent-exchange-transcript-label">Bot exchange transcript</div>
+          {exchange.createdAt && <div className="agent-exchange-date">{formatExchangeDate(exchange.createdAt)}</div>}
+          {exchange.messages.map((item) => {
+            const from = agents.find((agent) => agent.id === item.fromAgentId);
+            const isTarget = item.fromAgentId === exchange.targetAgentId;
+            return (
+              <article className={`agent-exchange-bubble-row ${isTarget ? 'is-target' : 'is-source'}`} key={item.id}>
+                {from ? <AgentAvatar agent={from} size="sm" /> : <span className="agent-avatar sm">{(item.fromAgentId || '?').slice(0, 1)}</span>}
+                <div className="agent-exchange-bubble-wrap">
+                  <span className="agent-exchange-author">{from?.name || item.fromAgentId}{item.createdAt ? ` ${formatExchangeTime(item.createdAt)}` : ''}</span>
+                  <div className="agent-exchange-bubble">{item.content}</div>
+                </div>
+              </article>
+            );
+          })}
+          {!exchange.messages.length && <div className="agent-exchange-empty">等待 Agent 回复…</div>}
+        </main>
+        <footer className="agent-exchange-foot">
+          <span className="agent-exchange-readonly"><strong>Read-only Agent conversation</strong><span>This chat is view-only</span></span>
+          <button type="button" className="agent-exchange-close" onClick={onClose}>Close Chat</button>
+        </footer>
+      </motion.section>
+    </motion.div>
+  );
+}
+
+function AgentExchangeMarker({ message, agents, messages = [], onOpen }: { message: ChatEvent; agents: Agent[]; messages?: ChatEvent[]; onOpen: () => void }) {
+  const marker = resolveAgentExchangeMarker(message, agents, messages);
+  return <div className="agent-exchange-marker" data-exchange-marker="true">
+    <span className="agent-exchange-marker-prefix">{marker.prefix}</span>
+    {marker.agent ? <button type="button" className="agent-exchange-marker-agent" onClick={onOpen} aria-label={`查看与 ${marker.name} 的通讯`}>
+      <AgentAvatar agent={marker.agent as Agent} size="sm" />
+      <span className="agent-exchange-marker-name">{marker.name}</span>
+    </button> : <span className="agent-exchange-marker-name">{marker.name}</span>}
+  </div>;
+}
+
 function App() {
+  const reduceMotion = Boolean(useReducedMotion());
   const launchQaMode = import.meta.env.DEV ? new URLSearchParams(window.location.search).get('launchQa') || '' : '';
   const isDesktopShell = Boolean(window.frakioDesktop);
   const isWorkbenchShell = true;
@@ -1319,6 +1445,7 @@ function App() {
   const canSelectFolder = Boolean(window.frakioDesktop?.selectFolder);
   const launchMaterialSnapshotRef = useRef<LaunchMaterialSnapshot>(readLaunchMaterialSnapshot(isMacDesktop));
   const [activeNav, setActiveNav] = useState('council');
+  const [companyFocus, setCompanyFocus] = useState<{ tab: 'overview' | 'organization' | 'goals' | 'projects' | 'recruitment' | 'discussions' | 'knowledge' | 'billing'; entityId: string }>({ tab: 'overview', entityId: '' });
   const [agents, setAgents] = useState<Agent[]>([]);
   const [models, setModels] = useState<ModelProfile[]>([]);
   const [modelCapabilities, setModelCapabilities] = useState<Record<string, ModelCapability>>({});
@@ -1347,7 +1474,12 @@ function App() {
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const [conversations, setConversations] = useState<ThreadSummary[]>([]);
+  const [colleagueGroups, setColleagueGroups] = useState<ThreadSummary[]>([]);
   const [activeThread, setActiveThread] = useState<Thread | null>(null);
+  const threadCacheRef = useRef<Map<string, Thread>>(new Map());
+  const [colleagueNewBoundary, setColleagueNewBoundary] = useState<{ threadId: string; messageId: string } | null>(null);
+  const colleagueMessageActivityRef = useRef<{ threadId: string; knownIds: Set<string>; lastActivityAt: number }>({ threadId: '', knownIds: new Set(), lastActivityAt: Date.now() });
+  const colleagueNewBoundaryTimerRef = useRef<number | null>(null);
   const [selectedThreadId, setSelectedThreadId] = useState('');
   const [openingThreadId, setOpeningThreadId] = useState('');
   const [threadOpenError, setThreadOpenError] = useState('');
@@ -1406,11 +1538,21 @@ function App() {
   const [messageAgentConfigOpenId, setMessageAgentConfigOpenId] = useState('');
   const [activeOverviewRoundId, setActiveOverviewRoundId] = useState('');
   const [agentPickerOpen, setAgentPickerOpen] = useState(false);
+  const [colleagueDraftOpen, setColleagueDraftOpen] = useState(false);
+  const [colleagueAgentPickerOpen, setColleagueAgentPickerOpen] = useState(false);
+  const [colleagueSelectedAgentIds, setColleagueSelectedAgentIds] = useState<string[]>([]);
+  const [colleagueAgentSearch, setColleagueAgentSearch] = useState('');
+  const [colleagueDraftNeedsGroup, setColleagueDraftNeedsGroup] = useState(false);
+  const colleagueDraftSnapshotRef = useRef<ColleagueDraftSnapshot | null>(null);
+  const colleagueDraftPreviewRevisionRef = useRef(0);
+  const colleagueDraftThreadPromiseRef = useRef<Promise<Thread | null> | null>(null);
+  const colleagueAgentCreationFromDraftRef = useRef(false);
+  const colleagueAgentSearchRef = useRef<HTMLInputElement | null>(null);
+  const colleagueWindowBannerRef = useRef<HTMLDivElement | null>(null);
   const [agentModelEditorId, setAgentModelEditorId] = useState<string | null>(null);
   const [projectModalOpen, setProjectModalOpen] = useState(false);
   const [projectModalPurpose, setProjectModalPurpose] = useState<'create' | 'convert'>('create');
   const [projectMode, setProjectMode] = useState<'create' | 'existing'>('create');
-  const [projectKnowledgeProfile, setProjectKnowledgeProfile] = useState<'personal' | 'team'>('personal');
   const [projectName, setProjectName] = useState('');
   const [projectRootPath, setProjectRootPath] = useState('');
   const [projectParentPath, setProjectParentPath] = useState(defaultProjectParentPath);
@@ -1427,10 +1569,12 @@ function App() {
   const [inboxActionCount, setInboxActionCount] = useState(0);
   const [inboxLoading, setInboxLoading] = useState(true);
   const [inboxError, setInboxError] = useState('');
+  const [exchangePreview, setExchangePreview] = useState<AgentExchange | null>(null);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('workbench');
   const [libraryCollapsed, setLibraryCollapsed] = useState(false);
+  const [colleagueRailOpen, setColleagueRailOpen] = useState(false);
   const [rightRailTab, setRightRailTab] = useState<RightRailTab>('collaboration');
   const [openRightRailTabs, setOpenRightRailTabs] = useState<RightRailTab[]>([]);
   const [collaborationTaskRequest, setCollaborationTaskRequest] = useState<{ id: string; threadId: string; workflowId?: string; taskId?: string } | null>(null);
@@ -1438,6 +1582,13 @@ function App() {
   const [draftContext, setDraftContext] = useState<MessageContext>({ browserAnnotations: [], reviewComments: [] });
   const [overviewOpen, setOverviewOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [colleagueSidebarCompact, setColleagueSidebarCompact] = useState(false);
+  const [colleagueDragItem, setColleagueDragItem] = useState<ColleagueItemRef | null>(null);
+  const [colleagueDragPreviewSections, setColleagueDragPreviewSections] = useState<ColleagueSection[] | null>(null);
+  const [colleagueDropTarget, setColleagueDropTarget] = useState<ColleagueDropTarget | null>(null);
+  const [colleagueSectionEdit, setColleagueSectionEdit] = useState<ColleagueSectionEdit | null>(null);
+  const colleagueDragSnapshotRef = useRef<ColleagueDragSnapshot | null>(null);
+  const colleagueSectionInputRef = useRef<HTMLInputElement | null>(null);
   const [macSidebarOverlayOpen, setMacSidebarOverlayOpen] = useState(false);
   const [macSidebarOverlayClosing, setMacSidebarOverlayClosing] = useState(false);
   const macSidebarOverlayVisibleRef = useRef(false);
@@ -1446,9 +1597,15 @@ function App() {
   const [sidebarWidth, setSidebarWidth] = useState(activeDefaultSidebarWidth);
   const [contextWidth, setContextWidth] = useState(defaultContextWidth);
   const [pinnedNav, setPinnedNav] = useState<PinnedNav>(() => Object.fromEntries(railNavItems.map((item) => [item.id, true])));
+  const [colleagueSections, setColleagueSections] = useState<ColleagueSection[]>([{ id: 'unassigned', name: '未分组会话', itemIds: [], collapsed: false }]);
   const [userProfile, setUserProfile] = useState<UserProfile>({ avatarUrl: '', nickname: '', bio: '', age: '', hobbies: '', occupation: '', defaultAgentAddress: '', otherAgentAddress: '', completedAt: '', updatedAt: '' });
   const [userProfileLoaded, setUserProfileLoaded] = useState(false);
-  const [uiSettings, setUiSettings] = useState<WorkbenchUiSettings>({ sendKey: 'enter', density: 'comfortable', appearance: 'system', streamingResponses: true, showReasoning: true, richToolDescriptions: true, defaultAgentId: '', fallbackDecisionAgentId: '', defaultPermissionMode: 'manual', contextTriggerTokens: 500000, groupChatTriggerTokens: 100000, historyTailMessages: 10, agentMentionMaxDepth: 2 });
+  const [authState, setAuthState] = useState<DesktopAuthState>({ status: 'local', user: null });
+  const [cloudAccount, setCloudAccount] = useState<CloudAccountState>({ authenticated: false, profile: null, wallet: null });
+  const [cloudUsage, setCloudUsage] = useState<CloudUsageRecord[]>([]);
+  const cloudRefreshSerialRef = useRef(0);
+  const [cloudModels, setCloudModels] = useState<CloudOfficialModel[]>([]);
+  const [uiSettings, setUiSettings] = useState<WorkbenchUiSettings>({ navigationMode: 'workbench', sendKey: 'enter', density: 'comfortable', appearance: 'system', streamingResponses: true, showReasoning: true, richToolDescriptions: true, defaultAgentId: '', fallbackDecisionAgentId: '', defaultPermissionMode: 'manual', contextTriggerTokens: 500000, groupChatTriggerTokens: 100000, historyTailMessages: 10, agentMentionMaxDepth: 2 });
   const [desktopAppearanceDark, setDesktopAppearanceDark] = useState(false);
   const [telemetryStatus, setTelemetryStatus] = useState<TelemetryStatus | null>(null);
   const [showTelemetryNotice, setShowTelemetryNotice] = useState(false);
@@ -1465,10 +1622,74 @@ function App() {
   const [desktopUpdateState, setDesktopUpdateState] = useState<DesktopUpdateState | null>(null);
   const [desktopUpdatePopoverOpen, setDesktopUpdatePopoverOpen] = useState(false);
   const [isImportingHermes, setIsImportingHermes] = useState(false);
-  const [vaultPathInput, setVaultPathInput] = useState('');
-  const [vaultError, setVaultError] = useState('');
-  const [vaultBusy, setVaultBusy] = useState<Record<string, 'index' | 'delete' | 'keep' | 'detach'>>({});
   const [modelError, setModelError] = useState('');
+  useEffect(() => {
+    if (!exchangePreview || !['created', 'delivered', 'running', 'summarizing'].includes(exchangePreview.status)) return;
+    let cancelled = false;
+    const refresh = async () => {
+      const response = await fetch(`/api/agent-exchanges/${encodeURIComponent(exchangePreview.id)}`).catch(() => null);
+      if (!response?.ok || cancelled) return;
+      const data = await response.json().catch(() => ({}));
+      if (data.exchange && !cancelled) setExchangePreview(data.exchange);
+    };
+    const timer = window.setInterval(() => void refresh(), 1200);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [exchangePreview?.id, exchangePreview?.status]);
+  useEffect(() => {
+    const auth = window.frakioDesktop?.auth;
+    if (!auth) return;
+    const apply = (state: DesktopAuthState) => {
+      const serial = ++cloudRefreshSerialRef.current;
+      setAuthState(state);
+      void refreshCloudAccount(state, serial);
+    };
+    void auth.getState?.().then((state) => state && apply(state));
+    return auth.onStateChanged?.(apply);
+  }, []);
+
+  async function refreshCloudAccount(state = authState, serial = ++cloudRefreshSerialRef.current) {
+    const officialModels = await Promise.resolve(window.frakioDesktop?.cloud?.getModels?.()).catch(() => null);
+    if (serial !== cloudRefreshSerialRef.current) return;
+    if (officialModels) setCloudModels(officialModels);
+    if (state.status !== 'authenticated' || !window.frakioDesktop?.cloud) {
+      setCloudAccount({ authenticated: false, profile: null, wallet: null });
+      setCloudUsage([]);
+      const data = await fetch('/api/models').then((response) => response.json()).catch(() => null);
+      if (data?.models) setModels(data.models);
+      return;
+    }
+    try {
+      const [account, usage] = await Promise.all([
+        window.frakioDesktop.cloud.getAccount?.(),
+        window.frakioDesktop.cloud.getUsage?.(100),
+      ]);
+      if (serial !== cloudRefreshSerialRef.current) return;
+      if (account?.userSub && account.userSub !== state.user?.sub) return;
+      if (account) setCloudAccount(account);
+      if (usage && (!usage.userSub || usage.userSub === state.user?.sub)) setCloudUsage(usage.items || []);
+      const data = await fetch('/api/models').then((response) => response.json()).catch(() => null);
+      if (data?.models) setModels(data.models);
+    } catch (error) {
+      setCloudAccount({ authenticated: true, profile: null, wallet: null, error: cloudActionErrorMessage(error, 'Cloud 账户读取失败。') });
+    }
+  }
+
+  useEffect(() => {
+    if (authState.status !== 'authenticated' || !window.frakioDesktop?.cloud) return;
+    const refresh = () => void refreshCloudAccount(authState);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') refresh();
+    };
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    const interval = window.setInterval(refresh, 15_000);
+    return () => {
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.clearInterval(interval);
+    };
+  }, [authState]);
+
   const [runUiByThreadId, setRunUiByThreadId] = useState<Record<string, RunUiState>>({});
   const [runPresentationsByThreadId, setRunPresentationsByThreadId] = useState<Record<string, Record<string, RunPresentationUi>>>({});
   const liveRunSubscriptionKeysRef = useRef<Set<string>>(new Set());
@@ -1483,6 +1704,7 @@ function App() {
   const agentCreationRequestIdRef = useRef('');
   const [selectedOrgAgentId, setSelectedOrgAgentId] = useState('');
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
+  const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [profileInspector, setProfileInspector] = useState<ProfileInspectorState>({ target: null, draft: '', original: '', loading: false, saving: false, error: '', errorStage: '', saved: false });
   const profileInspectorRequestRef = useRef(0);
   const [launchPhase, setLaunchPhase] = useState<AppLaunchPhase>(launchQaMode === 'installing' ? 'installing' : launchQaMode === 'welcome' ? 'welcome' : 'booting');
@@ -2057,6 +2279,15 @@ function App() {
   }, [activeThread?.id, activeThread?.workspaceId, input]);
 
   useEffect(() => {
+    if (!activeThread?.id) return;
+    threadCacheRef.current.set(activeThread.id, activeThread);
+    if (threadCacheRef.current.size > 24) {
+      const oldestId = threadCacheRef.current.keys().next().value;
+      if (oldestId && oldestId !== activeThread.id) threadCacheRef.current.delete(oldestId);
+    }
+  }, [activeThread]);
+
+  useEffect(() => {
     const thread = activeThread;
     if (!thread?.id) return undefined;
     const flush = () => writeThreadDraft(thread, input);
@@ -2301,6 +2532,7 @@ function App() {
     if (threadUserScrollIntentTimerRef.current !== null) window.clearTimeout(threadUserScrollIntentTimerRef.current);
     if (copiedMessageTimerRef.current !== null) window.clearTimeout(copiedMessageTimerRef.current);
     if (shellSurfaceTransitionTimerRef.current !== null) window.clearTimeout(shellSurfaceTransitionTimerRef.current);
+    if (colleagueNewBoundaryTimerRef.current !== null) window.clearTimeout(colleagueNewBoundaryTimerRef.current);
   }, []);
 
   useEffect(() => {
@@ -2325,6 +2557,16 @@ function App() {
   const launchWelcomeAvatarUrl = userProfile.avatarUrl || launchUserAvatarSnapshot || '';
   const activeComposerAgentId = activeThread?.activeAgentId || activeThread?.collaboration?.activeAgentId || activeThread?.defaultAgentId || activeThread?.primaryAgentId || globalDefaultAgentId;
   const activeComposerAgent = agents.find((agent) => agent.id === activeComposerAgentId) || agents[0] || null;
+  const activeColleagueGroup = uiSettings.navigationMode === 'colleagues' && activeThread
+    ? colleagueGroups.find((group) => group.id === activeThread.id) || null
+    : null;
+  const activeColleagueAgents = activeColleagueGroup
+    ? activeColleagueGroup.participantAgentIds.map((id) => agents.find((agent) => agent.id === id)).filter(Boolean) as Agent[]
+    : activeComposerAgent ? [activeComposerAgent] : [];
+  const selectedColleagueAgents = colleagueSelectedAgentIds.map((id) => agents.find((agent) => agent.id === id)).filter(Boolean) as Agent[];
+  const normalizedColleagueAgentSearch = colleagueAgentSearch.trim().toLocaleLowerCase();
+  const filteredColleagueAgents = agents.filter((agent) => !colleagueSelectedAgentIds.includes(agent.id) && (!normalizedColleagueAgentSearch
+    || `${agent.name} ${agent.role}`.toLocaleLowerCase().includes(normalizedColleagueAgentSearch)));
   const activeComposerRuntimeId = effectiveRuntimeForAgentUi(activeComposerAgent, activeThread);
   const newChatRuntimeId = newChatRuntimeOverride || effectiveRuntimeForAgentUi(newChatAgent, null);
   const localProfilesForComposer = hermesRuntime?.profiles?.length ? hermesRuntime.profiles : hermesBootstrap?.profiles || hermesStatus?.profiles || [];
@@ -2335,6 +2577,37 @@ function App() {
   const activeThreadModelOverride = activeComposerAgent ? activeThread?.agentModelOverrides?.[activeComposerAgent.id] || '' : '';
   const activeThreadRunOverride = activeComposerAgent ? activeThread?.agentRunOverrides?.[activeComposerAgent.id] || {} : {};
   const activeComposerProfileModelValue = activeThreadModelOverride || (activeComposerAgent ? modelValueForAgent(activeComposerAgent, models, {}, uiSettings.defaultModel) : '');
+  const colleagueRunPresenceCandidates = liveRunPresentations
+    .filter((presentation) => presentation.isRunning && !presentation.approval && !presentation.clarification)
+    .map((presentation) => {
+      const agent = (presentation.target?.kind === 'agent' ? presentation.target.agent : null)
+        || agents.find((item) => item.id === presentation.agentId)
+        || null;
+      if (!agent) return null;
+      return {
+        runId: presentation.hostRunId || presentation.activeRun?.runId || agent.id,
+        agent,
+        statusText: processingMessageAt(
+          presentation.startedAt || runStartedAt,
+          runTick,
+          `${agent.id}:${presentation.hostRunId || presentation.activeRun?.runId || ''}`,
+        ),
+      };
+    })
+    .filter((presence): presence is { runId: string; agent: Agent; statusText: string } => Boolean(presence));
+  const colleagueRunPresences = Array.from(new Map(
+    colleagueRunPresenceCandidates.map((presence) => [presence.agent.id, presence]),
+  ).values()).sort((left, right) => left.runId.localeCompare(right.runId));
+  if (!colleagueRunPresences.length && isRunning) {
+    const agent = (runTarget?.kind === 'agent' ? runTarget.agent : null) || activeComposerAgent;
+    if (agent) {
+      colleagueRunPresences.push({
+        runId: activeHermesRun?.hostRunId || activeHermesRun?.runId || agent.id,
+        agent,
+        statusText: processingMessageAt(runStartedAt, runTick, agent.id),
+      });
+    }
+  }
   const hermesProfileModelOptions = hermesProfileModels(models);
   const activeVault = vaults.find((vault) => vault.id === activeThread?.vaultId) || null;
   const activeSection = navItems.find((item) => item.id === activeNav);
@@ -2342,6 +2615,37 @@ function App() {
   const isSettingsNav = activeNav === 'settings' && activeView !== 'new-chat';
   const isWorkspaceSurfaceNav = workspaceSurfaceNavIds.has(activeNav) && activeView !== 'new-chat';
   const visiblePinnedNav = railNavItems.filter((item) => pinnedNav[item.id] !== false);
+  const effectiveColleagueSections = (() => {
+    const hiddenAgentIds = new Set(uiSettings.colleagueHiddenAgentIds || []);
+    const groups = colleagueGroups.map((thread) => `thread:${thread.id}` as ColleagueItemRef);
+    const legacySections = colleagueSections.length ? colleagueSections : [{ id: 'unassigned', name: '未分组会话', itemIds: [], collapsed: false }];
+    const normalized = legacySections.map((section) => ({
+      ...section,
+      name: section.id === 'unassigned' ? '未分组会话' : section.name,
+      itemIds: Array.from(new Set([...(section.itemIds || []), ...(section.agentIds || []).map((id) => `agent:${id}` as ColleagueItemRef)])),
+    }));
+    const customSections = normalized.filter((section) => section.id !== 'unassigned');
+    const defaultSection = normalized.find((section) => section.id === 'unassigned') || { id: 'unassigned', name: '未分组会话', itemIds: [], collapsed: false };
+    const assigned = new Set(customSections.flatMap((section) => section.itemIds));
+    const unassigned = [
+      ...agents.filter((agent) => !hiddenAgentIds.has(agent.id) && !assigned.has(`agent:${agent.id}`)).map((agent) => `agent:${agent.id}` as ColleagueItemRef),
+      ...groups.filter((item) => !assigned.has(item)),
+    ];
+    return [...customSections, { ...defaultSection, itemIds: Array.from(new Set([
+      ...defaultSection.itemIds.filter((item) => !assigned.has(item) && (!item.startsWith('agent:') || !hiddenAgentIds.has(item.slice('agent:'.length)))),
+      ...unassigned,
+    ])) }];
+  })();
+  const displayedColleagueSections = colleagueDragPreviewSections || effectiveColleagueSections;
+  const colleagueSensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
+  const colleagueCollisionDetection = useCallback<CollisionDetection>((args) => {
+    const pointerHits = pointerWithin(args);
+    const itemHit = pointerHits.find((hit) => !String(hit.id).startsWith('colleague-section:'));
+    return itemHit ? [itemHit] : pointerHits.length ? pointerHits : closestCenter(args);
+  }, []);
   const activeSpace = spaces.find((space) => space.id === activeSpaceId) || spaces[0] || null;
   const visibleWorkspaces = workspaces.filter((workspace) => (workspace.spaceId || activeSpaceId) === activeSpaceId);
   const visibleConversations = conversations.filter((thread) => (thread.spaceId || activeSpaceId) === activeSpaceId);
@@ -2352,14 +2656,65 @@ function App() {
   const activeWorkflowRunning = Boolean(activeThread?.collaboration?.workflows?.some((workflow) => ['active', 'paused'].includes(workflow.status)));
   const collaborationIntentEnabled = Boolean(activeThread?.id && collaborationIntentByThreadId[activeThread.id]);
   const pendingProposalQuestion = activeProposal?.questions?.find((batch) => batch.status === 'pending') || null;
-  const visibleMessages = (activeThread?.messages || []).filter(isVisibleChatMessage);
-  const overviewRounds = buildThreadOverviewRounds(visibleMessages);
+  const visibleMessages = colleagueDraftOpen && colleagueDraftNeedsGroup ? [] : (activeThread?.messages || []).filter(isVisibleChatMessage);
+  const visibleMessageIds = visibleMessages.map((message) => message.id).join('\u001f');
+  const colleagueGroupingMessages = uiSettings.navigationMode === 'colleagues'
+    ? visibleMessages.filter((message) => !isHiddenColleagueExchangeEvent(message))
+    : visibleMessages;
+  const colleagueBubblePositions = uiSettings.navigationMode === 'colleagues'
+    ? buildColleagueMessageBubblePositions(colleagueGroupingMessages)
+    : {};
+  const colleagueMessageGroupPositions = uiSettings.navigationMode === 'colleagues'
+    ? buildColleagueMessageGroupPositions(colleagueGroupingMessages)
+    : {};
+  useEffect(() => {
+    const threadId = activeThread?.id || '';
+    if (uiSettings.navigationMode !== 'colleagues' || !threadId) {
+      colleagueMessageActivityRef.current = { threadId: '', knownIds: new Set(), lastActivityAt: Date.now() };
+      setColleagueNewBoundary(null);
+      return;
+    }
+
+    const messages = (activeThread?.messages || []).filter((message) => isVisibleChatMessage(message) && !isHiddenColleagueExchangeEvent(message));
+    const currentIds = new Set(messages.map((message) => message.id));
+    const activity = colleagueMessageActivityRef.current;
+    if (activity.threadId !== threadId) {
+      const latestTimestamp = messages.reduce((latest, message) => {
+        const timestamp = message.createdAt ? Date.parse(message.createdAt) : Number.NaN;
+        return Number.isFinite(timestamp) ? Math.max(latest, timestamp) : latest;
+      }, 0);
+      colleagueMessageActivityRef.current = {
+        threadId,
+        knownIds: currentIds,
+        lastActivityAt: latestTimestamp || Date.now(),
+      };
+      setColleagueNewBoundary(null);
+      return;
+    }
+
+    const newMessages = messages.filter((message) => !activity.knownIds.has(message.id));
+    activity.knownIds = currentIds;
+    if (!newMessages.length) return;
+
+    const now = Date.now();
+    if (shouldStartColleagueNewBoundary(activity.lastActivityAt, now)) {
+      setColleagueNewBoundary({ threadId, messageId: newMessages[0].id });
+      if (colleagueNewBoundaryTimerRef.current !== null) window.clearTimeout(colleagueNewBoundaryTimerRef.current);
+      colleagueNewBoundaryTimerRef.current = window.setTimeout(() => {
+        setColleagueNewBoundary((current) => current?.threadId === threadId ? null : current);
+        colleagueNewBoundaryTimerRef.current = null;
+      }, 30_000);
+    }
+    activity.lastActivityAt = now;
+  }, [activeThread?.id, uiSettings.navigationMode, visibleMessageIds]);
+  const overviewRounds = uiSettings.navigationMode === 'colleagues' ? [] : buildThreadOverviewRounds(visibleMessages);
   const profileInspectorDirty = Boolean(profileInspector.target && profileInspector.draft !== profileInspector.original);
   const spaceEditorReplacesPage = spaceCreateOpen && !isMacDesktop;
   const macSpaceEditorOpen = spaceCreateOpen && isMacDesktop;
-  const resourceRailAvailable = !spaceEditorReplacesPage && activeView !== 'new-chat' && !isManagementSection && Boolean(activeThread);
-  const rightRailKind: 'resources' | null = resourceRailAvailable ? 'resources' : null;
-  const rightRailOpen = Boolean(rightRailKind && !libraryCollapsed);
+  const resourceRailAvailable = uiSettings.navigationMode !== 'colleagues' && !spaceEditorReplacesPage && activeView !== 'new-chat' && !isManagementSection && Boolean(activeThread);
+  const colleagueRailAvailable = uiSettings.navigationMode === 'colleagues' && activeView !== 'new-chat' && !isManagementSection && Boolean(activeThread);
+  const rightRailKind: 'resources' | 'colleague' | null = resourceRailAvailable ? 'resources' : colleagueRailAvailable ? 'colleague' : null;
+  const rightRailOpen = rightRailKind === 'colleague' ? colleagueRailOpen : Boolean(rightRailKind && !libraryCollapsed);
   const isMacConversationShell = !isSettingsNav && (activeView === 'new-chat' || (!isManagementSection && (Boolean(activeThread) || Boolean(openingThreadId))));
   const isMacWorkspaceSurfaceShell = isMacConversationShell || (isMacDesktop && isWorkspaceSurfaceNav);
   const currentShellSurfaceKind = isMacConversationShell
@@ -2406,12 +2761,15 @@ function App() {
     && !isSettingsNav
     && (viewportWidth < autoCollapseSidebarWidth || rightRailNeedsSidebarDrawer);
   const effectiveSidebarCollapsed = sidebarCollapsed || autoSidebarCollapsed;
-  // In a macOS conversation the responsive layout is a temporary drawer,
-  // not the persisted user preference. Keep the two CSS states separate.
-  const sidebarUsesCollapsedLayout = sidebarCollapsed || (!isMacConversationShell && autoSidebarCollapsed);
-  const macSidebarUsesOverlay = isMacConversationShell && autoSidebarCollapsed;
+  // The primary rail is shared by conversations and workspace surfaces. A
+  // responsive collapse must keep the same temporary-drawer behavior while
+  // navigating between those surfaces.
+  const sidebarUsesCollapsedLayout = sidebarCollapsed || (!isMacWorkspaceSurfaceShell && autoSidebarCollapsed);
+  const macSidebarUsesOverlay = isMacWorkspaceSurfaceShell && autoSidebarCollapsed;
   const macSidebarOverlayVisible = macSidebarOverlayOpen || macSidebarOverlayClosing;
-  const sidebarVisuallyOpen = macSidebarUsesOverlay ? macSidebarOverlayOpen : !effectiveSidebarCollapsed;
+  const sidebarVisuallyOpen = uiSettings.navigationMode === 'colleagues'
+    ? !colleagueSidebarCompact
+    : macSidebarUsesOverlay ? macSidebarOverlayOpen : !effectiveSidebarCollapsed;
   const clearMacSidebarOverlayCloseTimer = useCallback(() => {
     if (macSidebarOverlayCloseTimerRef.current === null) return;
     window.clearTimeout(macSidebarOverlayCloseTimerRef.current);
@@ -2644,6 +3002,17 @@ function App() {
   }, [activeThread?.id, visibleMessages.length, overviewRounds.length]);
 
   useEffect(() => {
+    if (!colleagueAgentPickerOpen) return;
+    const closeOnOutsidePointer = (event: PointerEvent) => {
+      if (colleagueWindowBannerRef.current?.contains(event.target as Node)) return;
+      setColleagueAgentPickerOpen(false);
+      setColleagueAgentSearch('');
+    };
+    document.addEventListener('pointerdown', closeOnOutsidePointer);
+    return () => document.removeEventListener('pointerdown', closeOnOutsidePointer);
+  }, [colleagueAgentPickerOpen]);
+
+  useEffect(() => {
     if (activeView === 'new-chat' && globalDefaultAgentId && !newChatAgentId) setNewChatAgentId(globalDefaultAgentId);
   }, [activeView, globalDefaultAgentId, newChatAgentId]);
 
@@ -2655,6 +3024,7 @@ function App() {
         if (!cancelled && data?.capabilities) setModelCapabilities(data.capabilities);
       }).catch(() => {});
     };
+    refreshCapabilities();
     const timer = window.setInterval(refreshCapabilities, 5000);
     return () => { cancelled = true; window.clearInterval(timer); };
   }, [models.map((model) => `${model.id}:${model.runtimeRevision || ''}`).join('|')]);
@@ -2677,7 +3047,7 @@ function App() {
     setLaunchIssue(null);
     setLaunchInstallJob(null);
     const safeJson = <T,>(url: string): Promise<T | null> => fetch(url).then((res) => res.json()).catch(() => null);
-    const [agentData, modelData, capabilityData, stateData, vaultData, spaceData, workspaceData, conversationData, hermesData, hermesBootstrapData, hermesRuntimeData, hermesDiagnosticsData, updatesData, userProfileData, telemetryData] = await Promise.all([
+    const [agentData, modelData, capabilityData, stateData, vaultData, spaceData, workspaceData, conversationData, colleagueGroupData, hermesData, hermesBootstrapData, hermesRuntimeData, hermesDiagnosticsData, updatesData, userProfileData, telemetryData] = await Promise.all([
       safeJson<{ agents: Agent[] }>('/api/agents'),
       safeJson<{ models: ModelProfile[] }>('/api/models'),
       safeJson<{ capabilities: Record<string, ModelCapability> }>('/api/model-capabilities'),
@@ -2686,6 +3056,7 @@ function App() {
       safeJson<{ spaces: Space[]; activeSpaceId?: string | null }>('/api/spaces'),
       safeJson<{ workspaces: Workspace[] }>('/api/workspaces'),
       safeJson<{ conversations: ThreadSummary[] }>('/api/conversations'),
+      safeJson<{ conversations: ThreadSummary[] }>('/api/conversations?kind=colleague-group'),
       safeJson<HermesLocalStatus & { error?: string }>('/api/hermes-local/status'),
       safeJson<HermesBootstrapStatus & { error?: string }>('/api/hermes-bootstrap/status'),
       safeJson<HermesRuntimeStatus & { error?: string }>('/api/hermes-runtime/status'),
@@ -2694,7 +3065,7 @@ function App() {
       safeJson<{ userProfile: UserProfile }>('/api/user-profile'),
       safeJson<TelemetryStatus>('/api/telemetry/status'),
     ]);
-    const apiOnline = Boolean(agentData || modelData || stateData || vaultData || spaceData || workspaceData || conversationData || hermesData || hermesBootstrapData || hermesRuntimeData || hermesDiagnosticsData || updatesData || userProfileData);
+    const apiOnline = Boolean(agentData || modelData || stateData || vaultData || spaceData || workspaceData || conversationData || colleagueGroupData || hermesData || hermesBootstrapData || hermesRuntimeData || hermesDiagnosticsData || updatesData || userProfileData);
     if (!apiOnline) {
       setHermesApiAvailability('offline');
       const message = 'Frakio Work 本地管理服务未运行。';
@@ -2721,6 +3092,9 @@ function App() {
       setUserProfileLoaded(true);
     }
     setUiSettings({
+      navigationMode: stateData?.ui?.navigationMode === 'colleagues' ? 'colleagues' : 'workbench',
+      colleagueSections: Array.isArray(stateData?.ui?.colleagueSections) ? stateData.ui.colleagueSections : [{ id: 'unassigned', name: '未分组会话', itemIds: [], collapsed: false }],
+      colleagueHiddenAgentIds: Array.isArray(stateData?.ui?.colleagueHiddenAgentIds) ? stateData.ui.colleagueHiddenAgentIds : [],
       sendKey: stateData?.ui?.sendKey || 'enter',
       density: stateData?.ui?.density || 'comfortable',
       appearance: stateData?.ui?.appearance === 'light' || stateData?.ui?.appearance === 'dark' ? stateData.ui.appearance : 'system',
@@ -2740,6 +3114,8 @@ function App() {
         ? 'unlimited'
         : Math.max(0, Math.floor(Number(stateData?.ui?.agentMentionMaxDepth ?? 2) || 0)),
       sidebarCollapsed: Boolean(stateData?.ui?.sidebarCollapsed),
+      colleagueSidebarCompact: Boolean(stateData?.ui?.colleagueSidebarCompact),
+      colleagueLastThreadId: stateData?.ui?.colleagueLastThreadId || '',
       sidebarWidth: normalizePaneWidth(stateData?.ui?.sidebarWidth ?? defaultSidebarWidth, sidebarWidthBounds.min, sidebarWidthBounds.max),
       macSidebarWidth: normalizePaneWidth(stateData?.ui?.macSidebarWidth ?? defaultMacSidebarWidth, macSidebarWidthBounds.min, macSidebarWidthBounds.max),
       macSidebarWidthVersion: Number(stateData?.ui?.macSidebarWidthVersion || SIDEBAR_WIDTH_VERSION),
@@ -2749,9 +3125,13 @@ function App() {
       telemetryEnabled: stateData?.ui?.telemetryEnabled === true,
       telemetryNoticeSeenAt: stateData?.ui?.telemetryNoticeSeenAt || '',
     });
+    setColleagueSections(Array.isArray(stateData?.ui?.colleagueSections) && stateData.ui.colleagueSections.length
+      ? stateData.ui.colleagueSections
+      : [{ id: 'unassigned', name: '未分组会话', itemIds: [], collapsed: false }]);
     if (telemetryData) setTelemetryStatus(telemetryData);
     setShowTelemetryNotice(!stateData?.ui?.telemetryNoticeSeenAt);
     setSidebarCollapsed(Boolean(stateData?.ui?.sidebarCollapsed));
+    setColleagueSidebarCompact(Boolean(stateData?.ui?.colleagueSidebarCompact));
     setSidebarWidth(normalizePaneWidth(
       isMacDesktop ? stateData?.ui?.macSidebarWidth ?? defaultMacSidebarWidth : stateData?.ui?.sidebarWidth ?? defaultSidebarWidth,
       activeSidebarWidthBounds.min,
@@ -2784,9 +3164,19 @@ function App() {
     setWorkspaceThemeLoaded(true);
     setWorkspaces(workspaceData?.workspaces || []);
     setConversations(conversationData?.conversations || []);
+    setColleagueGroups(colleagueGroupData?.conversations || []);
     setActiveThread(null);
     setActiveView('new-chat');
     setNewChatAgentId(stateData?.ui?.defaultAgentId || '');
+    if (stateData?.ui?.navigationMode === 'colleagues') {
+      const initialColleagueThreadId = String(stateData?.ui?.colleagueLastThreadId || '');
+      const initialColleagueAgentId = stateData?.ui?.defaultAgentId || agentData?.agents?.[0]?.id || '';
+      const initialHomeAgent = agentData?.agents?.find((agent) => agent.homeThreadId === initialColleagueThreadId);
+      const initialGroupExists = colleagueGroupData?.conversations?.some((thread) => thread.id === initialColleagueThreadId);
+      if (initialHomeAgent) window.setTimeout(() => void openAgentHome(initialHomeAgent.id), 0);
+      else if (initialColleagueThreadId && initialGroupExists) window.setTimeout(() => void openColleagueGroup(initialColleagueThreadId), 0);
+      else if (initialColleagueAgentId) window.setTimeout(() => void openAgentHome(initialColleagueAgentId), 0);
+    }
     if (hermesBootstrapData?.error) {
       const message = hermesBootstrapData.error || 'Hermes 检测失败。';
       setHermesError(message);
@@ -3179,14 +3569,16 @@ function App() {
   }
 
   async function refreshLeftRail() {
-    const [spaceData, workspaceData, conversationData] = await Promise.all([
+    const [spaceData, workspaceData, conversationData, colleagueGroupData] = await Promise.all([
       fetch('/api/spaces').then((res) => res.json()),
       fetch('/api/workspaces').then((res) => res.json()),
       fetch('/api/conversations').then((res) => res.json()),
+      fetch('/api/conversations?kind=colleague-group').then((res) => res.json()),
     ]);
     setSpaces(spaceData.spaces || []);
     setWorkspaces(workspaceData.workspaces || []);
     setConversations(conversationData.conversations || []);
+    setColleagueGroups(colleagueGroupData.conversations || []);
   }
 
   async function switchSpace(spaceId: string) {
@@ -3553,7 +3945,7 @@ function App() {
     if (targetId && options.openPreferred !== false) await openThread(targetId);
   }
 
-  async function openThread(threadId: string) {
+  async function openThread(threadId: string, options: { preserveInput?: boolean } = {}): Promise<Thread | null> {
     beginShellSurfaceTransition('council', 'thread', 'conversation');
     const requestRevision = ++openThreadRequestRef.current;
     openThreadAbortRef.current?.abort();
@@ -3562,7 +3954,11 @@ function App() {
     setSelectedThreadId(threadId);
     setOpeningThreadId(threadId);
     setThreadOpenError('');
-    setInput('');
+    const cachedThread = threadCacheRef.current.get(threadId);
+    if (cachedThread && cachedThread.id !== activeThread?.id) {
+      setActiveThread(cachedThread);
+    }
+    if (!options.preserveInput) setInput('');
     setThreadFollowState(true);
     setActiveView('thread');
     closeMacSidebarOverlay();
@@ -3570,22 +3966,210 @@ function App() {
       const response = await fetch(`/api/threads/${threadId}/runs/active`, { signal: controller.signal });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || '对话加载失败');
-      if (requestRevision !== openThreadRequestRef.current || controller.signal.aborted) return;
+      if (requestRevision !== openThreadRequestRef.current || controller.signal.aborted) return null;
       const confirmedIds = new Set(((data.thread as Thread).messages || []).map((message) => message.id));
       for (const messageId of pendingMessageIds(threadId)) {
         if (confirmedIds.has(messageId)) confirmPendingMessage(threadId, messageId);
       }
-      setActiveThread(mergeThreadWithPendingMessages(null, data.thread, pendingMessageIds(threadId)));
+      const openedThread = mergeThreadWithPendingMessages(null, data.thread, pendingMessageIds(threadId));
+      setActiveThread(openedThread);
+      threadCacheRef.current.set(threadId, openedThread);
       syncThreadSummary(threadId, data.thread);
       applyThreadRunSnapshot(data as ThreadRunStateResponse, false);
       scheduleThreadScrollToLatest();
+      return openedThread;
     } catch (error) {
-      if (controller.signal.aborted || requestRevision !== openThreadRequestRef.current) return;
+      if (controller.signal.aborted || requestRevision !== openThreadRequestRef.current) return null;
+      setSelectedThreadId(activeThreadIdRef.current || '');
       setThreadOpenError(error instanceof Error ? error.message : '对话加载失败');
+      return null;
     } finally {
       if (requestRevision === openThreadRequestRef.current) setOpeningThreadId('');
       if (openThreadAbortRef.current === controller) openThreadAbortRef.current = null;
     }
+  }
+
+  async function openAgentHome(agentId: string, options: { draftPreview?: boolean } = {}): Promise<Thread | null> {
+    try {
+      const response = await fetch(`/api/agents/${encodeURIComponent(agentId)}/home-thread`);
+      if (!response.ok) throw new Error('Agent 主线打开失败');
+      const data = await response.json();
+      if (data.thread?.id) {
+        setAgents((current) => current.map((agent) => agent.id === agentId
+          ? { ...agent, homeThreadId: data.thread.id, homePreview: data.conversation?.preview || agent.homePreview || '', homeUpdatedAt: data.conversation?.latestAgentReplyAt || agent.homeUpdatedAt || '', homeUnreadCount: 0 }
+          : agent));
+        if (!options.draftPreview) {
+          const unreadItems = inboxItems.filter((item) => item.threadId === data.thread.id && !item.readAt);
+          if (unreadItems.length) {
+            await Promise.all(unreadItems.map((item) => fetch(`/api/inbox/${encodeURIComponent(item.id)}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ read: true }) })));
+            void refreshInbox();
+          }
+          await persistUi({ colleagueLastThreadId: data.thread.id });
+        }
+        return await openThread(data.thread.id, { preserveInput: options.draftPreview });
+      }
+    } catch (error) {
+      setThreadOpenError(error instanceof Error ? error.message : 'Agent 主线打开失败');
+    }
+    return null;
+  }
+
+  async function openColleagueGroup(threadId: string) {
+    const opened = await openThread(threadId);
+    if (opened) {
+      setActiveThread((current) => current?.id === threadId ? { ...current, threadKind: 'colleague-group' } : current);
+      await persistUi({ colleagueLastThreadId: threadId });
+      return;
+    }
+    const fallbackAgentId = globalDefaultAgentId || agents[0]?.id || '';
+    if (fallbackAgentId) await openAgentHome(fallbackAgentId);
+  }
+
+  function resetColleagueDraftState() {
+    colleagueDraftPreviewRevisionRef.current += 1;
+    setColleagueDraftOpen(false);
+    setColleagueAgentPickerOpen(false);
+    setColleagueSelectedAgentIds([]);
+    setColleagueAgentSearch('');
+    setColleagueDraftNeedsGroup(false);
+    colleagueDraftSnapshotRef.current = null;
+  }
+
+  async function closeColleagueDraft(options: { restore?: boolean } = { restore: true }) {
+    const snapshot = colleagueDraftSnapshotRef.current;
+    resetColleagueDraftState();
+    if (!options.restore || !snapshot) return;
+    if (snapshot.originThreadId && snapshot.originThreadId !== activeThread?.id) {
+      await openThread(snapshot.originThreadId, { preserveInput: true });
+    }
+    setInput(snapshot.originInput);
+    window.requestAnimationFrame(() => {
+      if (threadScrollRef.current) threadScrollRef.current.scrollTop = snapshot.originScrollTop;
+    });
+  }
+
+  function openColleagueAgentPicker() {
+    if (colleagueDraftOpen) {
+      setColleagueAgentPickerOpen(true);
+      window.requestAnimationFrame(() => colleagueAgentSearchRef.current?.focus());
+      return;
+    }
+    colleagueDraftSnapshotRef.current = {
+      originThreadId: activeThread?.id || '',
+      originScrollTop: threadScrollRef.current?.scrollTop || 0,
+      originInput: input,
+    };
+    setActiveNav('council');
+    setActiveView('thread');
+    if (!activeThread && globalDefaultAgentId) void openAgentHome(globalDefaultAgentId, { draftPreview: true });
+    setColleagueDraftOpen(true);
+    setColleagueSelectedAgentIds([]);
+    setColleagueDraftNeedsGroup(false);
+    setColleagueAgentSearch('');
+    setColleagueAgentPickerOpen(true);
+    window.requestAnimationFrame(() => colleagueAgentSearchRef.current?.focus());
+  }
+
+  function matchingColleagueGroup(agentIds: string[]) {
+    const memberKey = [...new Set(agentIds)].sort().join(':');
+    return colleagueGroups.find((group) => [...new Set(group.participantAgentIds)].sort().join(':') === memberKey) || null;
+  }
+
+  async function previewColleagueSelection(selected: string[]) {
+    const revision = ++colleagueDraftPreviewRevisionRef.current;
+    setColleagueDraftNeedsGroup(selected.length > 1 && !matchingColleagueGroup(selected));
+    if (!selected.length) {
+      const originThreadId = colleagueDraftSnapshotRef.current?.originThreadId;
+      if (originThreadId && originThreadId !== activeThread?.id) {
+        await openThread(originThreadId, { preserveInput: true });
+      }
+      return;
+    }
+    if (selected.length === 1) {
+      await openAgentHome(selected[0], { draftPreview: true });
+      if (revision !== colleagueDraftPreviewRevisionRef.current) return;
+      setColleagueDraftNeedsGroup(false);
+      return;
+    }
+    const existingGroup = matchingColleagueGroup(selected);
+    if (!existingGroup) return;
+    await openThread(existingGroup.id, { preserveInput: true });
+    if (revision !== colleagueDraftPreviewRevisionRef.current) return;
+    setColleagueDraftNeedsGroup(false);
+  }
+
+  async function addColleagueDraftAgent(agentId: string) {
+    if (colleagueSelectedAgentIds.includes(agentId)) return;
+    const selected = [...colleagueSelectedAgentIds, agentId];
+    setColleagueSelectedAgentIds(selected);
+    setColleagueAgentSearch('');
+    await previewColleagueSelection(selected);
+    window.requestAnimationFrame(() => colleagueAgentSearchRef.current?.focus());
+  }
+
+  async function removeColleagueDraftAgent(agentId: string) {
+    const selected = colleagueSelectedAgentIds.filter((id) => id !== agentId);
+    setColleagueSelectedAgentIds(selected);
+    setColleagueAgentSearch('');
+    await previewColleagueSelection(selected);
+  }
+
+  async function ensureColleagueDraftThread(): Promise<Thread | null> {
+    if (colleagueDraftThreadPromiseRef.current) return await colleagueDraftThreadPromiseRef.current;
+    const pending = (async (): Promise<Thread | null> => {
+      const selected = colleagueSelectedAgentIds.filter((id) => agents.some((agent) => agent.id === id));
+      if (!selected.length) return null;
+      const hidden = new Set(uiSettings.colleagueHiddenAgentIds || []);
+      if (selected.some((id) => hidden.has(id))) {
+        await persistUi({ colleagueHiddenAgentIds: [...hidden].filter((id) => !selected.includes(id)) });
+      }
+      if (selected.length === 1) return await openAgentHome(selected[0], { draftPreview: true });
+      const existingGroup = matchingColleagueGroup(selected);
+      if (existingGroup) return await openThread(existingGroup.id, { preserveInput: true });
+      const selectedAgents = selected.map((id) => agents.find((agent) => agent.id === id)).filter(Boolean) as Agent[];
+      const response = await fetch('/api/conversations', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          primaryAgentId: selected[0],
+          selectedAgents: selected,
+          title: selectedAgents.map((agent) => agent.name).join('、'),
+          threadKind: 'colleague-group',
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data.thread) {
+        setThreadOpenError(data.error || 'Agent 群组创建失败。');
+        return null;
+      }
+      setActiveNav('council');
+      setActiveView('thread');
+      setActiveThread(data.thread as Thread);
+      await persistUi({ colleagueLastThreadId: data.thread.id });
+      await refreshLeftRail();
+      return data.thread as Thread;
+    })();
+    colleagueDraftThreadPromiseRef.current = pending;
+    try {
+      return await pending;
+    } finally {
+      if (colleagueDraftThreadPromiseRef.current === pending) colleagueDraftThreadPromiseRef.current = null;
+    }
+  }
+
+  function toggleColleagueAgent(agentId: string) {
+    if (colleagueSelectedAgentIds.includes(agentId)) {
+      void removeColleagueDraftAgent(agentId);
+      return;
+    }
+    void addColleagueDraftAgent(agentId);
+  }
+
+  async function openAgentExchange(exchangeId: string) {
+    const response = await fetch(`/api/agent-exchanges/${encodeURIComponent(exchangeId)}`);
+    if (!response.ok) return;
+    const data = await response.json();
+    if (data.exchange) setExchangePreview(data.exchange);
   }
 
   async function loadVaultSummary(vaultId: string) {
@@ -3598,16 +4182,18 @@ function App() {
     setWorkspaceArtifacts(data.artifacts || []);
   }
 
-  async function persistUi(next: Partial<{ libraryCollapsed: boolean; pinnedNav: PinnedNav; sidebarCollapsed: boolean } & WorkbenchUiSettings>) {
+  async function persistUi(next: Partial<{ libraryCollapsed: boolean; pinnedNav: PinnedNav; sidebarCollapsed: boolean; colleagueSidebarCompact: boolean } & WorkbenchUiSettings>) {
     if ('libraryCollapsed' in next) setLibraryCollapsed(Boolean(next.libraryCollapsed));
     if ('sidebarCollapsed' in next) {
       const collapsed = Boolean(next.sidebarCollapsed);
       setSidebarCollapsed(collapsed);
     }
+    if ('colleagueSidebarCompact' in next) setColleagueSidebarCompact(Boolean(next.colleagueSidebarCompact));
     const nextSidebarWidth = isMacDesktop ? next.macSidebarWidth : next.sidebarWidth;
     if (typeof nextSidebarWidth === 'number') setSidebarWidth(normalizePaneWidth(nextSidebarWidth, activeSidebarWidthBounds.min, activeSidebarWidthBounds.max));
     if (typeof next.contextWidth === 'number') setContextWidth(normalizePaneWidth(next.contextWidth, contextWidthBounds.min, contextWidthBounds.max));
     if ('pinnedNav' in next && next.pinnedNav) setPinnedNav(next.pinnedNav);
+    if ('colleagueSections' in next && Array.isArray(next.colleagueSections)) setColleagueSections(next.colleagueSections);
     setUiSettings((current) => ({ ...current, ...(next as WorkbenchUiSettings) }));
     if ('appearance' in next && window.frakioDesktop?.setAppearance) {
       const state = await window.frakioDesktop.setAppearance(next.appearance || 'system');
@@ -3624,6 +4210,43 @@ function App() {
     }
   }
 
+  function switchNavigationMode(mode: 'workbench' | 'colleagues') {
+    if (uiSettings.navigationMode === mode) return;
+    if (editingAgentId) return;
+    if (!closeProfileInspector()) return;
+    openThreadAbortRef.current?.abort();
+    setSelectedThreadId('');
+    setOpeningThreadId('');
+    setThreadOpenError('');
+    if (mode === 'colleagues') {
+      // Management pages and the composer do not belong to the colleague surface.
+      beginShellSurfaceTransition('council', 'thread');
+      setActiveNav('council');
+      setActiveView('thread');
+      if (uiSettings.colleagueLastThreadId) {
+        const homeAgent = agents.find((agent) => agent.homeThreadId === uiSettings.colleagueLastThreadId);
+        const isKnownGroup = colleagueGroups.some((thread) => thread.id === uiSettings.colleagueLastThreadId);
+        if (homeAgent) void openAgentHome(homeAgent.id);
+        else if (isKnownGroup) void openColleagueGroup(uiSettings.colleagueLastThreadId);
+        else void openAgentHome(globalDefaultAgentId || agents[0]?.id || '');
+      }
+      else void openAgentHome(globalDefaultAgentId || agents[0]?.id || '');
+    } else {
+      // A colleague home thread remains resumable, but is hidden from the workbench rail.
+      beginShellSurfaceTransition('council', 'new-chat');
+      setActiveNav('council');
+      setActiveView('new-chat');
+      setNewChatAgentId(globalDefaultAgentId);
+      setNewChatInput('');
+      newChatInputRef.current = '';
+    }
+    void persistUi({
+      navigationMode: mode,
+      colleagueSidebarCompact: mode === 'workbench' ? false : colleagueSidebarCompact,
+      ...(isMacDesktop ? { macSidebarWidth: defaultMacSidebarWidth, macSidebarWidthVersion: SIDEBAR_WIDTH_VERSION } : { sidebarWidth: defaultSidebarWidth }),
+    });
+  }
+
   async function answerTelemetryConsent(enabled: boolean) {
     const seenAt = new Date().toISOString();
     setShowTelemetryNotice(false);
@@ -3631,13 +4254,24 @@ function App() {
   }
 
   function toggleDesktopSidebar() {
+    if (uiSettings.navigationMode === 'colleagues') {
+      const nextCompact = !colleagueSidebarCompact;
+      void persistUi({
+        colleagueSidebarCompact: nextCompact,
+        ...(!nextCompact && isMacDesktop ? { macSidebarWidth: defaultMacSidebarWidth, macSidebarWidthVersion: SIDEBAR_WIDTH_VERSION } : {}),
+      });
+      return;
+    }
     if (macSidebarUsesOverlay) {
       if (macSidebarOverlayOpen) closeMacSidebarOverlay();
       else openMacSidebarOverlay();
       return;
     }
     const nextCollapsed = !effectiveSidebarCollapsed;
-    void persistUi({ sidebarCollapsed: nextCollapsed });
+    void persistUi({
+      sidebarCollapsed: nextCollapsed,
+      ...(!nextCollapsed && isMacDesktop ? { macSidebarWidth: defaultMacSidebarWidth, macSidebarWidthVersion: SIDEBAR_WIDTH_VERSION } : {}),
+    });
   }
 
   function openRightRailTab(tab: RightRailTab) {
@@ -3689,12 +4323,26 @@ function App() {
   function toggleRightRail() {
     if (!rightRailKind) return;
     setNewTabMenuOpen(false);
+    if (rightRailKind === 'colleague') {
+      if (editingAgentId || editingGroupId) {
+        setEditingAgentId(null);
+        setEditingGroupId(null);
+        return;
+      }
+      if (activeThread?.threadKind === 'colleague-group') setEditingGroupId(activeThread.id);
+      else {
+        const agentId = activeThread?.ownerAgentId || activeThread?.primaryAgentId;
+        if (agentId) setEditingAgentId(agentId);
+      }
+      return;
+    }
     void persistUi({ libraryCollapsed: rightRailOpen });
   }
 
   useEffect(() => {
     setOpenRightRailTabs([]);
     setLibraryCollapsed(true);
+    setColleagueRailOpen(false);
   }, [activeThread?.id]);
 
   function resizeContextWidth(width: number) {
@@ -3788,7 +4436,6 @@ function App() {
     setProjectRootPath('');
     setProjectParentPath('');
     setProjectError('');
-    setProjectKnowledgeProfile('personal');
     setProjectModalOpen(true);
   }
 
@@ -3867,10 +4514,9 @@ function App() {
   }
 
   async function createWorkspaceProject() {
-    const personalKnowledgeDefault = projectKnowledgeProfile === 'team' ? 'off' : 'on';
     const payload = projectMode === 'existing'
-      ? { mode: projectMode, rootPath: projectRootPath.trim(), spaceId: activeSpaceId, personalKnowledgeDefault }
-      : { mode: projectMode, name: projectName.trim(), parentPath: projectParentPath.trim() || undefined, spaceId: activeSpaceId, personalKnowledgeDefault };
+      ? { mode: projectMode, rootPath: projectRootPath.trim(), spaceId: activeSpaceId }
+      : { mode: projectMode, name: projectName.trim(), parentPath: projectParentPath.trim() || undefined, spaceId: activeSpaceId };
     await submitWorkspaceProject(payload);
   }
 
@@ -4250,10 +4896,9 @@ function App() {
   async function convertActiveConversationToProject() {
     if (!activeThread || activeThread.mode !== 'direct') return;
     const fallbackName = activeThread.title && activeThread.title !== '新的对话' ? activeThread.title : '新的项目';
-    const personalKnowledgeDefault = projectKnowledgeProfile === 'team' ? 'off' : 'on';
     const payload = projectMode === 'existing'
-      ? { mode: projectMode, name: projectName.trim() || projectNameFromPath(projectRootPath.trim()) || fallbackName, rootPath: projectRootPath.trim(), spaceId: activeSpaceId, personalKnowledgeDefault }
-      : { mode: projectMode, name: projectName.trim() || fallbackName, parentPath: projectParentPath.trim() || undefined, spaceId: activeSpaceId, personalKnowledgeDefault };
+      ? { mode: projectMode, name: projectName.trim() || projectNameFromPath(projectRootPath.trim()) || fallbackName, rootPath: projectRootPath.trim(), spaceId: activeSpaceId }
+      : { mode: projectMode, name: projectName.trim() || fallbackName, parentPath: projectParentPath.trim() || undefined, spaceId: activeSpaceId };
     await submitConvertToProject(payload);
   }
 
@@ -5045,7 +5690,8 @@ function App() {
   }
 
   function handleShellSurfaceTransitionEnd(event: React.TransitionEvent<HTMLDivElement>) {
-    if (event.target !== event.currentTarget || event.propertyName !== 'padding-top') return;
+    const target = event.target as HTMLElement;
+    if (!target.classList.contains('main') || event.propertyName !== 'margin-top') return;
     clearShellSurfaceTransition();
   }
 
@@ -5077,6 +5723,7 @@ function App() {
   function openNavSection(sectionId: string) {
     if (!closeProfileInspector()) return;
     beginShellSurfaceTransition(sectionId, 'thread');
+    if (sectionId === 'company') setCompanyFocus({ tab: 'overview', entityId: '' });
     setActiveView('thread');
     setActiveNav(sectionId);
   }
@@ -5384,106 +6031,6 @@ function App() {
     }
   }
 
-  async function addVault(kind: 'personal' | 'project' = 'project', useDefault = false) {
-    setVaultError('');
-    const value = vaultPathInput.trim();
-    if (!value && !(kind === 'personal' && useDefault)) {
-      setVaultError('请选择资料库目录。');
-      return;
-    }
-    const res = await fetch('/api/vaults', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: useDefault ? '' : value, kind }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setVaultError(data.error || '添加失败。');
-      return;
-    }
-    setVaultPathInput('');
-    const vaultData = await fetch('/api/vaults').then((r) => r.json());
-    setVaults(vaultData.vaults);
-    setDefaultVaultId(vaultData.defaultVaultId || null);
-    if (kind === 'project' && activeThread) await updateThreadVault(data.vault.id);
-  }
-
-  async function reindexVault(vaultId: string) {
-    setVaultError('');
-    setVaultBusy((current) => ({ ...current, [vaultId]: 'index' }));
-    try {
-      const res = await fetch(`/api/vaults/${vaultId}/index`, { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || '索引更新失败。');
-      const vaultData = await fetch('/api/vaults').then((response) => response.json());
-      setVaults(vaultData.vaults || []);
-      setDefaultVaultId(vaultData.defaultVaultId || null);
-      if (activeThread?.vaultId === vaultId) await loadVaultSummary(vaultId);
-    } catch (error) {
-      setVaultError(error instanceof Error ? error.message : '索引更新失败。');
-    } finally {
-      setVaultBusy((current) => {
-        const next = { ...current };
-        delete next[vaultId];
-        return next;
-      });
-    }
-  }
-
-  async function deleteVault(vault: Vault) {
-    const confirmed = window.confirm(`移除 Obsidian 仓库「${vault.name}」？\n\n仅移除 Frakio Work 中的连接和索引，不会删除电脑上的任何文件。`);
-    if (!confirmed) return;
-    setVaultError('');
-    setVaultBusy((current) => ({ ...current, [vault.id]: 'delete' }));
-    try {
-      const res = await fetch(`/api/vaults/${vault.id}`, { method: 'DELETE' });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || '仓库移除失败。');
-
-      setVaults((current) => current.filter((item) => item.id !== vault.id));
-      setDefaultVaultId(data.defaultVaultId || null);
-      setWorkspaces((current) => current.map((workspace) => workspace.vaultId === vault.id ? { ...workspace, vaultId: null } : workspace));
-      setConversations((current) => current.map((thread) => thread.vaultId === vault.id ? { ...thread, vaultId: null, vaultName: '未连接资料库' } : thread));
-      setThreads((current) => current.map((thread) => thread.vaultId === vault.id ? { ...thread, vaultId: null, vaultName: '未连接资料库' } : thread));
-      setArchivedThreads((current) => current.map((thread) => thread.vaultId === vault.id ? { ...thread, vaultId: null, vaultName: '未连接资料库' } : thread));
-      setActiveThread((current) => current?.vaultId === vault.id ? { ...current, vaultId: null, vaultName: '未连接资料库' } : current);
-      if (activeThread?.vaultId === vault.id) setVaultSummary(null);
-      await refreshLeftRail();
-    } catch (error) {
-      setVaultError(error instanceof Error ? error.message : '仓库移除失败。');
-    } finally {
-      setVaultBusy((current) => {
-        const next = { ...current };
-        delete next[vault.id];
-        return next;
-      });
-    }
-  }
-
-  async function resolveLegacyVaultBinding(vault: Vault, action: 'keep' | 'detach') {
-    if (action === 'detach' && !window.confirm(`解除「${vault.name}」与旧项目的连接？\n\n不会移动或删除资料库里的文件。`)) return;
-    setVaultError('');
-    setVaultBusy((current) => ({ ...current, [vault.id]: action }));
-    try {
-      const response = await fetch(`/api/vaults/${vault.id}/legacy-binding`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action }) });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || '旧版绑定处理失败。');
-      const vaultData = await fetch('/api/vaults').then((item) => item.json());
-      setVaults(vaultData.vaults || []);
-      setDefaultVaultId(vaultData.defaultVaultId || null);
-      if (action === 'detach') setActiveThread((current) => current?.vaultId === vault.id ? { ...current, vaultId: null, vaultName: '未连接资料库' } : current);
-      await refreshLeftRail();
-    } catch (error) {
-      setVaultError(error instanceof Error ? error.message : '旧版绑定处理失败。');
-    } finally {
-      setVaultBusy((current) => {
-        const next = { ...current };
-        delete next[vault.id];
-        return next;
-      });
-    }
-  }
-
   async function saveModel(payload: ModelPayload, modelId?: string, persistedModels?: ModelProfile[]) {
     setModelError('');
     if (persistedModels) {
@@ -5529,7 +6076,7 @@ function App() {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || '模型列表获取失败。');
-    return { models: data.models as string[], capabilities: (data.capabilities || {}) as Record<string, ModelCapability>, catalog: data.catalog as CatalogInfo | undefined };
+    return { models: data.models as string[], capabilities: (data.capabilities || {}) as Record<string, ModelCapability>, catalog: data.catalog as CatalogInfo | undefined, baseUrl: String(data.baseUrl || '') };
   }
 
   async function refreshHermesStatus() {
@@ -5614,12 +6161,18 @@ function App() {
     const runAttachments = attachments.flatMap((item) => item.status === 'ready' && item.attachment ? [item.attachment] : []);
     const runContext = draftContext;
     const hasRunContext = Boolean(runContext.browserAnnotations.length || runContext.reviewComments.length);
-    if (isRunning || !activeThread || attachments.some((item) => item.status !== 'ready') || (!text && !runAttachments.length && !hasRunContext)) return;
-    let sourceThread = activeThread;
+    if (isRunning || attachments.some((item) => item.status !== 'ready') || (!text && !runAttachments.length && !hasRunContext)) return;
+    const colleagueDraftAgentIds = colleagueDraftOpen ? colleagueSelectedAgentIds.filter((id) => agents.some((agent) => agent.id === id)) : [];
+    if (colleagueDraftOpen && !colleagueDraftAgentIds.length) return;
+    let sourceThread = colleagueDraftOpen ? await ensureColleagueDraftThread() : activeThread;
+    if (!sourceThread) {
+      if (colleagueDraftOpen) setInput(text);
+      return;
+    }
     const collaborationEnabled = collaborationIntentEnabled && !activeWorkflowRunning;
     try {
       if (collaborationEnabled && !activeProposal) {
-        sourceThread = await prepareCollaborationIntent(activeThread);
+        sourceThread = await prepareCollaborationIntent(sourceThread);
       }
     } catch (error) {
       setPlanActionError(error instanceof Error ? error.message : '协作方案准备失败。');
@@ -5642,12 +6195,14 @@ function App() {
     let runAccepted = false;
     try {
       try {
-        const routedThread = await runHermesAgentThread(threadId, text, [...selectedAgentIds], startedAt, target, runAttachments, () => {
+        const runAgentIds = colleagueDraftAgentIds.length ? colleagueDraftAgentIds : (sourceThread.selectedAgents?.length ? sourceThread.selectedAgents : selectedAgentIds);
+        const routedThread = await runHermesAgentThread(threadId, text, [...runAgentIds], startedAt, target, runAttachments, () => {
           runAccepted = true;
           setInput('');
           writeThreadDraft(sourceThread, '');
           clearAttachmentDrafts();
           setDraftContext({ browserAnnotations: [], reviewComments: [] });
+          if (colleagueDraftOpen) resetColleagueDraftState();
           if (collaborationEnabled) setCollaborationIntentByThreadId((current) => ({ ...current, [threadId]: false }));
       }, { messageContext: runContext, clientMessageId, messageIntent: collaborationEnabled ? 'collaboration' : 'chat' });
         if (routedThread) setActiveThread((current) => current?.id === threadId ? routedThread : current);
@@ -5888,9 +6443,26 @@ function App() {
     setUiSettings((current) => ({ ...current, defaultAgentId: current.defaultAgentId || data.agent.id }));
     setSelectedOrgAgentId(data.agent.id);
     setNewChatAgentId(data.agent.id);
+    if (payload.avatarData && payload.avatarMimeType && data.agent?.id) {
+      await fetch(`/api/agents/${encodeURIComponent(data.agent.id)}/avatar`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ data: payload.avatarData, mimeType: payload.avatarMimeType }),
+      });
+      await refreshOrg();
+    }
     if (data.gatewayWarning) setHermesError(data.gatewayWarning);
     agentCreationRequestIdRef.current = '';
     setNewAgentOpen(false);
+    if (uiSettings.navigationMode === 'colleagues' && data.agent?.id) {
+      if (colleagueAgentCreationFromDraftRef.current && colleagueDraftOpen) {
+        colleagueAgentCreationFromDraftRef.current = false;
+        await addColleagueDraftAgent(data.agent.id);
+        setColleagueAgentPickerOpen(true);
+      } else {
+        await openAgentHome(data.agent.id);
+      }
+    }
   }
 
   async function deleteAgent(agentId: string) {
@@ -5912,14 +6484,178 @@ function App() {
   }
 
   async function updateAgent(agentId: string, payload: Partial<Agent>) {
+    const nextPayload: Record<string, unknown> = { ...payload };
+    const avatarData = typeof nextPayload.avatarData === 'string' ? nextPayload.avatarData : '';
+    const avatarMimeType = typeof nextPayload.avatarMimeType === 'string' ? nextPayload.avatarMimeType : '';
+    delete nextPayload.avatarData;
+    delete nextPayload.avatarMimeType;
+    if (Object.prototype.hasOwnProperty.call(nextPayload, 'soul')) nextPayload.confirmSoul = true;
     const res = await fetch(`/api/agents/${agentId}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(nextPayload),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || 'Agent 保存失败。');
+    if (avatarData && avatarMimeType) {
+      const avatarRes = await fetch(`/api/agents/${encodeURIComponent(agentId)}/avatar`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ data: avatarData, mimeType: avatarMimeType }),
+      });
+      const avatarResult = await avatarRes.json().catch(() => ({}));
+      if (!avatarRes.ok) throw new Error(avatarResult.error || '头像保存失败。');
+    }
     await refreshOrg();
+  }
+
+  async function updateColleagueGroup(groupId: string, payload: { title: string; groupDescription: string; avatarData?: string; avatarMimeType?: string }) {
+    const response = await fetch(`/api/threads/${encodeURIComponent(groupId)}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: payload.title, groupDescription: payload.groupDescription }) });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || '群组保存失败。');
+    if (payload.avatarData && payload.avatarMimeType) {
+      const avatarResponse = await fetch(`/api/threads/${encodeURIComponent(groupId)}/group-avatar`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ data: payload.avatarData, mimeType: payload.avatarMimeType }) });
+      const avatarData = await avatarResponse.json().catch(() => ({}));
+      if (!avatarResponse.ok) throw new Error(avatarData.error || '群组头像保存失败。');
+    }
+    await refreshLeftRail();
+    if (activeThread?.id === groupId) await openThread(groupId);
+  }
+
+  function moveColleagueItemToSection(itemId: ColleagueItemRef, sectionId: string) {
+    const sections = placeColleagueItem(effectiveColleagueSections, itemId, sectionId);
+    const agentId = itemId.startsWith('agent:') ? itemId.slice('agent:'.length) : '';
+    const hidden = agentId ? (uiSettings.colleagueHiddenAgentIds || []).filter((id) => id !== agentId) : uiSettings.colleagueHiddenAgentIds;
+    void persistUi({ colleagueSections: sections, ...(agentId ? { colleagueHiddenAgentIds: hidden } : {}) });
+  }
+
+  function removeAgentFromColleagueSidebar(agentId: string) {
+    const itemId = `agent:${agentId}` as ColleagueItemRef;
+    const sections = cloneColleagueSections(effectiveColleagueSections).map((section) => ({
+      ...section,
+      itemIds: section.itemIds.filter((item) => item !== itemId),
+    }));
+    const hidden = Array.from(new Set([...(uiSettings.colleagueHiddenAgentIds || []), agentId]));
+    void persistUi({ colleagueSections: sections, colleagueHiddenAgentIds: hidden });
+  }
+
+  function createColleagueSectionAndMove(itemId: ColleagueItemRef) {
+    const originSections = cloneColleagueSections(effectiveColleagueSections);
+    const id = `section-${crypto.randomUUID()}`;
+    const withoutItem = originSections.map((section) => ({ ...section, itemIds: section.itemIds.filter((item) => item !== itemId) }));
+    const sections = [{ id, name: '新建分组', itemIds: [itemId], collapsed: false }, ...withoutItem.filter((section) => section.id !== 'unassigned'), ...withoutItem.filter((section) => section.id === 'unassigned')];
+    setColleagueSections(sections);
+    setColleagueSectionEdit({ id, draft: '新建分组', originalName: '', isNew: true, originSections });
+  }
+
+  function beginColleagueSectionRename(section: ColleagueSection) {
+    if (section.id === 'unassigned') return;
+    setColleagueSectionEdit({ id: section.id, draft: section.name, originalName: section.name, isNew: false });
+  }
+
+  function cancelColleagueSectionEdit() {
+    if (!colleagueSectionEdit) return;
+    if (colleagueSectionEdit.isNew && colleagueSectionEdit.originSections) setColleagueSections(colleagueSectionEdit.originSections);
+    setColleagueSectionEdit(null);
+  }
+
+  function commitColleagueSectionEdit() {
+    if (!colleagueSectionEdit) return;
+    const name = colleagueSectionEdit.draft.trim().slice(0, 40);
+    if (!name) {
+      cancelColleagueSectionEdit();
+      return;
+    }
+    const sections = cloneColleagueSections(colleagueSections).map((section) => section.id === colleagueSectionEdit.id ? { ...section, name } : section);
+    setColleagueSectionEdit(null);
+    void persistUi({ colleagueSections: sections });
+  }
+
+  function deleteColleagueSection(sectionId: string) {
+    if (sectionId === 'unassigned') return;
+    const sections = cloneColleagueSections(effectiveColleagueSections);
+    const removed = sections.find((section) => section.id === sectionId);
+    const remaining = sections.filter((section) => section.id !== sectionId);
+    const defaultSection = remaining.find((section) => section.id === 'unassigned');
+    if (!removed || !defaultSection) return;
+    defaultSection.itemIds = Array.from(new Set([...defaultSection.itemIds, ...removed.itemIds]));
+    setColleagueSectionEdit((current) => current?.id === sectionId ? null : current);
+    void persistUi({ colleagueSections: remaining });
+  }
+
+  function toggleColleagueSection(sectionId: string) {
+    const sections = effectiveColleagueSections.map((section) => section.id === sectionId ? { ...section, collapsed: !section.collapsed } : section);
+    void persistUi({ colleagueSections: sections });
+  }
+
+  function colleagueDropTargetFromEvent(event: DragOverEvent | DragEndEvent, sections: ColleagueSection[], itemId: ColleagueItemRef) {
+    const overId = event.over?.id ? String(event.over.id) : '';
+    if (!overId) return null;
+    const sectionId = overId.startsWith('colleague-section-head:')
+      ? overId.slice('colleague-section-head:'.length)
+      : overId.startsWith('colleague-section:')
+        ? overId.slice('colleague-section:'.length)
+        : sectionIdForColleagueItem(sections, overId as ColleagueItemRef);
+    const hoveredItemId = overId.startsWith('colleague-section') ? undefined : overId as ColleagueItemRef;
+    if (!hoveredItemId) return { sectionId };
+    const targetItems = (sections.find((section) => section.id === sectionId)?.itemIds || []).filter((item) => item !== itemId);
+    const hoveredIndex = targetItems.indexOf(hoveredItemId);
+    if (hoveredIndex < 0) return { sectionId };
+    const overRect = event.over?.rect;
+    if (!overRect) return { sectionId, beforeItemId: hoveredItemId };
+    const activeRect = event.active.rect.current.translated || event.active.rect.current.initial;
+    const activeCenter = activeRect ? activeRect.top + activeRect.height / 2 : 0;
+    const overCenter = overRect.top + overRect.height / 2;
+    return { sectionId, beforeItemId: activeCenter > overCenter ? targetItems[hoveredIndex + 1] : hoveredItemId };
+  }
+
+  function clearColleagueDragState() {
+    setColleagueDragItem(null);
+    setColleagueDragPreviewSections(null);
+    setColleagueDropTarget(null);
+    colleagueDragSnapshotRef.current = null;
+  }
+
+  function handleColleagueDragStart(event: DragStartEvent) {
+    const itemId = String(event.active.id) as ColleagueItemRef;
+    const origin = cloneColleagueSections(effectiveColleagueSections);
+    colleagueDragSnapshotRef.current = { sections: origin, itemId };
+    setColleagueDragItem(itemId);
+    setColleagueDragPreviewSections(null);
+    setColleagueDropTarget(null);
+  }
+
+  function handleColleagueDragOver(event: DragOverEvent) {
+    const snapshot = colleagueDragSnapshotRef.current;
+    if (!snapshot) return;
+    const source = colleagueDragPreviewSections || snapshot.sections;
+    const target = colleagueDropTargetFromEvent(event, source, snapshot.itemId);
+    if (!target) return;
+    const activeSectionId = sectionIdForColleagueItem(source, snapshot.itemId);
+    const signature = `${target.sectionId}:${target.beforeItemId || ''}`;
+    const previousSignature = colleagueDropTarget ? `${colleagueDropTarget.sectionId}:${colleagueDropTarget.beforeItemId || ''}` : '';
+    if (signature === previousSignature) return;
+    setColleagueDropTarget(target);
+    if (target.sectionId === activeSectionId) return;
+    const next = placeColleagueItem(source, snapshot.itemId, target.sectionId, target.beforeItemId);
+    const sourceSignature = source.map((section) => `${section.id}:${section.itemIds.join(',')}`).join('|');
+    const nextSignature = next.map((section) => `${section.id}:${section.itemIds.join(',')}`).join('|');
+    if (sourceSignature !== nextSignature) setColleagueDragPreviewSections(next);
+  }
+
+  function handleColleagueDragEnd(event: DragEndEvent) {
+    const snapshot = colleagueDragSnapshotRef.current;
+    if (!snapshot) return;
+    const source = colleagueDragPreviewSections || snapshot.sections;
+    const target = colleagueDropTargetFromEvent(event, source, snapshot.itemId);
+    const next = target ? placeColleagueItem(source, snapshot.itemId, target.sectionId, target.beforeItemId) : source;
+    setColleagueSections(next);
+    void persistUi({ colleagueSections: next });
+    clearColleagueDragState();
+  }
+
+  function handleColleagueDragCancel(_event: DragCancelEvent) {
+    clearColleagueDragState();
   }
 
   function jumpToThreadRound(roundId: string) {
@@ -5971,10 +6707,16 @@ function App() {
         aria-label={sidebarVisuallyOpen ? '收起侧边栏' : '展开侧边栏'}
         title={sidebarVisuallyOpen ? '收起侧边栏' : '展开侧边栏'}
       >
-        {sidebarVisuallyOpen ? <PanelLeftClose size={14} /> : <PanelLeftOpen size={14} />}
+        {sidebarVisuallyOpen ? <PanelLeftClose size={12} /> : <PanelLeftOpen size={12} />}
       </button>
-      <button type="button" className="desktop-window-control" onClick={openNewChatLauncher} aria-label="新对话" title="新对话">
-        <Pencil size={14} />
+      <button
+        type="button"
+        className="desktop-window-control"
+        onClick={uiSettings.navigationMode === 'colleagues' ? openColleagueAgentPicker : openNewChatLauncher}
+        aria-label={uiSettings.navigationMode === 'colleagues' ? '选择 Agent' : '新对话'}
+        title={uiSettings.navigationMode === 'colleagues' ? '选择 Agent' : '新对话'}
+      >
+        {uiSettings.navigationMode === 'colleagues' ? <Plus size={12} /> : <Pencil size={12} />}
       </button>
     </div>
   );
@@ -5999,6 +6741,74 @@ function App() {
         {!cleanShell && !isSettingsNav && (
           <>
             {workbenchLeftActions}
+            {uiSettings.navigationMode === 'colleagues' && activeNav === 'council' && activeView === 'thread' && (
+              <div ref={colleagueWindowBannerRef} className={colleagueDraftOpen ? 'colleague-window-banner is-draft' : 'colleague-window-banner is-stable'}>
+                {colleagueDraftOpen ? (
+                  <>
+                    <span className="colleague-window-banner-prefix">发送给：</span>
+                    <div className="colleague-window-recipients" aria-label="收件人">
+                      {selectedColleagueAgents.map((agent) => (
+                        <span className="colleague-window-recipient" key={agent.id}>
+                          <span className="colleague-window-recipient-identity">
+                            <AgentAvatar agent={agent} size="sm" />
+                            <strong>{agent.name}</strong>
+                          </span>
+                          <button type="button" className="colleague-window-recipient-remove" onClick={() => void removeColleagueDraftAgent(agent.id)} aria-label={`移除 ${agent.name}`}><X size={11} /></button>
+                        </span>
+                      ))}
+                    <input
+                      ref={colleagueAgentSearchRef}
+                      className="colleague-window-agent-search"
+                      value={colleagueAgentSearch}
+                      onFocus={() => setColleagueAgentPickerOpen(true)}
+                      onChange={(event) => setColleagueAgentSearch(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Escape') {
+                          event.preventDefault();
+                          if (colleagueAgentPickerOpen) setColleagueAgentPickerOpen(false);
+                          else void closeColleagueDraft();
+                        }
+                        if (event.key === 'Enter') {
+                          event.preventDefault();
+                          const first = filteredColleagueAgents[0];
+                          if (first) void addColleagueDraftAgent(first.id);
+                        }
+                      }}
+                      placeholder={selectedColleagueAgents.length ? '添加 Agent' : '搜索或创建 Agent'}
+                      aria-label="搜索或创建 Agent"
+                    />
+                    </div>
+                    <button type="button" className="colleague-window-draft-close" onClick={() => void closeColleagueDraft()} aria-label="关闭新建会话"><X size={13} /></button>
+                  </>
+                ) : (
+                  <div className="colleague-window-stable-identity">
+                    {activeColleagueGroup ? (
+                      <button type="button" onClick={() => setEditingGroupId(activeColleagueGroup.id)} aria-label={`查看 ${activeColleagueGroup.title} 的设置`}>
+                        <ColleagueGroupAvatar group={activeColleagueGroup} agents={agents} />
+                        <strong>{activeColleagueGroup.title}</strong>
+                      </button>
+                    ) : activeComposerAgent ? (
+                      <button type="button" onClick={() => setEditingAgentId(activeComposerAgent.id)} aria-label={`查看 ${activeComposerAgent.name} 的资料`}>
+                        <AgentAvatar agent={activeComposerAgent} size="sm" />
+                        <strong>{activeComposerAgent.name}</strong>
+                      </button>
+                    ) : null}
+                  </div>
+                )}
+                {!colleagueDraftOpen && activeThread && <span className="colleague-window-runtime" title={activeComposerAgent ? `${activeComposerAgent.name} 当前运行内核` : '当前运行内核'}><RuntimeLabel runtimeId={activeComposerRuntimeId} showName={false} /></span>}
+                {colleagueDraftOpen && colleagueAgentPickerOpen && (
+                  <div className="colleague-window-agent-menu" role="listbox" aria-label="Agent 列表">
+                    <button type="button" className="colleague-window-create-agent" onClick={() => { colleagueAgentCreationFromDraftRef.current = true; setColleagueAgentPickerOpen(false); setColleagueAgentSearch(''); setNewAgentOpen(true); }}><Plus size={15} /><span><strong>创建 Agent</strong><small>建立新的 Agent Profile</small></span></button>
+                    <div className="colleague-window-agent-results">
+                      {filteredColleagueAgents.map((agent) => {
+                        return <button type="button" role="option" aria-selected="false" key={agent.id} onClick={() => void addColleagueDraftAgent(agent.id)}><AgentAvatar agent={agent} size="sm" /><span><strong>{agent.name}</strong><small>{agentRoleLabel(agent)}</small></span></button>;
+                      })}
+                      {!filteredColleagueAgents.length && <span className="colleague-window-agent-empty">没有匹配的 Agent</span>}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
             {rightRailKind && (
               <>
               {rightRailOpen && openRightRailTabs.length > 0 && <div className="mac-window-workspace-tabs" role="tablist" aria-label="已打开工具">
@@ -6015,13 +6825,13 @@ function App() {
                   onClick={() => setNewTabMenuOpen((open) => !open)}
                   tooltip="添加工具标签"
                 >
-                  <Plus size={15} />
+                  <Plus size={12} />
                 </IconTooltipButton>
                 {newTabMenuOpen && <div className="mac-window-add-tab-menu" role="menu">
-                  {rightRailTabs.map((tab) => <button type="button" key={tab} onClick={() => openRightRailTab(tab)}><RightRailTabIcon tab={tab} size={15} /><span>{rightRailTabMeta[tab].title}</span></button>)}
+                  {rightRailTabs.map((tab) => <button type="button" key={tab} onClick={() => openRightRailTab(tab)}><RightRailTabIcon tab={tab} size={12} /><span>{rightRailTabMeta[tab].title}</span></button>)}
                 </div>}
               </div>}
-              {isMacConversationShell && activeThread && <ConversationExternalControls
+              {rightRailKind === 'resources' && isMacConversationShell && activeThread && <ConversationExternalControls
                 thread={activeThread}
                 vaults={vaults}
                 personalVaultId={personalVaultId}
@@ -6033,13 +6843,13 @@ function App() {
               />}
               <div className="mac-window-rail-actions">
                 <IconTooltipButton
-                  active={rightRailOpen}
+                  active={uiSettings.navigationMode === 'colleagues' ? Boolean(editingAgentId || editingGroupId) : rightRailOpen}
                   ariaLabel={rightRailOpen ? '收起右侧栏' : '展开右侧栏'}
                   className="desktop-window-control mac-window-rail-button"
                   onClick={toggleRightRail}
                   tooltip={rightRailOpen ? '收起右侧栏' : '展开右侧栏'}
                 >
-                  {rightRailOpen ? <PanelRightOpen size={15} /> : <PanelRight size={15} />}
+                  {uiSettings.navigationMode === 'colleagues' ? <Info size={14} /> : rightRailOpen ? <PanelRightOpen size={12} /> : <PanelRight size={12} />}
                 </IconTooltipButton>
               </div>
               </>
@@ -6049,7 +6859,7 @@ function App() {
       </header>
     )}
     {!cleanShell && (
-    <div data-appearance={effectiveAppDark ? 'dark' : 'light'} data-space-color-mode={activeSpaceTheme.colorMode || 'custom'} className={`app ${isWorkbenchShell ? 'workbench-shell desktop-shell mac-desktop-shell' : ''} ${isDesktopShell ? 'native-desktop-shell' : 'managed-web-shell'} ${isWindowsDesktop ? 'windows-shell' : ''} ${isMacConversationShell ? 'workbench-conversation-shell mac-conversation-shell' : ''} ${isMacDesktop && isWorkspaceSurfaceNav ? 'mac-workspace-surface-shell' : ''} ${['org', 'settings', 'models', 'channels', 'plugins', 'inbox', 'kanban', 'jobs', 'monitoring'].includes(activeNav) || activeView === 'new-chat' || spaceEditorReplacesPage ? 'management-mode' : ''} ${isSettingsNav ? 'settings-mode' : ''} ${isWorkspaceSurfaceNav ? 'workspace-surface-mode' : ''} ${shellSurfaceTransitioning ? 'shell-surface-transitioning' : ''} ${spaceEditorReplacesPage ? 'workspace-create-mode' : ''} ${macSpaceEditorOpen ? 'mac-space-editor-open' : ''} ${rightRailKind ? 'has-right-rail' : ''} ${rightRailOpen ? 'right-rail-open' : ''} ${rightRailOverlaysMain ? 'right-rail-overlay' : ''} ${browserFullWorkspace ? 'browser-full-workspace' : ''} ${activeView === 'new-chat' && !spaceEditorReplacesPage ? 'new-chat-mode' : ''} ${libraryCollapsed ? 'library-collapsed' : ''} ${autoSidebarCollapsed && !spaceEditorReplacesPage ? 'sidebar-auto-collapsed' : ''} ${(isWorkbenchShell || isSettingsNav) && sidebarUsesCollapsedLayout && !spaceEditorReplacesPage ? 'sidebar-collapsed' : ''} ${macSidebarOverlayVisible ? 'mac-sidebar-overlay-visible' : ''} ${macSidebarOverlayOpen ? 'mac-sidebar-overlay-open' : ''} ${macSidebarOverlayClosing ? 'mac-sidebar-overlay-closing' : ''} ${uiSettings.density === 'compact' ? 'compact-density' : ''}`} style={workspaceMaterialStyle} onTransitionEnd={handleShellSurfaceTransitionEnd}>
+    <div data-appearance={effectiveAppDark ? 'dark' : 'light'} data-space-color-mode={activeSpaceTheme.colorMode || 'custom'} className={`app ${isWorkbenchShell ? 'workbench-shell desktop-shell mac-desktop-shell' : ''} ${isDesktopShell ? 'native-desktop-shell' : 'managed-web-shell'} ${isWindowsDesktop ? 'windows-shell' : ''} ${isMacConversationShell ? 'workbench-conversation-shell mac-conversation-shell' : ''} ${isMacWorkspaceSurfaceShell ? 'mac-primary-surface-shell' : ''} ${isMacDesktop && isWorkspaceSurfaceNav ? 'mac-workspace-surface-shell' : ''} ${uiSettings.navigationMode === 'colleagues' ? 'colleague-shell' : ''} ${uiSettings.navigationMode === 'colleagues' && colleagueSidebarCompact ? 'colleague-sidebar-compact' : ''} ${uiSettings.navigationMode === 'colleagues' && (editingAgentId || editingGroupId || newAgentOpen) ? 'agent-profile-open' : ''} ${['org', 'settings', 'models', 'channels', 'plugins', 'inbox', 'kanban', 'jobs', 'monitoring'].includes(activeNav) || activeView === 'new-chat' || spaceEditorReplacesPage ? 'management-mode' : ''} ${isSettingsNav ? 'settings-mode' : ''} ${isWorkspaceSurfaceNav ? 'workspace-surface-mode' : ''} ${shellSurfaceTransitioning ? 'shell-surface-transitioning' : ''} ${spaceEditorReplacesPage ? 'workspace-create-mode' : ''} ${macSpaceEditorOpen ? 'mac-space-editor-open' : ''} ${rightRailKind ? 'has-right-rail' : ''} ${rightRailOpen ? 'right-rail-open' : ''} ${rightRailOverlaysMain ? 'right-rail-overlay' : ''} ${browserFullWorkspace ? 'browser-full-workspace' : ''} ${activeView === 'new-chat' && !spaceEditorReplacesPage ? 'new-chat-mode' : ''} ${libraryCollapsed ? 'library-collapsed' : ''} ${autoSidebarCollapsed && !spaceEditorReplacesPage ? 'sidebar-auto-collapsed' : ''} ${(isWorkbenchShell || isSettingsNav) && sidebarUsesCollapsedLayout && !spaceEditorReplacesPage ? 'sidebar-collapsed' : ''} ${macSidebarOverlayVisible ? 'mac-sidebar-overlay-visible' : ''} ${macSidebarOverlayOpen ? 'mac-sidebar-overlay-open' : ''} ${macSidebarOverlayClosing ? 'mac-sidebar-overlay-closing' : ''} ${uiSettings.density === 'compact' ? 'compact-density' : ''}`} style={workspaceMaterialStyle} onTransitionEnd={handleShellSurfaceTransitionEnd}>
       {isDesktopShell && !isSettingsNav && (
         <>
           {!isMacWorkspaceSurfaceShell && workbenchLeftActions}
@@ -6060,7 +6870,7 @@ function App() {
               ariaLabel={rightRailOpen ? '收起资源' : '展开资源'}
               tooltip={rightRailOpen ? '收起资源' : '展开资源'}
             >
-              {rightRailOpen ? <PanelRightOpen size={15} /> : <PanelRight size={15} />}
+              {uiSettings.navigationMode === 'colleagues' ? <Info size={14} /> : rightRailOpen ? <PanelRightOpen size={12} /> : <PanelRight size={12} />}
             </IconTooltipButton>
           )}
           {isWindowsDesktop && (
@@ -6088,7 +6898,9 @@ function App() {
       ) : (
         <>
         <aside
-          className={spaceEditorReplacesPage ? 'sidebar workspace-create-rail' : 'sidebar'}
+          className={spaceEditorReplacesPage
+            ? 'sidebar workspace-create-rail'
+            : `sidebar${isMacWorkspaceSurfaceShell ? ' persistent-primary-rail' : ''}`}
           data-rail-tone={spaceEditorReplacesPage && hexLuminance(spaceDraft.theme.sidebarBg) > 0.72 ? 'light' : 'dark'}
           style={spaceEditorReplacesPage ? {
             '--draft-accent': spaceDraft.theme.accentColor,
@@ -6180,6 +6992,89 @@ function App() {
             </>
           ) : (
           <>
+          <div className="navigation-mode-control">
+            <div className="navigation-mode-switch" role="tablist" aria-label="导航模式">
+              <button type="button" className={uiSettings.navigationMode !== 'colleagues' ? 'active' : ''} onClick={() => switchNavigationMode('workbench')}>工作台</button>
+              <button type="button" className={uiSettings.navigationMode === 'colleagues' ? 'active' : ''} onClick={() => switchNavigationMode('colleagues')}>同事</button>
+            </div>
+          </div>
+          {uiSettings.navigationMode === 'colleagues' ? (
+            <DndContext
+              sensors={colleagueSensors}
+              collisionDetection={colleagueCollisionDetection}
+              onDragStart={handleColleagueDragStart}
+              onDragOver={handleColleagueDragOver}
+              onDragEnd={handleColleagueDragEnd}
+              onDragCancel={handleColleagueDragCancel}
+            >
+              <div className="colleague-roster" aria-label="同事">
+                <span className="colleague-group-section" hidden aria-hidden="true" />
+                <span hidden title="收件箱" aria-hidden="true" /><span hidden title="公司" aria-hidden="true" />
+                <div className="rail-section-head"><span>会话</span><small>{agents.length + colleagueGroups.length}</small></div>
+                {displayedColleagueSections.map((section) => {
+                  const isDefaultSection = section.id === 'unassigned';
+                  const sectionDropAtEnd = colleagueDropTarget?.sectionId === section.id && !colleagueDropTarget.beforeItemId;
+                  return <section className={`colleague-agent-section${isDefaultSection ? ' colleague-default-section' : ''}`} key={section.id}>
+                    {!isDefaultSection && <ColleagueSectionDropHead sectionId={section.id} className={`colleague-agent-section-head${sectionDropAtEnd ? ' drop-target' : ''}`}>
+                      {colleagueSectionEdit?.id === section.id ? <input
+                        ref={colleagueSectionInputRef}
+                        autoFocus
+                        className="colleague-section-name-input"
+                        value={colleagueSectionEdit.draft}
+                        onFocus={(event) => event.currentTarget.select()}
+                        onChange={(event) => setColleagueSectionEdit((current) => current ? { ...current, draft: event.target.value } : current)}
+                        onBlur={commitColleagueSectionEdit}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter') { event.preventDefault(); commitColleagueSectionEdit(); }
+                          if (event.key === 'Escape') { event.preventDefault(); cancelColleagueSectionEdit(); }
+                        }}
+                        aria-label="Section 名称"
+                      /> : <>
+                        <button type="button" className="colleague-section-toggle" onClick={() => toggleColleagueSection(section.id)} onDoubleClick={(event) => { event.preventDefault(); beginColleagueSectionRename(section); }} aria-expanded={!section.collapsed}>
+                          {section.collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                          <span>{section.name}</span><small>{section.itemIds.length}</small>
+                        </button>
+                        <span className="colleague-section-actions">
+                          <button type="button" onClick={() => beginColleagueSectionRename(section)} aria-label={`重命名 ${section.name}`} title="重命名"><Pencil size={12} /></button>
+                          <button type="button" onClick={() => deleteColleagueSection(section.id)} aria-label={`删除 ${section.name}`} title="删除分组"><Trash2 size={12} /></button>
+                        </span>
+                      </>}
+                    </ColleagueSectionDropHead>}
+                    {!section.collapsed && <SortableContext items={section.itemIds} strategy={verticalListSortingStrategy}>
+                      <ColleagueDroppableList sectionId={section.id} className={`rail-list${sectionDropAtEnd ? ' is-drop-end' : ''}`}>
+                        {section.itemIds.map((itemId) => {
+                          const agent = itemId.startsWith('agent:') ? agents.find((item) => item.id === itemId.slice(6)) : null;
+                          const group = itemId.startsWith('thread:') ? colleagueGroups.find((item) => item.id === itemId.slice(7)) : null;
+                          if (!agent && !group) return null;
+                          return <ColleagueSortableRow
+                            key={itemId}
+                            itemId={itemId}
+                            agent={agent}
+                            group={group}
+                            agents={agents}
+                            active={!activeColleagueGroup && Boolean(agent && activeThread?.primaryAgentId === agent.id) || Boolean(group && activeThread?.id === group.id)}
+                            onClick={() => {
+                              if (colleagueDraftOpen) resetColleagueDraftState();
+                              if (agent) void openAgentHome(agent.id);
+                              else void openColleagueGroup(group!.id);
+                            }}
+                            onContextMenu={(event) => agent ? openRailContextMenu(event, { kind: 'agent', agent }) : openRailContextMenu(event, { kind: 'thread', thread: group! })}
+                          />;
+                        })}
+                      </ColleagueDroppableList>
+                    </SortableContext>}
+                  </section>;
+                })}
+              </div>
+              <DragOverlay dropAnimation={{ duration: 140 }}>
+                {colleagueDragItem ? (() => {
+                  const overlayAgent = colleagueDragItem.startsWith('agent:') ? agents.find((item) => item.id === colleagueDragItem.slice(6)) : null;
+                  const overlayGroup = colleagueDragItem.startsWith('thread:') ? colleagueGroups.find((item) => item.id === colleagueDragItem.slice(7)) : null;
+                  return <ColleagueDragOverlayRow agent={overlayAgent} group={overlayGroup} agents={agents} />;
+                })() : null}
+              </DragOverlay>
+            </DndContext>
+          ) : (
           <div className="rail-actions">
             <button className={activeView === 'new-chat' ? 'rail-action active' : 'rail-action'} onClick={openNewChatLauncher} title="新对话"><Plus size={16} /><span>新对话</span></button>
             <button className="rail-action" title="搜索" onClick={() => setGlobalSearchOpen(true)}><Search size={16} /><span>搜索</span></button>
@@ -6192,7 +7087,10 @@ function App() {
               );
             })}
           </div>
+          )}
+          {uiSettings.navigationMode === 'colleagues' && null}
           <div className="space-divider" />
+          {uiSettings.navigationMode === 'colleagues' ? null : (
           <div className={`space-content-viewport switching-${spaceSwitchDirection}`}>
           <div className="sidebar-scroll" key={activeSpaceId}>
             <section className="rail-section">
@@ -6261,6 +7159,7 @@ function App() {
             </section>
           </div>
           </div>
+          )}
           <div className="space-switcher">
             <div className="space-switcher-list">
               {spaces.map((space) => (
@@ -6292,11 +7191,13 @@ function App() {
               <AppMenu open={userMenuOpen} onOpenChange={setUserMenuOpen}>
                 <AppMenuTrigger asChild>
                   <button className={userMenuOpen ? 'user-card active' : 'user-card'} aria-expanded={userMenuOpen} aria-label="打开用户菜单">
-                    <span className="user-avatar">{userProfile.avatarUrl ? <img src={userProfile.avatarUrl} alt="" /> : (userProfile.nickname || 'MG').slice(0, 2).toUpperCase()}</span>
-                    <span><strong>{userProfile.nickname || 'Frakio User'}</strong><em>Local Web UI</em></span>
+                    <span className={`user-avatar auth-avatar-${authState.status}`}>{authState.user?.avatar || userProfile.avatarUrl ? <img src={authState.user?.avatar || userProfile.avatarUrl} alt="" /> : (authState.user?.name || userProfile.nickname || 'MG').slice(0, 2).toUpperCase()}<i className="auth-status-dot" aria-hidden="true" /></span>
+                    <span className="user-card-line"><strong>{authState.user?.name || authState.user?.username || userProfile.nickname || 'Frakio User'}</strong>{cloudAccount.wallet && <span className={`cloud-balance ${BigInt(cloudAccount.wallet.availableMicroyuan) <= 0n ? 'empty' : BigInt(cloudAccount.wallet.availableMicroyuan) < 10_000_000n ? 'low' : ''}`} role="button" tabIndex={0} title="打开钱包" onClick={(event) => { event.stopPropagation(); setUserMenuOpen(false); openSettingsSection('cloudWallet'); }} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setUserMenuOpen(false); openSettingsSection('cloudWallet'); } }}>¥{formatCloudYuanCompact(cloudAccount.wallet.availableMicroyuan)}</span>}</span>
                   </button>
                 </AppMenuTrigger>
                 <AppMenuContent side="top" align="start" className="user-menu-popover-v2">
+                  {authState.status !== 'authenticated' ? <AppMenuItem disabled={authState.status === 'connecting'} onSelect={() => void window.frakioDesktop?.auth?.login?.().catch(() => {})}><LogIn /><span>{authState.status === 'connecting' ? '等待浏览器授权' : '登录 Frakio 账号'}</span></AppMenuItem> : <><AppMenuItem onSelect={() => void window.frakioDesktop?.auth?.login?.('switch').catch(() => {})}><LogIn /><span>切换账号</span></AppMenuItem><AppMenuItem onSelect={() => void window.frakioDesktop?.auth?.logout?.()}><LogOut /><span>退出登录</span></AppMenuItem></>}
+                  {authState.error && <div className="user-menu-auth-error" role="alert">{authState.error}</div>}
                   <AppMenuItem onSelect={() => openSettingsSection('profile')}><UserCircle /><span>个人资料</span></AppMenuItem>
                   <AppMenuItem onSelect={() => openSettingsSection('workbench')}><Settings /><span>设置</span></AppMenuItem>
                 </AppMenuContent>
@@ -6471,6 +7372,12 @@ function App() {
           onArchiveThread={(thread) => void archiveThread(thread.id)}
           onDeleteWorkspace={(workspace) => openRailDeleteConfirmFromMenu({ kind: 'workspace', id: workspace.id, title: workspace.name })}
           onDeleteThread={(thread) => openRailDeleteConfirmFromMenu({ kind: 'thread', id: thread.id, title: thread.title })}
+          onEditAgent={(agent) => { if (!editingAgentId) setEditingAgentId(agent.id); }}
+          onEditGroup={(thread) => setEditingGroupId(thread.id)}
+          onRemoveAgentFromSidebar={(agent) => removeAgentFromColleagueSidebar(agent.id)}
+          colleagueSections={effectiveColleagueSections}
+          onMoveColleagueItem={moveColleagueItemToSection}
+          onCreateSection={createColleagueSectionAndMove}
         />
       )}
       {railConfirm && <RailConfirmDialog target={railConfirm} onCancel={cancelRailConfirm} onConfirm={() => confirmRailAction(railConfirm)} />}
@@ -6717,96 +7624,98 @@ function App() {
                   <Plus size={16} />新建 Agent
                 </button>
               )}
-              <div
-                className={`composer new-chat-composer ${attachmentDragActive ? 'attachment-drag-active' : ''}`}
-                onDragEnter={handleAttachmentDragEnter}
-                onDragOver={handleAttachmentDragOver}
-                onDragLeave={handleAttachmentDragLeave}
-                onDrop={handleAttachmentDrop}
-              >
-                <AttachmentTray attachments={attachments} notice={attachmentNotice} onRemove={removeAttachment} onRetry={retryAttachment} />
-                {attachmentDragActive && <div className="attachment-drop-overlay"><ArrowDownToLine size={22} /><strong>松开即可添加附件</strong></div>}
-                <AnimatePresence initial={false}>
-                  {newChatCollaborationEnabled && <CollaborationIntentIndicator key="new-chat-collaboration" />}
-                </AnimatePresence>
-                <MentionTextarea
-                  value={newChatInput}
-                  onChange={(value) => { newChatInputRef.current = value; setNewChatInput(value); }}
-                  onSend={() => void startNewChat()}
-                  sendKey={uiSettings.sendKey || 'enter'}
-                  agents={agents}
-                  selectedAgentIds={[newChatAgent?.id || globalDefaultAgentId].filter(Boolean)}
-                  placeholder="随意输入，随意@"
-                  collaborationEnabled={newChatCollaborationEnabled}
-                  onCollaborationChange={(enabled) => { setNewChatCollaborationEnabled(enabled); if (enabled) setNewChatPlanEnabled(false); }}
-                />
-                <div className="composer-toolbar">
-                  <div className="composer-left-tools">
-                    <ComposerAddMenu
-                      planEnabled={newChatPlanEnabled}
-                      planBusy={newChatStarting || newChatCollaborationEnabled}
-                      onAddFile={() => fileInputRef.current?.click()}
-                      onEnablePlan={() => { setNewChatPlanEnabled(true); setNewChatCollaborationEnabled(false); }}
-                    />
-                      <input ref={fileInputRef} className="file-input" type="file" multiple accept={attachmentAcceptValue} onChange={(event) => handleAttachmentChange(event.target.files)} />
-                      <PermissionModeControl compact={conversationMainCompact} value={newChatPermissionMode} onChange={setNewChatPermissionMode} />
-                      <CollaborationIntentControl active={newChatCollaborationEnabled} disabled={newChatStarting || newChatPlanEnabled} onChange={(enabled) => { setNewChatCollaborationEnabled(enabled); if (enabled) setNewChatPlanEnabled(false); }} />
-                    {newChatPlanEnabled && <PlanModeIndicator busy={newChatStarting} onClose={() => setNewChatPlanEnabled(false)} />}
-                  </div>
-                  <div className="composer-right-tools">
-                    <ProviderModelPicker
-                      className="composer-model composer-agent-model"
-                      runtimeId={newChatRuntimeId}
-                      agentName={newChatAgent?.name || ''}
-                      value={newChatProfileModelValue}
-                      models={hermesProfileModelOptions}
-                      emptyLabel={newChatAgent ? '未配置模型' : '请先新建 Agent'}
-                      ariaLabel={newChatAgent ? `${newChatAgent.name} 的 Frakio Model Center 模型` : 'Frakio Model Center 模型'}
-                      title="Frakio Model Center"
-                      allowDefault
-                      usingDefault={!newChatModelOverride}
-                      capabilities={modelCapabilities}
-                      runOverride={newChatRunOverride}
-                      onRunOverrideChange={setNewChatRunOverride}
-                      onChange={updateNewChatModelOverride}
-                    />
-                    <ComposerRunButton
-                      isRunning={newChatStarting}
-                      hasActiveRun={false}
-                      isStopping={false}
-                      canSend={Boolean(newChatAgent && newChatProfileModelValue) && attachments.every((item) => item.status === 'ready') && Boolean(newChatInput.trim() || attachments.length)}
-                      onSend={() => void startNewChat()}
-                      onStop={() => undefined}
-                    />
+              <div className="new-chat-input-stack">
+                <div
+                  className={`composer new-chat-composer ${attachmentDragActive ? 'attachment-drag-active' : ''}`}
+                  onDragEnter={handleAttachmentDragEnter}
+                  onDragOver={handleAttachmentDragOver}
+                  onDragLeave={handleAttachmentDragLeave}
+                  onDrop={handleAttachmentDrop}
+                >
+                  <AttachmentTray attachments={attachments} notice={attachmentNotice} onRemove={removeAttachment} onRetry={retryAttachment} />
+                  {attachmentDragActive && <div className="attachment-drop-overlay"><ArrowDownToLine size={22} /><strong>松开即可添加附件</strong></div>}
+                  <AnimatePresence initial={false}>
+                    {newChatCollaborationEnabled && <CollaborationIntentIndicator key="new-chat-collaboration" />}
+                  </AnimatePresence>
+                  <MentionTextarea
+                    value={newChatInput}
+                    onChange={(value) => { newChatInputRef.current = value; setNewChatInput(value); }}
+                    onSend={() => void startNewChat()}
+                    sendKey={uiSettings.sendKey || 'enter'}
+                    agents={agents}
+                    selectedAgentIds={[newChatAgent?.id || globalDefaultAgentId].filter(Boolean)}
+                    placeholder="随意输入，随意@"
+                    collaborationEnabled={newChatCollaborationEnabled}
+                    onCollaborationChange={(enabled) => { setNewChatCollaborationEnabled(enabled); if (enabled) setNewChatPlanEnabled(false); }}
+                  />
+                  <div className="composer-toolbar">
+                    <div className="composer-left-tools">
+                      <ComposerAddMenu
+                        planEnabled={newChatPlanEnabled}
+                        planBusy={newChatStarting || newChatCollaborationEnabled}
+                        onAddFile={() => fileInputRef.current?.click()}
+                        onEnablePlan={() => { setNewChatPlanEnabled(true); setNewChatCollaborationEnabled(false); }}
+                      />
+                        <input ref={fileInputRef} className="file-input" type="file" multiple accept={attachmentAcceptValue} onChange={(event) => handleAttachmentChange(event.target.files)} />
+                        <PermissionModeControl compact={conversationMainCompact} value={newChatPermissionMode} onChange={setNewChatPermissionMode} />
+                        <CollaborationIntentControl active={newChatCollaborationEnabled} disabled={newChatStarting || newChatPlanEnabled} onChange={(enabled) => { setNewChatCollaborationEnabled(enabled); if (enabled) setNewChatPlanEnabled(false); }} />
+                      {newChatPlanEnabled && <PlanModeIndicator busy={newChatStarting} onClose={() => setNewChatPlanEnabled(false)} />}
+                    </div>
+                    <div className="composer-right-tools">
+                      <ProviderModelPicker
+                        className="composer-model composer-agent-model"
+                        runtimeId={newChatRuntimeId}
+                        agentName={newChatAgent?.name || ''}
+                        value={newChatProfileModelValue}
+                        models={hermesProfileModelOptions}
+                        emptyLabel={newChatAgent ? '未配置模型' : '请先新建 Agent'}
+                        ariaLabel={newChatAgent ? `${newChatAgent.name} 的 Frakio Model Center 模型` : 'Frakio Model Center 模型'}
+                        title="Frakio Model Center"
+                        allowDefault
+                        usingDefault={!newChatModelOverride}
+                        capabilities={modelCapabilities}
+                        runOverride={newChatRunOverride}
+                        onRunOverrideChange={setNewChatRunOverride}
+                        onChange={updateNewChatModelOverride}
+                      />
+                      <ComposerRunButton
+                        isRunning={newChatStarting}
+                        hasActiveRun={false}
+                        isStopping={false}
+                        canSend={Boolean(newChatAgent && newChatProfileModelValue) && attachments.every((item) => item.status === 'ready') && Boolean(newChatInput.trim() || attachments.length)}
+                        onSend={() => void startNewChat()}
+                        onStop={() => undefined}
+                      />
+                    </div>
                   </div>
                 </div>
+                <AppMenu open={projectPickerOpen} onOpenChange={setProjectPickerOpen} modal={false}>
+                  <div className="new-chat-project">
+                    <AppMenuTrigger asChild>
+                      <button className="new-chat-project-row">
+                        <FolderOpen size={16} />
+                        <span>{selectedNewChatWorkspaceId ? visibleWorkspaces.find((workspace) => workspace.id === selectedNewChatWorkspaceId)?.name || 'Choose project' : 'Choose project'}</span>
+                        <ChevronDown size={14} />
+                      </button>
+                    </AppMenuTrigger>
+                    <AppMenuContent className="project-picker-menu-v2" side="bottom" align="center" aria-label="选择项目">
+                      <AppMenuItem className={!selectedNewChatWorkspaceId ? 'selected project-picker-option' : 'project-picker-option'} onSelect={() => setSelectedNewChatWorkspaceId(null)}>
+                        <MessageSquare size={15} />
+                        <span><strong>临时对话</strong><small>不绑定项目目录</small></span>
+                      </AppMenuItem>
+                      {visibleWorkspaces.map((workspace) => (
+                        <AppMenuItem className={selectedNewChatWorkspaceId === workspace.id ? 'selected project-picker-option' : 'project-picker-option'} key={workspace.id} onSelect={() => setSelectedNewChatWorkspaceId(workspace.id)}>
+                          <FolderOpen size={15} />
+                          <span><strong>{workspace.name}</strong><small>{workspace.id === activeWorkspace?.id ? '当前项目 · ' : ''}{workspace.rootPath}</small></span>
+                        </AppMenuItem>
+                      ))}
+                    </AppMenuContent>
+                  </div>
+                </AppMenu>
               </div>
               {collaborationModeError && (
                 <CollaborationRuntimeErrorCard error={collaborationModeError} loading={newChatStarting} onRetry={() => void startNewChat()} />
               )}
-              <AppMenu open={projectPickerOpen} onOpenChange={setProjectPickerOpen} modal={false}>
-                <div className="new-chat-project">
-                  <AppMenuTrigger asChild>
-                    <button className="new-chat-project-row">
-                      <FolderOpen size={16} />
-                      <span>{selectedNewChatWorkspaceId ? visibleWorkspaces.find((workspace) => workspace.id === selectedNewChatWorkspaceId)?.name || 'Choose project' : 'Choose project'}</span>
-                      <ChevronDown size={14} />
-                    </button>
-                  </AppMenuTrigger>
-                  <AppMenuContent className="project-picker-menu-v2" side="bottom" align="center" aria-label="选择项目">
-                    <AppMenuItem className={!selectedNewChatWorkspaceId ? 'selected project-picker-option' : 'project-picker-option'} onSelect={() => setSelectedNewChatWorkspaceId(null)}>
-                      <MessageSquare size={15} />
-                      <span><strong>临时对话</strong><small>不绑定项目目录</small></span>
-                    </AppMenuItem>
-                    {visibleWorkspaces.map((workspace) => (
-                      <AppMenuItem className={selectedNewChatWorkspaceId === workspace.id ? 'selected project-picker-option' : 'project-picker-option'} key={workspace.id} onSelect={() => setSelectedNewChatWorkspaceId(workspace.id)}>
-                        <FolderOpen size={15} />
-                        <span><strong>{workspace.name}</strong><small>{workspace.id === activeWorkspace?.id ? '当前项目 · ' : ''}{workspace.rootPath}</small></span>
-                      </AppMenuItem>
-                    ))}
-                  </AppMenuContent>
-                </div>
-              </AppMenu>
             </div>
           </section>
         ) : activeNav === 'settings' ? (
@@ -6840,17 +7749,10 @@ function App() {
             onDeleteHermesBackup={deleteHermesBackup}
             onCleanupHermesBackups={cleanupHermesBackups}
             userProfile={userProfile}
+            authState={authState}
             uiSettings={uiSettings}
             telemetryStatus={telemetryStatus}
             isImportingHermes={isImportingHermes}
-            vaultPathInput={vaultPathInput}
-            setVaultPathInput={setVaultPathInput}
-            vaultError={vaultError}
-            vaultBusy={vaultBusy}
-            addVault={addVault}
-            reindexVault={reindexVault}
-            deleteVault={deleteVault}
-            resolveLegacyVaultBinding={resolveLegacyVaultBinding}
             onImportHermes={importHermesProfiles}
             onRunFirstUseGuide={() => runFirstUseGuide({ manual: true })}
             firstUseGuideRunning={launchPhase !== 'done' && launchOriginRef.current === 'manual'}
@@ -6890,6 +7792,10 @@ function App() {
               setNewChatAgentId(agentId);
               void persistUi({ defaultAgentId: agentId });
             }}
+            cloudAccount={cloudAccount}
+            cloudUsage={cloudUsage}
+            cloudModels={cloudModels}
+            onRefreshCloud={() => void refreshCloudAccount()}
             onOpenMemorySource={(threadId, messageId) => {
               setActiveNav('council');
               void openThread(threadId).then(() => setTimeout(() => document.querySelector(`[data-message-id="${CSS.escape(messageId || '')}"]`)?.scrollIntoView({ block: 'center' }), 80));
@@ -6901,10 +7807,19 @@ function App() {
           <ChannelsPage profiles={hermesBootstrap?.profiles.length ? hermesBootstrap.profiles : hermesStatus?.profiles || []} defaultProfile={defaultAgentProfileName || uiSettings.defaultProfile || hermesBootstrap?.approval.profileName || 'default'} />
         ) : activeNav === 'plugins' ? (
           <PluginsPage agents={agents} profiles={hermesBootstrap?.profiles.length ? hermesBootstrap.profiles : hermesStatus?.profiles || []} />
+        ) : activeNav === 'company' ? (
+          <WorkspaceSurface><CompanyCenterPage initialTab={companyFocus.tab} focusId={companyFocus.entityId} cloudAccount={cloudAccount} cloudUsage={cloudUsage} onRefreshCloud={() => void refreshCloudAccount()} onOpenWallet={() => openSettingsSection('cloudWallet')} onOpenAgent={(agentId) => { selectOrgAgent(agentId); setActiveNav('org'); }} /></WorkspaceSurface>
         ) : activeNav === 'inbox' ? (
           <WorkspaceSurface>
             <InboxPage items={inboxItems} loading={inboxLoading} error={inboxError} onRefresh={() => void refreshInbox()} onOpen={async (item) => {
               if (!item.readAt) await updateInboxItem(item.id, { read: true }).catch(() => null);
+              const company = item.metadata?.company;
+              if (company?.nav === 'company' || company?.tab) {
+                setCompanyFocus({ tab: company.tab || 'overview', entityId: company.entityId || '' });
+                setActiveNav('company');
+                setActiveView('thread');
+                return;
+              }
               setActiveNav('council');
               await openThread(item.threadId);
               window.setTimeout(() => window.dispatchEvent(new CustomEvent('frakio:open-collaboration-rail', { detail: { threadId: item.threadId, workflowId: item.workflowId } })), 80);
@@ -6936,7 +7851,7 @@ function App() {
           />
         ) : (
           <>
-            {!isMacConversationShell && activeThread && <ConversationExternalControls
+            {rightRailKind === 'resources' && !isMacConversationShell && activeThread && <ConversationExternalControls
               thread={activeThread}
               vaults={vaults}
               personalVaultId={personalVaultId}
@@ -6947,7 +7862,7 @@ function App() {
               onOpenReview={() => { setOverviewOpen(false); openRightRailTab('review'); }}
             />}
             <section className="council">
-              {isMacConversationShell && (
+              {isMacConversationShell && uiSettings.navigationMode !== 'colleagues' && (
                 <header className="conversation-panel-header">
                   {activeThread?.title?.trim() && activeThread.title.trim() !== '新对话' && (
                     <ThreadActionsMenu
@@ -6968,23 +7883,34 @@ function App() {
                     />
                   )}
                   {activeThread && <RuntimeSwitcher
-                    thread={activeThread}
-                    activeAgent={activeComposerAgent}
-                    agents={agents}
-                    isRunning={activeThread.runStatus === 'running'}
-                    onRuntimeChange={updateThreadAgentRuntimeOverride}
-                    onOpenRuntimeCenter={() => openSettingsSection('runtimes')}
-                  />}
+                      thread={activeThread}
+                      activeAgent={activeComposerAgent}
+                      agents={agents}
+                      isRunning={activeThread.runStatus === 'running'}
+                      onRuntimeChange={updateThreadAgentRuntimeOverride}
+                      onOpenRuntimeCenter={() => openSettingsSection('runtimes')}
+                    />}
                 </header>
               )}
+              <AnimatePresence initial={false}>
+                {exchangePreview && <AgentExchangeView key={exchangePreview.id} exchange={exchangePreview} agents={agents} onClose={() => setExchangePreview(null)} />}
+              </AnimatePresence>
               <div className="thread" ref={threadScrollRef}>
                 <div className="thread-content" ref={threadContentRef}>
-                {openingThreadId && <div className="thread-opening-skeleton" role="status" aria-live="polite">
-                  <span /><span /><span /><span />
-                  <small>正在打开对话…</small>
-                </div>}
+                <span className="visually-hidden" role="status" aria-live="polite">{openingThreadId ? '正在加载会话' : ''}</span>
                 {!openingThreadId && threadOpenError && <div className="thread-opening-error" role="alert"><TriangleAlert size={16} /><span>{threadOpenError}</span><button type="button" onClick={() => void openThread(selectedThreadId)}>重试</button></div>}
+                <AnimatePresence key={activeThread?.id || 'no-thread'} initial={false}>
                 {visibleMessages.map((message) => {
+                  const isColleagueMode = uiSettings.navigationMode === 'colleagues';
+                  const isColleagueGroup = isColleagueMode && Boolean(activeColleagueGroup);
+                  const hideColleagueExchangeEvent = isColleagueMode && isHiddenColleagueExchangeEvent(message);
+                  const messageGroupPosition = colleagueMessageGroupPositions[message.id] || 'single';
+                  const startsColleagueMessageGroup = messageGroupPosition === 'start' || messageGroupPosition === 'single';
+                  const messageBlockPositions = recoverColleagueDisplayBlocks(message).map((_, blockIndex) => (
+                    colleagueBubblePositions[colleagueMessageBlockKey(message.id, blockIndex)] || 'single'
+                  ));
+                  const finalMessageBlockPosition = messageBlockPositions.at(-1) || 'single';
+                  const colleagueMessageContinues = finalMessageBlockPosition === 'start' || finalMessageBlockPosition === 'middle';
                   const transcript = activeThread?.runTranscripts?.find((item) => item.messageId === message.id || (message.externalRunId && item.runId === message.externalRunId));
                   const messageAgent = message.agentId === 'user' || message.agentId === 'system' ? null : agents.find((agent) => agent.id === message.agentId) || null;
                   const messageModelOverride = messageAgent ? activeThread?.agentModelOverrides?.[messageAgent.id] || '' : '';
@@ -6994,21 +7920,30 @@ function App() {
                   const messagePlanDraft = messagePlan?.drafts.find((draft) => draft.revision === message.planRevision);
                   const collaborationPlanMessage = message.contentType === 'plan' && messagePlan?.purpose === 'collaboration';
                   const collaborationPlanResponse = message.contentType === 'collaboration_plan_response' && messagePlan?.purpose === 'collaboration';
+                  const hideColleagueHandoffTranscript = uiSettings.navigationMode === 'colleagues'
+                    && Boolean(message.handoffs?.length)
+                    && message.routeReason === 'default_agent';
                   const messageRunId = message.externalRunId || messagePlanDraft?.submittedByRunId || '';
-                  const showMessageActions = message.agentId !== 'user'
+                  const showMessageActions = !isColleagueMode
+                    && message.agentId !== 'user'
                     && message.agentId !== 'system'
                     && !message.id.startsWith('local-')
                     && Boolean(message.content.trim())
                     && transcript?.status !== 'running'
                     && !(messageRunId && messageRunId === activeHermesRun?.runId);
-                  return <div
-                    className="message-anchor"
-                    data-message-id={message.id}
-                    key={message.id}
-                    ref={(node) => { messageRefs.current[message.id] = node; }}
-                  >
-                    {!collaborationPlanMessage && <article className={message.agentId === 'user' ? 'message user has-user-identity' : 'message'}>
-                      {message.agentId !== 'user' && (messageAgent ? <MessageAgentSessionConfig
+                  const animateColleagueEntry = isColleagueMode
+                    && !reduceMotion
+                    && message.agentId !== 'system'
+                    && !collaborationPlanMessage
+                    && !hideColleagueExchangeEvent
+                    && !['exchange_started', 'exchange_received', 'exchange_result'].includes(String(message.messageKind || ''));
+                  const messageAnchorContent = <>
+                    {isColleagueMode && colleagueNewBoundary?.threadId === activeThread?.id && colleagueNewBoundary?.messageId === message.id && (
+                      <div className="colleague-new-divider" role="separator" aria-label="新消息"><span /><b>New</b><span /></div>
+                    )}
+                    {!collaborationPlanMessage && !hideColleagueExchangeEvent && <article className={`${['exchange_started', 'exchange_received', 'exchange_result'].includes(String(message.messageKind || '')) ? 'message exchange-event-message' : message.agentId === 'user' ? 'message user has-user-identity' : 'message'}${isColleagueMode ? ` colleague-message colleague-message-${messageGroupPosition}${colleagueMessageContinues ? ' colleague-message-continues' : ''}${isColleagueGroup ? ' colleague-group-message' : ' colleague-home-message'}` : ''}`}>
+                      {isColleagueGroup && message.agentId !== 'user' && message.agentId !== 'system' && <ColleagueGroupMessageIdentity message={message} agents={agents} userProfile={userProfile} visible={startsColleagueMessageGroup} />}
+                      {!isColleagueMode && message.agentId !== 'user' && !['exchange_started', 'exchange_received', 'exchange_result'].includes(String(message.messageKind || '')) && (messageAgent ? <MessageAgentSessionConfig
                         message={message}
                         agent={messageAgent}
                         runtimeId={effectiveRuntimeForAgentUi(messageAgent, activeThread)}
@@ -7023,7 +7958,7 @@ function App() {
                         onRunOverrideChange={(override) => updateThreadAgentRunOverride(messageAgent.id, override)}
                       /> : <MessageAvatar message={message} agents={agents} />)}
                       <div className="message-body">
-                        {message.agentId !== 'user' && <div className="message-meta">
+                        {!isColleagueMode && message.agentId !== 'user' && !['exchange_started', 'exchange_received', 'exchange_result'].includes(String(message.messageKind || '')) && <div className="message-meta">
                           <strong>{message.agentName}</strong>
                           {message.runtimeName && <span>{message.runtimeName}</span>}
                           {message.modelId && <span title={message.modelId}>{message.modelId}</span>}
@@ -7039,7 +7974,11 @@ function App() {
                         )}
                         {message.workArtifacts && message.workArtifacts.length > 0 && <WorkMessageArtifacts artifacts={message.workArtifacts} workspaceId={activeWorkspace?.id || activeThread?.workspaceId || ''} />}
                         {message.agentId === 'user' ? (
-                          message.content ? <p className="message-text">{message.content}</p> : null
+                          <>
+                            {message.content ? (isColleagueMode
+                              ? <ColleagueMessageContent message={message} positions={messageBlockPositions} plain threadId={activeThread?.id} workspaceId={activeThread?.workspaceId} />
+                              : <p className="message-text">{message.content}</p>) : null}
+                          </>
                         ) : message.contentType === 'collaboration_suggestion' && message.collaborationSuggestion ? (
                           <CollaborationSuggestionCard suggestion={message.collaborationSuggestion} busy={collaborationSuggestionStartingId === message.id} disabled={isRunning || Boolean(activeProposal)} onStart={() => void startSuggestedCollaboration(message)} />
                         ) : message.contentType === 'plan' && messagePlan && messagePlanDraft ? (
@@ -7061,9 +8000,11 @@ function App() {
                             onCancel={() => void cancelPlan(messagePlan.id)}
                           />
                         ) : (
-                          transcript?.groups.length
-                            ? <RunTranscriptContent content={message.content} groups={transcript.groups} runFinished={transcript.status !== 'running'} threadId={activeThread?.id} workspaceId={activeThread?.workspaceId} />
-                            : <MarkdownMessage content={message.content} threadId={activeThread?.id} workspaceId={activeThread?.workspaceId} />
+                          isColleagueMode
+                            ? <ColleagueMessageContent message={message} positions={messageBlockPositions} threadId={activeThread?.id} workspaceId={activeThread?.workspaceId} />
+                            : transcript?.groups.length && !hideColleagueHandoffTranscript
+                              ? <RunTranscriptContent content={message.content} groups={transcript.groups} runFinished={transcript.status !== 'running'} threadId={activeThread?.id} workspaceId={activeThread?.workspaceId} />
+                              : <MarkdownMessage content={message.content} threadId={activeThread?.id} workspaceId={activeThread?.workspaceId} />
                         )}
                         {collaborationPlanResponse && <InlineCollaborationBlock
                           thread={activeThread}
@@ -7094,8 +8035,13 @@ function App() {
                           />
                         )}
                       </div>
-                      {message.agentId === 'user' && <MessageAvatar message={message} agents={agents} userProfile={userProfile} />}
+                      {message.agentId === 'user' && (isColleagueGroup
+                        ? <ColleagueGroupMessageIdentity message={message} agents={agents} userProfile={userProfile} visible={startsColleagueMessageGroup} />
+                        : <MessageAvatar message={message} agents={agents} userProfile={userProfile} />)}
                     </article>}
+                    {message.exchangeId && ['exchange_started', 'exchange_received', 'exchange_result'].includes(String(message.messageKind || '')) && (
+                      <AgentExchangeMarker message={message} agents={agents} messages={visibleMessages} onOpen={() => void openAgentExchange(message.exchangeId || '')} />
+                    )}
                     {message.agentId !== 'user' && !collaborationPlanResponse && <InlineCollaborationBlock
                       thread={activeThread}
                       agents={agents}
@@ -7103,14 +8049,37 @@ function App() {
                       anchorPlanId={message.planId}
                       onAdjust={(planId, feedback) => void requestCollaborationRevision(planId, feedback)}
                     />}
-                  </div>;
+                  </>;
+                  return animateColleagueEntry ? (
+                    <motion.div
+                      className="message-anchor"
+                      data-message-id={message.id}
+                      key={message.id}
+                      ref={(node) => { messageRefs.current[message.id] = node; }}
+                      initial={{ opacity: 0, x: message.agentId === 'user' ? 10 : -10, scale: .985 }}
+                      animate={{ opacity: 1, x: 0, scale: 1 }}
+                      transition={{ duration: .2, ease: [.2, .8, .2, 1] as const }}
+                    >
+                      {messageAnchorContent}
+                    </motion.div>
+                  ) : (
+                    <div
+                      className="message-anchor"
+                      data-message-id={message.id}
+                      key={message.id}
+                      ref={(node) => { messageRefs.current[message.id] = node; }}
+                    >
+                      {messageAnchorContent}
+                    </div>
+                  );
                 })}
-                <InlineCollaborationBlock thread={activeThread} agents={agents} fallback={!visibleMessages.some((message) => message.contentType === 'collaboration_plan_response')} onAdjust={(planId, feedback) => void requestCollaborationRevision(planId, feedback)} />
-                {!isRunning && <PersistedInterruptedRuns thread={activeThread} agents={agents} />}
-                {activeRunUi?.compactionRecords?.map((record) => (
+                </AnimatePresence>
+                {uiSettings.navigationMode !== 'colleagues' && <InlineCollaborationBlock thread={activeThread} agents={agents} fallback={!visibleMessages.some((message) => message.contentType === 'collaboration_plan_response')} onAdjust={(planId, feedback) => void requestCollaborationRevision(planId, feedback)} />}
+                {uiSettings.navigationMode !== 'colleagues' && !isRunning && <PersistedInterruptedRuns thread={activeThread} agents={agents} />}
+                {uiSettings.navigationMode !== 'colleagues' && activeRunUi?.compactionRecords?.map((record) => (
                   <ContextCompactionRecord key={record.operationId} record={record} />
                 ))}
-                {liveRunPresentations.length > 0 ? liveRunPresentations.map((presentation) => (
+                {uiSettings.navigationMode === 'colleagues' ? null : liveRunPresentations.length > 0 ? liveRunPresentations.map((presentation) => (
                   <ChatRunStatus
                     key={`run:${presentation.hostRunId}`}
                     target={presentation.target
@@ -7147,7 +8116,7 @@ function App() {
                 <div ref={threadBottomRef} />
                 </div>
               </div>
-              {!openingThreadId && <ThreadOverviewRail rounds={overviewRounds} activeRoundId={activeOverviewRoundId} onJumpToRound={jumpToThreadRound} />}
+              {!openingThreadId && uiSettings.navigationMode !== 'colleagues' && <ThreadOverviewRail rounds={overviewRounds} activeRoundId={activeOverviewRoundId} onJumpToRound={jumpToThreadRound} />}
               <div className="composer-shell">
                 {!isFollowingLatest && hasNewThreadContent && (
                   <button
@@ -7159,6 +8128,27 @@ function App() {
                     <ArrowDownToLine size={16} aria-hidden="true" />
                   </button>
                 )}
+                <AnimatePresence initial={false}>
+                  {uiSettings.navigationMode === 'colleagues'
+                    && colleagueRunPresences.length > 0 && (
+                      <motion.div
+                        className="colleague-run-presence"
+                        key={`colleague-run:${colleagueRunPresences.map((presence) => presence.runId).join(':')}`}
+                        role="status"
+                        aria-live="polite"
+                        aria-label="群聊 Agent 正在处理"
+                        initial={reduceMotion ? false : { opacity: 0, y: 4 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={reduceMotion ? undefined : { opacity: 0, y: 2 }}
+                        transition={{ duration: reduceMotion ? 0 : .18, ease: [.2, .8, .2, 1] as const }}
+                      >
+                        {colleagueRunPresences.map((presence) => <span className="colleague-run-presence-item" key={presence.runId} title={`${presence.agent.name}，${agentRoleLabel(presence.agent)}`}>
+                          <AgentAvatar agent={presence.agent} size="sm" />
+                          <span className="colleague-run-presence-copy">{presence.statusText}</span>
+                        </span>)}
+                      </motion.div>
+                    )}
+                </AnimatePresence>
                 {pendingProposalQuestion ? (
                   <PlanQuestionPanel
                     batch={pendingProposalQuestion}
@@ -7180,8 +8170,8 @@ function App() {
                   />
                 ) : (
                   <div
-                    className={`composer ${attachmentDragActive ? 'attachment-drag-active' : ''}${openingThreadId ? ' thread-opening' : ''}`}
-                    aria-busy={Boolean(openingThreadId)}
+                    className={`composer ${attachmentDragActive ? 'attachment-drag-active' : ''}`}
+                    aria-busy={false}
                     onDragEnter={handleAttachmentDragEnter}
                     onDragOver={handleAttachmentDragOver}
                     onDragLeave={handleAttachmentDragLeave}
@@ -7212,9 +8202,11 @@ function App() {
                     sendKey={uiSettings.sendKey || 'enter'}
                     agents={agents}
                     selectedAgentIds={selectedAgentIds}
-                    placeholder="随意输入，随意@"
+                    placeholder={uiSettings.navigationMode === 'colleagues'
+                      ? `给 ${colleagueDraftOpen ? selectedColleagueAgents.map((agent) => agent.name).join('、') || 'Agent' : activeComposerAgent?.name || selectedAgentIds.map((agentId) => agents.find((agent) => agent.id === agentId)?.name).filter(Boolean).join('、') || 'Agent'} 发消息`
+                      : '随意输入，随意@'}
                     collaborationEnabled={collaborationIntentEnabled}
-                    onCollaborationChange={(enabled) => setCollaborationIntentByThreadId((current) => ({ ...current, [activeThread!.id]: enabled }))}
+                    onCollaborationChange={uiSettings.navigationMode === 'colleagues' ? undefined : (enabled) => setCollaborationIntentByThreadId((current) => ({ ...current, [activeThread!.id]: enabled }))}
                   />
 	                  <div className="composer-toolbar">
 	                    <div className="composer-left-tools">
@@ -7223,6 +8215,7 @@ function App() {
                         planBusy={Boolean(activeProposal) || Boolean(planAction) || isRunning || collaborationIntentEnabled || activeWorkflowRunning}
 	                        onAddFile={() => fileInputRef.current?.click()}
 	                        onEnablePlan={() => void setThreadPlanMode(true)}
+	                        showPlan={uiSettings.navigationMode !== 'colleagues'}
 	                      />
                       <input ref={fileInputRef} className="file-input" type="file" multiple accept={attachmentAcceptValue} onChange={(event) => handleAttachmentChange(event.target.files)} />
                       <PermissionModeControl compact={conversationMainCompact} value={permissionMode} onChange={(mode) => void updateThreadPermissionMode(mode)} />
@@ -7250,15 +8243,15 @@ function App() {
 	                        isRunning={isRunning}
 	                        hasActiveRun={Boolean(activeHermesRun)}
 	                        isStopping={runStopping}
-                        canSend={!openingThreadId && !workflowControlInProgress && attachments.every((item) => item.status === 'ready') && Boolean(input.trim() || attachments.length || draftContext.browserAnnotations.length || draftContext.reviewComments.length)}
+                        canSend={!openingThreadId && !workflowControlInProgress && (!colleagueDraftOpen || colleagueSelectedAgentIds.length > 0) && attachments.every((item) => item.status === 'ready') && Boolean(input.trim() || attachments.length || draftContext.browserAnnotations.length || draftContext.reviewComments.length)}
                         runningLabel={activeThread?.collaboration?.workflows?.some((workflow) => workflow.status === 'active') ? '停止当前会话运行，不会暂停后台协作' : undefined}
 	                        onSend={() => void sendMessage()}
 	                        onStop={() => void stopActiveRun()}
 	                      />
 	                    </div>
 	                  </div>
-	                  {planActionError && !pendingProposalQuestion && <div className="plan-inline-error" role="alert">{planActionError}</div>}
-	                </div>
+                  {planActionError && !pendingProposalQuestion && <div className="plan-inline-error" role="alert">{planActionError}</div>}
+                </div>
                 )}
               </div>
             </section>
@@ -7280,8 +8273,12 @@ function App() {
             />
           )}
           <aside className="context" aria-hidden={!rightRailOpen}>
-            {rightRailOpen && (
-            <CollaborationContextPanel
+            {rightRailOpen && (rightRailKind === 'colleague' ? (
+              <div className="colleague-future-rail">
+                <div className="colleague-future-rail-head"><strong>同事信息</strong><button type="button" className="icon-btn" onClick={() => setColleagueRailOpen(false)} aria-label="关闭右侧栏"><X size={16} /></button></div>
+                <div className="resource-empty">当前没有打开的同事工具。</div>
+              </div>
+            ) : <CollaborationContextPanel
             contextPacket={activeThread?.contextPacket || null}
             proposals={activeThread?.proposals || []}
             workspaceArtifacts={workspaceArtifacts}
@@ -7296,7 +8293,7 @@ function App() {
             runDraft={runDraft}
             liveChangeSet={activeRunUi?.changeSet || null}
             onDraftContextChanged={refreshDraftContext}
-            onOpenVaultSettings={() => openSettingsSection('vaults')}
+            onOpenVaultSettings={() => { setCompanyFocus({ tab: 'knowledge', entityId: '' }); setActiveView('thread'); setActiveNav('company'); }}
             fallbackDecisionAgentId={uiSettings.fallbackDecisionAgentId || globalDefaultAgentId}
             collaborationModeError={collaborationModeError}
             collaborationModeLoading={modeSwitching}
@@ -7306,8 +8303,7 @@ function App() {
             collaborationTaskRequest={collaborationTaskRequest}
             onOpenTab={openRightRailTab}
             onCloseTab={closeRightRailTab}
-            />
-            )}
+            />)}
           </aside>
         </>
       )}
@@ -7349,7 +8345,7 @@ function App() {
                   </button>
                   <span className={selectedAgentIds.includes(agent.id) ? 'check on' : 'check'}><CheckCircle2 size={17} /></span>
                 </div>
-              ))}
+                ))}
             </div>
           </div>
         </div>
@@ -7380,10 +8376,7 @@ function App() {
               <button className="icon-btn" onClick={() => setProjectModalOpen(false)} aria-label="关闭"><X size={18} /></button>
             </div>
             <div className="project-form">
-              <div className="project-knowledge-profile" role="group" aria-label="项目资料库策略">
-                <button type="button" className={projectKnowledgeProfile === 'personal' ? 'selected' : ''} onClick={() => setProjectKnowledgeProfile('personal')}><strong>个人项目</strong><small>默认使用个人资料库</small></button>
-                <button type="button" className={projectKnowledgeProfile === 'team' ? 'selected' : ''} onClick={() => setProjectKnowledgeProfile('team')}><strong>团队项目</strong><small>默认隔离个人资料库文档</small></button>
-              </div>
+              <div className="project-knowledge-profile" role="note" aria-label="公司资料库策略"><div className="selected"><strong>公司项目</strong><small>项目资料会自动归档到公司资料库</small></div></div>
               <div className="project-choice-grid">
                 <button className={projectMode === 'create' ? 'selected' : ''} onClick={() => setProjectMode('create')}>
                   <span><Plus size={17} /></span>
@@ -7463,7 +8456,8 @@ function App() {
           title="新建 Agent"
           models={models}
           agent={null}
-          onClose={() => { agentCreationRequestIdRef.current = ''; setNewAgentOpen(false); }}
+          variant={uiSettings.navigationMode === 'colleagues' ? 'rail' : 'modal'}
+          onClose={() => { agentCreationRequestIdRef.current = ''; colleagueAgentCreationFromDraftRef.current = false; setNewAgentOpen(false); if (colleagueDraftOpen) setColleagueAgentPickerOpen(true); }}
           onSave={createAgent}
         />
       )}
@@ -7472,6 +8466,7 @@ function App() {
           title="Agent Profile"
           models={models}
           agent={agents.find((agent) => agent.id === editingAgentId) || null}
+          variant={uiSettings.navigationMode === 'colleagues' ? 'rail' : 'modal'}
           onClose={() => setEditingAgentId(null)}
           onSave={async (payload) => {
             await updateAgent(editingAgentId, payload);
@@ -7479,6 +8474,7 @@ function App() {
           }}
         />
       )}
+      {editingGroupId && (() => { const group = colleagueGroups.find((item) => item.id === editingGroupId); return group ? <ColleagueGroupEditor group={group} agents={agents} onClose={() => setEditingGroupId(null)} onSave={async (payload) => { await updateColleagueGroup(group.id, payload); setEditingGroupId(null); }} /> : null; })()}
       {globalSearchOpen && (
         <GlobalSearchDialog
           conversations={conversations}
@@ -8899,13 +9895,7 @@ function ThreadActionsMenu({ thread, workspace, vaults, activeVault, activeAgent
               <button onClick={() => { closeMenu(false); onConvertToProject(); }}><FolderOpen size={15} />转为项目</button>
             )}
           </div>
-          <label className="thread-menu-select">
-            <span>项目资料库</span>
-            <select value={thread.vaultId || ''} onChange={(event) => { closeMenu(false); void onVaultChange(event.target.value || null); }}>
-              <option value="">不连接资料库</option>
-              {vaults.filter((vault) => vault.kind === 'project').map((vault) => <option key={vault.id} value={vault.id}>{vault.name}</option>)}
-            </select>
-          </label>
+          <div className="thread-menu-section"><span>知识上下文</span><small>默认连接公司资料库，项目知识按当前项目范围注入</small></div>
           <div className="thread-menu-section">
             <span>本轮上下文</span>
             <button onClick={() => void loadContextInspection()}><span>查看实际注入来源</span></button>
@@ -9545,9 +10535,19 @@ function collaborationTextSegments(value: string) {
   return Array.from(value);
 }
 
-function AnimatedCollaborationActivityText({ text, active }: { text: string; active: boolean }) {
+function AnimatedTextTransition({
+  text,
+  className,
+  animateInitial = false,
+  renderVisible,
+}: {
+  text: string;
+  className: string;
+  animateInitial?: boolean;
+  renderVisible?: (visible: string) => React.ReactNode;
+}) {
   const reducedMotion = Boolean(useReducedMotion());
-  const [visible, setVisible] = useState(text);
+  const [visible, setVisible] = useState(() => animateInitial ? '' : text);
   const [announced, setAnnounced] = useState(text);
   const timersRef = useRef<number[]>([]);
   useEffect(() => {
@@ -9575,8 +10575,18 @@ function AnimatedCollaborationActivityText({ text, active }: { text: string; act
       timersRef.current = [];
     };
   }, [text, reducedMotion]);
-  const waitingEllipsis = !active && visible.endsWith('…');
-  return <span className={`collaboration-activity-summary${active ? ' is-active' : ''}`} title={text}><span aria-hidden="true">{waitingEllipsis ? visible.slice(0, -1) : visible}{waitingEllipsis && <i className="collaboration-waiting-ellipsis">…</i>}</span><span className="visually-hidden" role="status" aria-live="polite">{announced}</span></span>;
+  return <span className={className} title={text}><span aria-hidden="true">{renderVisible ? renderVisible(visible) : visible}</span><span className="visually-hidden" role="status" aria-live="polite">{announced}</span></span>;
+}
+
+function AnimatedCollaborationActivityText({ text, active }: { text: string; active: boolean }) {
+  return <AnimatedTextTransition
+    text={text}
+    className={`collaboration-activity-summary${active ? ' is-active' : ''}`}
+    renderVisible={(visible) => {
+      const waitingEllipsis = !active && visible.endsWith('…');
+      return <>{waitingEllipsis ? visible.slice(0, -1) : visible}{waitingEllipsis && <i className="collaboration-waiting-ellipsis">…</i>}</>;
+    }}
+  />;
 }
 
 function CollaborationActivityList({ tasks, events, agents, onOpen }: { tasks: CollaborationTask[]; events: CollaborationEvent[]; agents: Agent[]; onOpen: (task: CollaborationTask) => void }) {
@@ -10151,7 +11161,7 @@ function ConversationOverviewPopover({ threadId, onClose, onOpenSources, onOpenR
     {error && <div className="resource-error">{error}</div>}
     {overview && <div className="overview-body">
       <section><span className="overview-label">环境</span><div className="overview-fact"><Monitor size={14} /><span><strong>{overview.environment.workspaceName || '未绑定项目'}</strong><small>{overview.environment.gitBranch ? `分支 ${overview.environment.gitBranch}` : overview.environment.workspaceRoot || '当前会话没有本地目录'}</small></span></div></section>
-      {overview.context && <section><span className="overview-label">上下文</span><div className="overview-fact"><BookOpenText size={14} /><span><strong>{overview.context.personal.label}</strong><small>{overview.context.project ? `项目资料库：${overview.context.project.name} · ${overview.context.project.ruleCount} 条规则` : '未挂载项目资料库'}</small></span></div></section>}
+      {overview.context && <section><span className="overview-label">上下文</span><div className="overview-fact"><BookOpenText size={14} /><span><strong>公司资料库</strong><small>{overview.context.project ? `当前项目：${overview.context.project.name} · ${overview.context.project.ruleCount} 条规则` : '公司公共知识'}</small></span></div></section>}
       {overview.plan && <section><span className="overview-label">计划</span><div className="overview-fact"><CheckCircle2 size={14} /><span><strong>{overview.plan.title}</strong><small>{overview.plan.taskCount} 个步骤 · {overview.plan.status || '进行中'}</small></span></div></section>}
       <section><span className="overview-label">来源</span>{overview.sources.slice(0, 3).map((source) => <div className="overview-source" key={source.id}>{source.kind === 'link' ? <Link2 size={13} /> : <FileText size={13} />}<span>{source.label}</span></div>)}{!overview.sources.length && <div className="overview-empty">暂无来源</div>}<button className="overview-link" type="button" onClick={onOpenSources}>查看全部 <ChevronRight size={13} /></button></section>
       {overview.artifacts.length > 0 && <section><span className="overview-label">产物</span>{overview.artifacts.slice(0, 3).map((artifact) => <div className="overview-source" key={artifact.id}><File size={13} /><span>{artifact.name}</span></div>)}</section>}
@@ -10932,11 +11942,12 @@ function CollaborationIntentIndicator({ adjusting = false }: { adjusting?: boole
   ><UsersRound size={13} /><span>{adjusting ? '调整协作模式' : '启用协作模式'}</span></motion.div>;
 }
 
-function ComposerAddMenu({ planEnabled, planBusy, onAddFile, onEnablePlan }: {
+function ComposerAddMenu({ planEnabled, planBusy, onAddFile, onEnablePlan, showPlan = true }: {
   planEnabled: boolean;
   planBusy?: boolean;
   onAddFile: () => void;
   onEnablePlan: () => void;
+  showPlan?: boolean;
 }) {
   return (
     <AppMenu modal={false}>
@@ -10948,11 +11959,11 @@ function ComposerAddMenu({ planEnabled, planBusy, onAddFile, onEnablePlan }: {
           <FileText size={14} />
           <span>添加文件</span>
         </AppMenuItem>
-        <AppMenuItem className={planEnabled ? 'composer-add-option selected' : 'composer-add-option'} disabled={planEnabled || planBusy} onSelect={onEnablePlan}>
+        {showPlan && <AppMenuItem className={planEnabled ? 'composer-add-option selected' : 'composer-add-option'} disabled={planEnabled || planBusy} onSelect={onEnablePlan}>
           <Lightbulb size={14} />
           <span>{planEnabled ? '计划模式已开启' : '计划模式'}</span>
           {planEnabled && <Check size={14} />}
-        </AppMenuItem>
+        </AppMenuItem>}
       </AppMenuContent>
     </AppMenu>
   );
@@ -11365,22 +12376,30 @@ function MonitoringPage({ embedded = false }: { embedded?: boolean }) {
   const [summary, setSummary] = useState<MonitoringSummary | null>(null);
   const [moduleMode, setModuleMode] = useState<'skills' | 'plugins'>('skills');
   const [analysisTab, setAnalysisTab] = useState<AnalysisTab>('trend');
+  const [usageView, setUsageView] = useState<'overview' | 'details'>('overview');
   const [loading, setLoading] = useState(false);
   const [providerFilter, setProviderFilter] = useState('all');
   const [modelFilter, setModelFilter] = useState('all');
   const [profileFilter, setProfileFilter] = useState('all');
   const [refreshMode, setRefreshMode] = useState<'30' | '0'>('30');
   const [rangeMode, setRangeMode] = useState<UsageRangeMode>('today');
+  const [customFrom, setCustomFrom] = useState('');
+  const [customTo, setCustomTo] = useState('');
   const allUsage = summary?.usage;
   const usageEntries = allUsage?.entries || [];
   const hasEntryData = usageEntries.length > 0;
   const rangeEntries = usageEntries.filter((entry) => {
     const time = new Date(entry.createdAt || '').getTime();
+    if (rangeMode === 'custom') {
+      const from = customFrom ? new Date(`${customFrom}T00:00:00`).getTime() : -Infinity;
+      const to = customTo ? new Date(`${customTo}T23:59:59.999`).getTime() : Infinity;
+      return Number.isFinite(time) && time >= from && time <= to;
+    }
     return Number.isFinite(time) && time >= usageRangeStart(rangeMode);
   });
   const usageBySource = hasEntryData ? aggregateUsageSources(rangeEntries) : allUsage?.bySource || [];
   const usageByModel = hasEntryData ? aggregateUsageModels(rangeEntries) : allUsage?.byModel || [];
-  const sourceOptions = usageBySource.map((row) => row.source).filter(Boolean);
+  const sourceOptions = ['Frakio Cloud', '本地模型'];
   const modelOptions = usageByModel.filter((row) => row.requests > 0).map((row) => row.modelName).filter(Boolean);
   const profileOptions = Array.from(new Set((hasEntryData ? rangeEntries.map((entry) => entry.profileName || entry.agentNames?.[0] || '') : allUsage?.byProfile?.map((row) => row.profileName) || []).filter(Boolean))).sort((a, b) => a.localeCompare(b));
   const profileEntries = profileFilter === 'all' ? rangeEntries : rangeEntries.filter((entry) => (entry.profileName || entry.agentNames?.[0] || '') === profileFilter);
@@ -11400,6 +12419,9 @@ function MonitoringPage({ embedded = false }: { embedded?: boolean }) {
     totalCost: filteredModels.reduce((sum, row) => sum + Number(row.totalCost || 0), 0),
     estimatedRequests: filteredModels.reduce((sum, row) => sum + row.estimatedRequests, 0),
   };
+  const cloudActualCost = filteredEntries.filter((entry) => entry.provider === 'Frakio Cloud' && entry.costType === 'actual').reduce((sum, entry) => sum + Number(entry.totalCost || 0), 0);
+  const localEstimatedUsd = filteredEntries.filter((entry) => entry.provider !== 'Frakio Cloud' && (entry.currency || entry.pricing?.currency || 'USD') === 'USD').reduce((sum, entry) => sum + Number(entry.totalCost || 0), 0);
+  const localEstimatedCny = filteredEntries.filter((entry) => entry.provider !== 'Frakio Cloud' && (entry.currency || entry.pricing?.currency) === 'CNY').reduce((sum, entry) => sum + Number(entry.totalCost || 0), 0);
   const cacheableInput = usage.inputTokens + usage.cacheReadTokens;
   const cacheHitRate = cacheableInput > 0 ? usage.cacheReadTokens / cacheableInput : 0;
   const maxTokens = Math.max(1, ...filteredModels.map((row) => Number(row.realTotalTokens ?? row.totalTokens ?? 0)));
@@ -11420,8 +12442,28 @@ function MonitoringPage({ embedded = false }: { embedded?: boolean }) {
   async function loadMonitoring() {
     setLoading(true);
     try {
-      const data = await fetch('/api/monitoring/summary').then((res) => res.json());
-      setSummary(data);
+      const [data, cloud] = await Promise.all([
+        fetch('/api/monitoring/summary').then((res) => res.json()),
+        window.frakioDesktop?.cloud?.getUsage?.({ limit: 200, ...(customFrom ? { from: new Date(`${customFrom}T00:00:00`).toISOString() } : {}), ...(customTo ? { to: new Date(`${customTo}T23:59:59.999`).toISOString() } : {}) }).catch(() => ({ items: [], nextCursor: null })),
+      ]);
+      const cloudEntries: UsageEntry[] = (cloud?.items || []).filter((record) => record.status !== 'released').map((record) => ({
+        id: `cloud:${record.requestId}`,
+        requestId: record.upstreamRequestId || record.requestId,
+        createdAt: record.createdAt,
+        provider: 'Frakio Cloud', modelId: record.model, modelName: record.model,
+        inputTokens: Number(record.inputTokens || 0), outputTokens: Number(record.outputTokens || 0),
+        cacheReadTokens: Number(record.cacheReadTokens || 0), cacheCreationTokens: Number(record.cacheCreationTokens || 0),
+        totalTokens: Number(record.totalTokens || 0), realTotalTokens: Number(record.totalTokens || 0),
+        totalCost: record.status === 'settled' ? Number(record.retailDeductionMicroyuan || 0) / 1_000_000 : 0,
+        currency: 'CNY', costType: 'actual', status: record.status, dataSource: 'Frakio Cloud', estimated: false,
+      }));
+      const cloudRequestIds = new Set(cloudEntries.flatMap((entry) => {
+        const record = (cloud?.items || []).find((item) => `cloud:${item.requestId}` === entry.id);
+        return [entry.requestId, record?.requestId, record?.upstreamRequestId].filter(Boolean).map(String);
+      }));
+      const localEntries = (data.usage?.entries || []).filter((entry: UsageEntry) => entry.dataSource !== 'Frakio Cloud' && (!entry.requestId || !cloudRequestIds.has(String(entry.requestId))));
+      const entries = [...localEntries, ...cloudEntries];
+      setSummary({ ...data, usage: { ...data.usage, entries } });
     } finally {
       setLoading(false);
     }
@@ -11429,7 +12471,7 @@ function MonitoringPage({ embedded = false }: { embedded?: boolean }) {
 
   useEffect(() => {
     void loadMonitoring();
-  }, []);
+  }, [customFrom, customTo]);
 
   useEffect(() => {
     if (refreshMode !== '30') return undefined;
@@ -11444,17 +12486,18 @@ function MonitoringPage({ embedded = false }: { embedded?: boolean }) {
       <div className="monitoring-shell">
         <div className="settings-head monitoring-head">
           <div>
-            <h2>监控</h2>
+            <h2>用量与监控</h2>
           </div>
           <button className={`secondary-btn ${loading ? 'is-loading' : ''}`} onClick={() => void loadMonitoring()} disabled={loading}><RefreshCw size={15} />{loading ? '刷新中' : '刷新'}</button>
         </div>
 
       <div className="usage-toolbar" aria-label="监控筛选">
-        <label><span>来源</span><select value={providerFilter} onChange={(event) => setProviderFilter(event.target.value)}><option value="all">全部来源</option>{sourceOptions.map((source) => <option key={source} value={source}>{source}</option>)}</select><ChevronDown size={15} /></label>
+        <label><span>来源</span><select value={providerFilter} onChange={(event) => setProviderFilter(event.target.value)}><option value="all">全部</option>{sourceOptions.map((source) => <option key={source} value={source}>{source}</option>)}</select><ChevronDown size={15} /></label>
         <label><span>模型</span><select value={modelFilter} onChange={(event) => setModelFilter(event.target.value)}><option value="all">全部模型</option>{modelOptions.map((model) => <option key={model} value={model}>{model}</option>)}</select><ChevronDown size={15} /></label>
         <label><span>Profile</span><select value={profileFilter} onChange={(event) => setProfileFilter(event.target.value)}><option value="all">全部 Profile</option>{profileOptions.map((profile) => <option key={profile} value={profile}>{profile}</option>)}</select><ChevronDown size={15} /></label>
         <label><RefreshCw size={15} /><select value={refreshMode} onChange={(event) => setRefreshMode(event.target.value as '30' | '0')}><option value="30">30s</option><option value="0">手动</option></select><ChevronDown size={15} /></label>
-        <label><Clock3 size={15} /><select value={rangeMode} onChange={(event) => setRangeMode(event.target.value as UsageRangeMode)}><option value="today">当天</option><option value="7">7 天</option><option value="15">15 天</option><option value="30">一个月</option><option value="90">3 个月</option><option value="180">6 个月</option><option value="365">1 年</option></select><ChevronDown size={15} /></label>
+        <label><Clock3 size={15} /><select value={rangeMode} onChange={(event) => setRangeMode(event.target.value as UsageRangeMode)}><option value="today">当天</option><option value="3">3 天</option><option value="7">7 天</option><option value="15">15 天</option><option value="30">一个月</option><option value="90">季度</option><option value="365">1 年</option><option value="custom">自定义</option></select><ChevronDown size={15} /></label>
+        {rangeMode === 'custom' && <><label><span>从</span><input type="date" value={customFrom} onChange={(event) => setCustomFrom(event.target.value)} /></label><label><span>到</span><input type="date" value={customTo} onChange={(event) => setCustomTo(event.target.value)} /></label></>}
       </div>
 
       <section className="usage-summary-card">
@@ -11470,7 +12513,9 @@ function MonitoringPage({ embedded = false }: { embedded?: boolean }) {
           <div className="usage-cost-pill">
             <div><span>总请求数</span><strong><Activity size={15} />{formatFullNumber(usage.totalRequests)}</strong></div>
             <i />
-            <div><span>总成本</span><strong className="money">{formatUsd(usage.totalCost)}</strong></div>
+            <div><span>Cloud 实际消费</span><strong className="money">¥{cloudActualCost.toFixed(6)}</strong></div>
+            <i />
+            <div><span>本地预估成本</span><strong className="money">¥{localEstimatedCny.toFixed(6)} · {formatUsd(localEstimatedUsd)}</strong></div>
           </div>
         </div>
 
@@ -11508,7 +12553,7 @@ function MonitoringPage({ embedded = false }: { embedded?: boolean }) {
               <div><strong>调用趋势</strong><span>{latestTrend ? `${latestTrend.label} · ${formatCompactNumber(latestTokens)} tokens` : '等待数据进入'}</span></div>
               <em className={tokenDelta >= 0 ? 'growth-positive' : 'growth-negative'}>{rangeLabel} · {formatDelta(tokenDelta, tokenDeltaRatio)}</em>
             </div>
-            <UsageTrendRechart points={trendPoints} hourly={rangeMode === 'today'} />
+            <UsageTrendRechart points={trendPoints} hourly={rangeMode === 'today'} showCost={providerFilter !== 'all'} />
           </div>
         )}
 
@@ -11557,7 +12602,7 @@ function MonitoringPage({ embedded = false }: { embedded?: boolean }) {
             {modelMetricRows.slice(0, 8).map((row, index) => (
               <div className="analysis-rank-row" key={row.key}>
                 <b>{index + 1}</b>
-                <div><strong>{row.modelName}</strong><small>{row.provider} · {formatCompactNumber(row.realTotalTokens)} tokens · {formatUsd(row.totalCost)}</small></div>
+                <div><strong>{row.modelName}</strong><small>{row.provider} · {formatCompactNumber(row.realTotalTokens)} tokens · {formatUsageCost(row.totalCost, row.currency)}</small></div>
                 <span>{formatFullNumber(row.requests)}</span>
                 <i><em style={{ width: `${Math.max(3, row.share)}%`, background: row.color }} /></i>
               </div>
@@ -11568,17 +12613,17 @@ function MonitoringPage({ embedded = false }: { embedded?: boolean }) {
       </section>
 
       <section className="monitor-panel wide monitor-model-panel">
-        <div className="panel-title"><span>模型用量与成本</span><Bot size={15} /></div>
-        <div className="usage-bars">
+        <div className="panel-title"><span>模型用量与成本</span><div className="mini-segment"><button className={usageView === 'overview' ? 'selected' : ''} onClick={() => setUsageView('overview')}>总览</button><button className={usageView === 'details' ? 'selected' : ''} onClick={() => setUsageView('details')}>明细</button></div></div>
+        {usageView === 'overview' ? <div className="usage-bars">
           {filteredModels.slice(0, 8).map((row) => (
             <div className="usage-bar-row" key={row.key}>
               <div><strong>{row.modelName}</strong><small>{row.provider} · {row.requests} requests · {pricingSourceLabel(row.pricingSource)}</small></div>
               <div className="usage-bar-track"><span style={{ width: `${Math.max(3, (Number(row.realTotalTokens ?? row.totalTokens ?? 0) / maxTokens) * 100)}%` }} /></div>
-              <em>{formatCompactNumber(Number(row.realTotalTokens ?? row.totalTokens ?? 0))}<small>{formatUsd(Number(row.totalCost || 0))}</small></em>
+              <em>{formatCompactNumber(Number(row.realTotalTokens ?? row.totalTokens ?? 0))}<small>{formatUsageCost(Number(row.totalCost || 0), row.currency)}</small></em>
             </div>
           ))}
           {!filteredModels.length && <p className="muted-copy">还没有匹配的模型调用记录。发起一次真实模型对话后这里会开始累计。</p>}
-        </div>
+        </div> : <div className="cloud-wallet-table monitoring-detail-table"><table><thead><tr><th>时间</th><th>来源</th><th>模型</th><th>输入</th><th>输出</th><th>缓存读取</th><th>缓存创建</th><th>总 Token</th><th>费用</th><th>状态</th><th>Request ID</th></tr></thead><tbody>{filteredEntries.slice().sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))).slice(0, 200).map((entry, index) => <tr key={`${entry.id || entry.requestId || entry.createdAt}-${index}`}><td>{entry.createdAt ? new Date(entry.createdAt).toLocaleString('zh-CN') : '-'}</td><td>{entry.provider === 'Frakio Cloud' ? 'Cloud' : '本地'}</td><td>{entry.modelName}</td><td>{entry.inputTokens || '-'}</td><td>{entry.outputTokens || '-'}</td><td>{entry.cacheReadTokens || '-'}</td><td>{entry.cacheCreationTokens || '-'}</td><td>{entry.totalTokens || '-'}</td><td>{entry.provider === 'Frakio Cloud' ? `¥${Number(entry.totalCost || 0).toFixed(6)}` : entry.totalCost ? formatUsd(entry.totalCost) : '未配置价格'}</td><td>{entry.provider === 'Frakio Cloud' ? (entry.status === 'settled' ? '已结算' : entry.status === 'reconciling' ? '待对账' : entry.status || '已记录') : (entry.estimated ? '预估' : '已确认')}</td><td><code>{entry.requestId ? entry.requestId.slice(0, 12) : '-'}</code></td></tr>)}</tbody></table>{!filteredEntries.length && <p className="muted-copy">当前筛选没有用量明细。</p>}</div>}
       </section>
 
       <section className="monitor-panel model-run-diagnostics-panel">
@@ -11664,9 +12709,10 @@ function usageRangeStart(rangeMode: UsageRangeMode) {
 
 function usageRangeLabel(rangeMode: UsageRangeMode) {
   if (rangeMode === 'today') return '当天';
+  if (rangeMode === '3') return '3 天';
+  if (rangeMode === 'custom') return '自定义';
   if (rangeMode === '30') return '一个月';
   if (rangeMode === '90') return '3 个月';
-  if (rangeMode === '180') return '6 个月';
   if (rangeMode === '365') return '1 年';
   return `${rangeMode} 天`;
 }
@@ -11682,7 +12728,8 @@ function latestActiveTrendIndex(points: UsageTrendPoint[]) {
 function filterEntriesBySelection(entries: UsageEntry[], source: string, model: string) {
   return entries.filter((entry) => {
     const sourceValue = entry.dataSource || entry.provider || 'Frakio Work';
-    const sourceMatched = source === 'all' || sourceValue === source || entry.provider === source;
+    const isCloud = sourceValue === 'Frakio Cloud' || entry.provider === 'Frakio Cloud';
+    const sourceMatched = source === 'all' || (source === 'Frakio Cloud' ? isCloud : source === '本地模型' ? !isCloud : sourceValue === source || entry.provider === source);
     const modelMatched = model === 'all' || entry.modelName === model;
     return sourceMatched && modelMatched;
   });
@@ -11691,7 +12738,9 @@ function filterEntriesBySelection(entries: UsageEntry[], source: string, model: 
 function aggregateUsageModels(entries: UsageEntry[]): ModelUsageRow[] {
   const byModel = new Map<string, ModelUsageRow>();
   for (const entry of entries) {
-    const key = `${entry.provider || 'unknown'}:${entry.modelId || entry.modelName || 'unknown'}`;
+    const currency = entry.currency || entry.pricing?.currency || (entry.provider === 'Frakio Cloud' ? 'CNY' : 'USD');
+    const costType = entry.costType || (entry.provider === 'Frakio Cloud' ? 'actual' : 'estimated');
+    const key = `${entry.provider || 'unknown'}:${entry.modelId || entry.modelName || 'unknown'}:${costType}:${currency}`;
     const current = byModel.get(key) || {
       key,
       provider: entry.provider || 'unknown',
@@ -11705,6 +12754,8 @@ function aggregateUsageModels(entries: UsageEntry[]): ModelUsageRow[] {
       totalTokens: 0,
       realTotalTokens: 0,
       totalCost: 0,
+      currency,
+      costType,
       pricing: entry.pricing,
       pricingSource: entry.pricingSource,
       estimatedRequests: 0,
@@ -11840,6 +12891,7 @@ function aggregateUsageByModelMetric(entries: UsageEntry[], fallbackModels: Mode
         requests: row.requests,
         realTotalTokens,
         totalCost: Number(row.totalCost || 0),
+        currency: row.currency,
         share: totalTokens > 0 ? (realTotalTokens / totalTokens) * 100 : 0,
         color: palette[index % palette.length],
       };
@@ -11877,6 +12929,7 @@ function buildDonutRows(rows: ModelMetricRow[]): DonutMetricRow[] {
       requests: otherRequests,
       realTotalTokens: otherTokens,
       totalCost: otherCost,
+      currency: undefined,
       share: 0,
       displayShare: 0,
       color: palette[5],
@@ -11924,7 +12977,7 @@ function formatDelta(value: number, ratio: number | null) {
   return `${sign}${amount} · ${sign}${Math.abs(ratio * 100).toFixed(1)}%`;
 }
 
-function UsageTrendRechart({ points, hourly }: { points: UsageTrendPoint[]; hourly: boolean }) {
+function UsageTrendRechart({ points, hourly, showCost = true }: { points: UsageTrendPoint[]; hourly: boolean; showCost?: boolean }) {
   if (!points.length) return <div className="usage-trend-scroll"><div className="usage-trend-rechart empty"><p className="muted-copy">暂无趋势数据。</p></div></div>;
   const timelineTicks = pickTimelineTicks(points, 12);
   const chartMinWidth = hourly
@@ -11960,14 +13013,14 @@ function UsageTrendRechart({ points, hourly }: { points: UsageTrendPoint[]; hour
             <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--settings-chart-grid)" opacity={0.72} />
             <XAxis dataKey="label" ticks={timelineTicks} axisLine={false} tickLine={false} interval={0} minTickGap={0} height={42} tick={{ fill: 'var(--settings-chart-axis)', fontSize: 12 }} dy={10} />
             <YAxis yAxisId="tokens" axisLine={false} tickLine={false} tick={{ fill: 'var(--settings-chart-axis)', fontSize: 12 }} tickFormatter={(value) => `${Math.round(Number(value) / 1000)}k`} width={48} />
-            <YAxis yAxisId="cost" orientation="right" axisLine={false} tickLine={false} tick={{ fill: 'var(--settings-chart-axis)', fontSize: 12 }} tickFormatter={(value) => `$${Number(value).toFixed(Number(value) >= 10 ? 0 : 2)}`} width={50} />
+            {showCost && <YAxis yAxisId="cost" orientation="right" axisLine={false} tickLine={false} tick={{ fill: 'var(--settings-chart-axis)', fontSize: 12 }} tickFormatter={(value) => Number(value).toFixed(Number(value) >= 10 ? 0 : 2)} width={50} />}
             <Tooltip content={tooltip} cursor={{ stroke: 'var(--settings-chart-cursor)', strokeWidth: 1, strokeDasharray: '4 4', opacity: 0.35 }} />
             <Legend verticalAlign="bottom" height={32} iconType="circle" wrapperStyle={{ color: 'var(--settings-chart-legend)', fontSize: 12, paddingTop: 10 }} />
             <Area yAxisId="tokens" type="monotone" dataKey="inputTokens" name="输入 Tokens" stroke="#3b82f6" fill="url(#usageInputFill)" strokeWidth={2} dot={false} activeDot={{ r: 4 }} />
             <Area yAxisId="tokens" type="monotone" dataKey="outputTokens" name="输出 Tokens" stroke="#22c55e" fill="url(#usageOutputFill)" strokeWidth={2} dot={false} activeDot={{ r: 4 }} />
             <Area yAxisId="tokens" type="monotone" dataKey="cacheCreationTokens" name="缓存创建" stroke="#f97316" fill="url(#usageCacheCreationFill)" strokeWidth={2} dot={false} activeDot={{ r: 4 }} />
             <Area yAxisId="tokens" type="monotone" dataKey="cacheReadTokens" name="缓存命中" stroke="#a855f7" fill="url(#usageCacheReadFill)" strokeWidth={2} dot={false} activeDot={{ r: 4 }} />
-            <Area yAxisId="cost" type="monotone" dataKey="cost" name="成本" stroke="#f43f5e" fill="none" strokeWidth={2} strokeDasharray="4 4" dot={false} activeDot={{ r: 4 }} />
+            {showCost && <Area yAxisId="cost" type="monotone" dataKey="cost" name="成本" stroke="#f43f5e" fill="none" strokeWidth={2} strokeDasharray="4 4" dot={false} activeDot={{ r: 4 }} />}
           </AreaChart>
         </ResponsiveContainer>
       </div>
@@ -12205,7 +13258,7 @@ function ArchivedThreadsPanel({ threads, onRefresh, onRestore, onDelete }: { thr
   );
 }
 
-function UserProfilePanel({ userProfile, defaultAgent, onSaved }: { userProfile: UserProfile; defaultAgent: Agent | null; onSaved: (profile: UserProfile, agents?: Agent[]) => void }) {
+function UserProfilePanel({ userProfile, defaultAgent, onSaved, authState }: { userProfile: UserProfile; defaultAgent: Agent | null; onSaved: (profile: UserProfile, agents?: Agent[]) => void; authState: DesktopAuthState }) {
   const [summary, setSummary] = useState<UserProfileSummary | null>(null);
   const [loading, setLoading] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
@@ -12324,6 +13377,12 @@ function UserProfilePanel({ userProfile, defaultAgent, onSaved }: { userProfile:
         </button>
         <h2>{displayName}</h2>
         <p>Frakio Work 用户 · 默认 Agent：{defaultAgent?.name || '未设置'}</p>
+        <div className={`profile-account-status is-${authState.status}`}>
+          <span className="auth-status-dot" aria-hidden="true" />
+          <span>{authState.status === 'authenticated' ? '已登录 Frakio Work' : authState.status === 'connecting' ? '等待浏览器完成授权' : '本地模式，登录后可绑定 Frakio 账号'}</span>
+          {authState.status !== 'authenticated' && <button type="button" className="secondary-btn compact" disabled={authState.status === 'connecting'} onClick={() => void window.frakioDesktop?.auth?.login?.().catch(() => {})}><LogIn size={13} />{authState.status === 'connecting' ? '等待授权' : '登录'}</button>}
+        </div>
+        {authState.error && <p className="profile-auth-error" role="alert">{authState.error}</p>}
         <span className="visually-hidden" role="status" aria-live="polite">{loading ? '正在刷新资料数据' : summary ? '资料数据已更新' : ''}</span>
       </section>
 
@@ -13090,14 +14149,15 @@ function runtimeBuildLabel(value?: string) {
   return value ? value.slice(-8) : '';
 }
 
-type SettingsSection = 'localConnection' | 'runtimes' | 'memory' | 'tools' | 'hermesAgent' | 'updates' | 'appearance' | 'privacy' | 'agents' | 'skills' | 'profile' | 'workbench' | 'archivedThreads' | 'mcp' | 'models' | 'channels' | 'plugins' | 'jobs' | 'monitoring' | 'vaults';
+type SettingsSection = 'localConnection' | 'runtimes' | 'memory' | 'tools' | 'hermesAgent' | 'updates' | 'appearance' | 'privacy' | 'agents' | 'skills' | 'profile' | 'workbench' | 'archivedThreads' | 'mcp' | 'models' | 'channels' | 'plugins' | 'jobs' | 'monitoring' | 'cloudWallet' | 'cloudModels';
 
 const settingsGroups: Array<{ title: string; items: Array<{ id: SettingsSection; label: string; icon: React.ComponentType<{ size?: number }>; aliases?: string[]; beta?: boolean }> }> = [
   { title: '个人', items: [{ id: 'profile', label: '个人资料', icon: UserCircle }, { id: 'workbench', label: '工作台', icon: PanelRight }, { id: 'appearance', label: '外观', icon: Palette, aliases: ['主题', '浅色', '深色', '紧凑模式'] }, { id: 'privacy', label: '隐私', icon: ShieldCheck, aliases: ['匿名使用统计', 'Umami'] }, { id: 'archivedThreads', label: '归档对话', icon: Archive }] },
-  { title: '协作基础', items: [{ id: 'agents', label: 'Agent 配置', icon: Network }, { id: 'memory', label: '记忆中心', icon: Brain, aliases: ['长期记忆', 'Memory Ledger', '候选记忆'], beta: true }, { id: 'vaults', label: '资料库', icon: Database, aliases: ['Knowledge', '知识库', 'Vault', 'Obsidian', '仓库'], beta: true }, { id: 'skills', label: '技能', icon: Sparkles, aliases: ['Skill', '全局技能', 'Agent 技能'] }, { id: 'plugins', label: '插件', icon: Boxes, aliases: ['Plugin', '全局插件', 'Agent 插件'] }, { id: 'tools', label: '工具能力', icon: Cable, aliases: ['网页搜索', '网页浏览', '浏览器', '网络能力'] }] },
+  { title: 'Frakio Cloud', items: [{ id: 'cloudWallet', label: '钱包', icon: CircleDollarSign, aliases: ['Wallet', '余额', '充值', '账单', 'Usage', '消费明细', 'Cloud 用量', 'Token'] }, { id: 'cloudModels', label: '官方模型', icon: Bot, aliases: ['价格', '模型价格', '零售价'] }] },
+  { title: '协作基础', items: [{ id: 'agents', label: 'Agent 配置', icon: Network }, { id: 'memory', label: '记忆中心', icon: Brain, aliases: ['长期记忆', 'Memory Ledger', '候选记忆'], beta: true }, { id: 'skills', label: '技能', icon: Sparkles, aliases: ['Skill', '全局技能', 'Agent 技能'] }, { id: 'plugins', label: '插件', icon: Boxes, aliases: ['Plugin', '全局插件', 'Agent 插件'] }, { id: 'tools', label: '工具能力', icon: Cable, aliases: ['网页搜索', '网页浏览', '浏览器', '网络能力'] }] },
   { title: '运行时与模型', items: [{ id: 'runtimes', label: 'Runtime Center', icon: Cpu, aliases: ['Pi', 'Codex', 'Claude', '运行时', '内核'] }, { id: 'models', label: '模型', icon: Bot }, { id: 'hermesAgent', label: 'Hermes 集成', icon: Sparkles, aliases: ['Hermes Agent', 'Hermes Runtime', '诊断', '备份', '回滚', 'Profile'] }] },
   { title: '集成', items: [{ id: 'mcp', label: 'MCP', icon: Boxes }, { id: 'channels', label: '频道', icon: MessageSquare }] },
-  { title: '自动化', items: [{ id: 'jobs', label: '任务', icon: Clock3 }, { id: 'monitoring', label: '监控', icon: Activity }] },
+  { title: '自动化', items: [{ id: 'jobs', label: '任务', icon: Clock3 }, { id: 'monitoring', label: '用量与监控', icon: Activity, aliases: ['Usage', 'Cloud 用量', 'Token', '成本'] }] },
   { title: '系统', items: [{ id: 'localConnection', label: '系统状态', icon: Cable, aliases: ['本地连接', '本地服务', 'Frakio Work Home', '外部兼容 API'] }, { id: 'updates', label: '版本更新', icon: RefreshCw, aliases: ['版本与更新', 'Frakio Work 更新', 'Hermes Agent Runtime 更新'] }] },
 ];
 
@@ -13540,7 +14600,7 @@ function MemoryCenterPage({ vaults, agents, models, onOpenModels, onOpenSource }
     setMigrationVaultId(data.projectVaults[0]?.id || '');
   };
   const applyMigration = async () => {
-    if (!migrationVaultId || !migrationSelection.size || !window.confirm('所选内容会先完整备份，再移入项目资料库并从原 Profile 删除。确认继续？')) return;
+    if (!migrationVaultId || !migrationSelection.size || !window.confirm('所选内容会先完整备份，再移入公司资料库的项目范围并从原 Profile 删除。确认继续？')) return;
     try {
       setError('');
       await requestJson('/api/memory/migrations/hermes-project-rules', { method: 'POST', body: JSON.stringify({ vaultId: migrationVaultId, candidateIds: [...migrationSelection] }) });
@@ -13557,7 +14617,7 @@ function MemoryCenterPage({ vaults, agents, models, onOpenModels, onOpenSource }
       return;
     }
     if (!subjectId) {
-      setError(createScope === 'agent' ? '请选择这条经验归属的 Agent。' : '请选择这条规则归属的项目资料库。');
+      setError(createScope === 'agent' ? '请选择这条经验归属的 Agent。' : '请选择这条规则归属的公司项目。');
       return;
     }
     setCreating(true);
@@ -13590,7 +14650,7 @@ function MemoryCenterPage({ vaults, agents, models, onOpenModels, onOpenSource }
       setCreating(false);
     }
   };
-  const groupForEntry = (entry: MemoryLedgerEntry) => entry.scope === 'user' ? '个人' : entry.scope === 'vault' ? `项目资料库 · ${vaults.find((vault) => vault.id === entry.subjectId)?.name || entry.subjectId}` : entry.scope === 'agent' ? 'Agent 经验' : '其他';
+  const groupForEntry = (entry: MemoryLedgerEntry) => entry.scope === 'user' ? '个人记忆' : entry.scope === 'vault' ? `公司资料库 · 项目 ${vaults.find((vault) => vault.id === entry.subjectId)?.name || entry.subjectId}` : entry.scope === 'agent' ? 'Agent 经验' : '其他';
   const visibleEntries = view === 'active'
     ? [...entries].sort((left, right) => groupForEntry(left).localeCompare(groupForEntry(right)) || right.updatedAt.localeCompare(left.updatedAt))
     : entries;
@@ -13608,7 +14668,7 @@ function MemoryCenterPage({ vaults, agents, models, onOpenModels, onOpenSource }
           </SettingsRow>
         </SettingsPanel>
       </section>
-      {showCreate && <SettingsPanel ariaLabel="新建记忆"><SettingsRow title="新建共享记忆" description="只记录以后需要复用的事实、规则或偏好；它不会写入 Hermes 的私有记忆。"><div className="memory-create-form"><textarea value={createFact} onChange={(event) => setCreateFact(event.target.value)} placeholder="例如：项目发布前必须由 Victor 复核迁移说明。" aria-label="记忆内容" autoFocus /><div className="memory-create-controls"><label>归属 <select value={createScope} onChange={(event) => { const scope = event.target.value as 'user' | 'agent' | 'vault'; setCreateScope(scope); setCreateTargetId(''); }}><option value="user">个人记忆</option><option value="agent">Agent 经验</option><option value="vault">项目资料库</option></select></label>{createScope === 'agent' && <label>Agent <select value={createTargetId} onChange={(event) => setCreateTargetId(event.target.value)}><option value="">请选择</option>{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select></label>}{createScope === 'vault' && <label>项目 <select value={createTargetId} onChange={(event) => setCreateTargetId(event.target.value)}><option value="">请选择</option>{vaults.filter((vault) => vault.kind === 'project').map((vault) => <option key={vault.id} value={vault.id}>{vault.name}</option>)}</select></label>}<button className="send-btn" disabled={creating || !createFact.trim() || (createScope !== 'user' && !createTargetId)} onClick={() => void createMemory()}>{creating ? '保存中' : '保存为长期记忆'}</button><button className="secondary-btn" disabled={creating} onClick={() => { setShowCreate(false); setCreateFact(''); setCreateScope('user'); setCreateTargetId(''); }}>取消</button></div></div></SettingsRow></SettingsPanel>}
+      {showCreate && <SettingsPanel ariaLabel="新建记忆"><SettingsRow title="新建共享记忆" description="只记录以后需要复用的事实、规则或偏好；项目记忆请在公司资料库中管理。"><div className="memory-create-form"><textarea value={createFact} onChange={(event) => setCreateFact(event.target.value)} placeholder="例如：项目发布前必须由 Victor 复核迁移说明。" aria-label="记忆内容" autoFocus /><div className="memory-create-controls"><label>归属 <select value={createScope} onChange={(event) => { const scope = event.target.value as 'user' | 'agent'; setCreateScope(scope); setCreateTargetId(''); }}><option value="user">个人记忆</option><option value="agent">Agent 经验</option></select></label>{createScope === 'agent' && <label>Agent <select value={createTargetId} onChange={(event) => setCreateTargetId(event.target.value)}><option value="">请选择</option>{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select></label>}<button className="send-btn" disabled={creating || !createFact.trim() || (createScope !== 'user' && !createTargetId)} onClick={() => void createMemory()}>{creating ? '保存中' : '保存为长期记忆'}</button><button className="secondary-btn" disabled={creating} onClick={() => { setShowCreate(false); setCreateFact(''); setCreateScope('user'); setCreateTargetId(''); }}>取消</button></div></div></SettingsRow></SettingsPanel>}
       <section className="memory-ledger-section">
         <div className="memory-ledger-head"><div><h3>记忆列表</h3><span>{view === 'recent' ? '自动整理出的内容会先等待确认。' : view === 'active' ? '这些记忆会在合适的 Runtime Context 中生效。' : '保留所有历史变更，便于回溯。'}</span></div><div className="module-matrix-tabs memory-center-tabs"><button className={view === 'recent' ? 'selected' : ''} onClick={() => setView('recent')}>最近产生</button><button className={view === 'active' ? 'selected' : ''} onClick={() => setView('active')}>已生效</button><button className={view === 'history' ? 'selected' : ''} onClick={() => setView('history')}>历史</button></div></div>
       <SettingsPanel className="memory-ledger-list" ariaLabel="Memory Ledger">
@@ -13616,7 +14676,7 @@ function MemoryCenterPage({ vaults, agents, models, onOpenModels, onOpenSource }
           {view === 'active' && (index === 0 || groupForEntry(visibleEntries[index - 1]) !== groupForEntry(entry)) && <div className="memory-group-label">{groupForEntry(entry)}</div>}
           <SettingsRow
             title={entry.fact}
-            description={`${entry.reason || '由 Frakio 记忆整理器识别'} · ${entry.scope === 'user' ? '个人' : entry.scope === 'agent' ? `Agent 经验：${agents.find((agent) => agent.id === entry.subjectId)?.name || entry.subjectId}` : entry.scope === 'vault' ? `项目资料库：${vaults.find((vault) => vault.id === entry.subjectId)?.name || entry.subjectId}` : '等待确认归属'} · 来源 ${entry.origin || entry.provenance?.[0]?.source || 'unknown'} · ${formatTime(entry.createdAt || entry.updatedAt)}`}
+            description={`${entry.reason || '由 Frakio 记忆整理器识别'} · ${entry.scope === 'user' ? '个人记忆' : entry.scope === 'agent' ? `Agent 经验：${agents.find((agent) => agent.id === entry.subjectId)?.name || entry.subjectId}` : entry.scope === 'vault' ? `公司资料库项目范围：${vaults.find((vault) => vault.id === entry.subjectId)?.name || entry.subjectId}` : '等待确认归属'} · 来源 ${entry.origin || entry.provenance?.[0]?.source || 'unknown'} · ${formatTime(entry.createdAt || entry.updatedAt)}`}
           >
             <span className="settings-inline-actions memory-actions">
               {entry.status === 'candidate' && <button className="secondary-btn" onClick={() => void resolve(entry.id, 'accept')}>保留</button>}
@@ -13634,10 +14694,10 @@ function MemoryCenterPage({ vaults, agents, models, onOpenModels, onOpenSource }
         {!entries.length && !loading ? <div className="settings-empty-state memory-empty-state"><Brain size={22} aria-hidden="true" /><strong>还没有可治理记忆</strong><span>完整对话结束后，Frakio 会在后台整理值得复用的内容。</span></div> : null}
       </SettingsPanel>
       </section>
-      {moving && <SettingsPanel ariaLabel="调整记忆归属"><SettingsRow title="选择新的归属" description="项目规则必须进入明确的项目资料库。"><span className="settings-inline-actions"><select value={moveTarget} onChange={(event) => setMoveTarget(event.target.value)}><option value="user:default">个人记忆</option>{agents.map((agent) => <option key={agent.id} value={`agent:${agent.id}`}>{agent.name} 的 Agent 经验</option>)}{vaults.filter((vault) => vault.kind === 'project').map((vault) => <option key={vault.id} value={`vault:${vault.id}`}>项目资料库：{vault.name}</option>)}</select><button className="send-btn" onClick={() => void moveEntry(moving)}>保存归属</button><button className="secondary-btn" onClick={() => setMoving('')}>取消</button></span></SettingsRow></SettingsPanel>}
+      {moving && <SettingsPanel ariaLabel="调整记忆归属"><SettingsRow title="选择新的归属" description="项目规则进入公司资料库的项目范围。"><span className="settings-inline-actions"><select value={moveTarget} onChange={(event) => setMoveTarget(event.target.value)}><option value="user:default">个人记忆</option>{agents.map((agent) => <option key={agent.id} value={`agent:${agent.id}`}>{agent.name} 的 Agent 经验</option>)}{vaults.filter((vault) => vault.kind === 'project').map((vault) => <option key={vault.id} value={`vault:${vault.id}`}>公司项目：{vault.name}</option>)}</select><button className="send-btn" onClick={() => void moveEntry(moving)}>保存归属</button><button className="secondary-btn" onClick={() => setMoving('')}>取消</button></span></SettingsRow></SettingsPanel>}
       <details className="memory-import-tools" open={showImport} onToggle={(event) => setShowImport((event.currentTarget as HTMLDetailsElement).open)}><summary>次级操作</summary><button className="secondary-btn" onClick={() => { void inspectMigration(); setShowImport(true); }}>从 Agent 旧规则导入</button></details>
       {migration && showImport && <SettingsPanel ariaLabel="旧项目规则迁移审查">
-        <SettingsRow title="目标项目资料库" description="迁移前会在 Frakio Work 备份目录保存原文件。"><select value={migrationVaultId} onChange={(event) => setMigrationVaultId(event.target.value)}><option value="">请选择</option>{migration.projectVaults.map((vault) => <option key={vault.id} value={vault.id}>{vault.name}</option>)}</select></SettingsRow>
+        <SettingsRow title="目标公司项目范围" description="迁移前会在 Frakio Work 备份目录保存原文件。"><select value={migrationVaultId} onChange={(event) => setMigrationVaultId(event.target.value)}><option value="">请选择</option>{migration.projectVaults.map((vault) => <option key={vault.id} value={vault.id}>{vault.name}</option>)}</select></SettingsRow>
         {migration.candidates.map((candidate) => <SettingsRow key={candidate.id} title={`${candidate.profileName} · ${candidate.file}`} description={candidate.excerpt}><input type="checkbox" checked={migrationSelection.has(candidate.id)} onChange={(event) => setMigrationSelection((current) => { const next = new Set(current); if (event.target.checked) next.add(candidate.id); else next.delete(candidate.id); return next; })} /></SettingsRow>)}
         {!migration.candidates.length && <SettingsInlineNote>没有发现待整理的旧项目规则。</SettingsInlineNote>}
         {migration.candidates.length > 0 && <button className="secondary-btn" disabled={!migrationVaultId || !migrationSelection.size} onClick={() => void applyMigration()}>备份并迁移所选规则</button>}
@@ -13752,189 +14812,13 @@ function KnowledgeCenterPage() {
 }
 
 function ConversationExternalControls({ thread, vaults, personalVaultId, overviewOpen, onOverview, onUpdate, onOpenSources, onOpenReview }: { thread: Thread; vaults: Vault[]; personalVaultId: string | null; overviewOpen: boolean; onOverview: () => void; onUpdate: (patch: { vaultId?: string | null; personalKnowledgeMode?: 'inherit' | 'on' | 'off' }) => Promise<void>; onOpenSources: () => void; onOpenReview: () => void }) {
-  const personal = vaults.find((vault) => vault.id === personalVaultId) || null;
-  const project = vaults.find((vault) => vault.id === thread.vaultId) || null;
   const context = thread.context;
-  const enabled = context?.personal.enabled !== false;
-  const label = context?.label || [enabled ? personal?.name || '个人资料库' : '', project?.name || ''].filter(Boolean).join(' + ') || '仅 Frakio Memory 与身份上下文';
-  const nextPersonalMode = enabled ? 'off' : 'on';
+  const companyVault = vaults.find((vault) => vault.kind === 'company') || null;
+  const label = context?.label || (context?.project ? `公司资料库 + ${context.project.name}` : '公司资料库');
   return <div className="conversation-external-controls" aria-label="会话上下文控制">
-    <button className={overviewOpen ? 'desktop-window-control conversation-external-icon active' : 'desktop-window-control conversation-external-icon'} type="button" onClick={onOverview} aria-label="会话摘要" title="会话摘要"><Library size={16} /></button>
-    <AppMenu modal={false}><AppMenuTrigger asChild><button className="desktop-window-control conversation-external-icon vault-switcher-trigger" type="button" aria-label="资料库上下文" title={`资料库：${label}`}><span className="vault-switcher-icon">{personal?.avatarUrl ? <img src={personal.avatarUrl} alt="" /> : <BookOpenText size={16} />}</span></button></AppMenuTrigger><AppMenuContent className="vault-switcher-menu conversation-library-menu" side="bottom" align="end" aria-label="资料库上下文"><div className="runtime-switcher-summary">资料库上下文<small>{label}</small></div><div className="context-library-personal"><span className={enabled ? 'context-status-dot on' : 'context-status-dot'} />{personal?.avatarUrl ? <img className="vault-switcher-menu-avatar" src={personal.avatarUrl} alt="" /> : <BookOpenText size={15} />}<span><strong>{personal?.name || '个人资料库'}</strong><small>{context?.personal.label || '个人资料库已启用'}</small></span><button type="button" className={enabled ? 'context-toggle on' : 'context-toggle'} onClick={() => void onUpdate({ personalKnowledgeMode: nextPersonalMode })} aria-label={enabled ? '关闭个人资料库' : '开启个人资料库'}>{enabled ? '开' : '关'}</button></div>{!enabled && <p className="context-library-note">仅关闭个人 Markdown 文档检索；用户画像、Agent Soul 与 Frakio Memory 仍会保留。</p>}<div className="context-library-heading">项目资料库</div><AppMenuItem className={!thread.vaultId ? 'selected' : ''} onSelect={() => void onUpdate({ vaultId: null })}><Minus size={15} /><span>未挂载项目资料库</span>{!thread.vaultId && <Check size={14} />}</AppMenuItem>{vaults.filter((vault) => vault.kind === 'project').map((vault) => <AppMenuItem key={vault.id} className={thread.vaultId === vault.id ? 'selected' : ''} onSelect={() => void onUpdate({ vaultId: vault.id })}>{vault.avatarUrl ? <img className="vault-switcher-menu-avatar" src={vault.avatarUrl} alt="" /> : <BookOpenText size={15} />}<span>{vault.name}</span>{thread.vaultId === vault.id && <Check size={14} />}</AppMenuItem>)}<button className="context-library-sources" type="button" onClick={onOpenSources}>查看本轮实际注入来源 <ChevronRight size={13} /></button></AppMenuContent></AppMenu>
+    <button className={overviewOpen ? 'desktop-window-control conversation-external-icon active' : 'desktop-window-control conversation-external-icon'} type="button" onClick={onOverview} aria-label="会话摘要" title="会话摘要"><FileText size={12} /></button>
+    <AppMenu modal={false}><AppMenuTrigger asChild><button className="desktop-window-control conversation-external-icon vault-switcher-trigger" type="button" aria-label="资料库上下文" title={`资料库上下文：${label}`}><span className="vault-switcher-icon">{companyVault?.avatarUrl ? <img src={companyVault.avatarUrl} alt="" /> : <BookOpen size={12} />}</span></button></AppMenuTrigger><AppMenuContent className="vault-switcher-menu conversation-library-menu" side="bottom" align="end" aria-label="资料库上下文"><div className="runtime-switcher-summary">资料库上下文<small>{label}</small></div><div className="context-library-personal"><span className="context-status-dot on" />{companyVault?.avatarUrl ? <img className="vault-switcher-menu-avatar" src={companyVault.avatarUrl} alt="" /> : <BookOpenText size={15} />}<span><strong>公司资料库</strong><small>所有会话默认连接</small></span></div>{context?.project && <div className="context-library-personal"><span className="context-status-dot on" /><FolderOpen size={15} /><span><strong>{context.project.name}</strong><small>当前项目知识范围</small></span></div>}<div className="context-library-personal"><span className="context-status-dot on" /><Brain size={15} /><span><strong>个人记忆</strong><small>{context?.personal.label || '由记忆中心管理'}</small></span></div><button className="context-library-sources" type="button" onClick={onOpenSources}>查看本轮实际注入来源 <ChevronRight size={13} /></button></AppMenuContent></AppMenu>
     {overviewOpen && <ConversationOverviewPopover threadId={thread.id} onClose={onOverview} onOpenSources={onOpenSources} onOpenReview={onOpenReview} />}
-  </div>;
-}
-
-function KnowledgeVaultsPage({ vaults, models, agents, vaultPathInput, setVaultPathInput, vaultError, vaultBusy, newVaultKind, setNewVaultKind, showConnector, setShowConnector, addVault, reindexVault, deleteVault, resolveLegacyVaultBinding }: {
-  vaults: Vault[];
-  models: ModelProfile[];
-  agents: Agent[];
-  vaultPathInput: string;
-  setVaultPathInput: (value: string) => void;
-  vaultError: string;
-  vaultBusy: Record<string, 'index' | 'delete' | 'keep' | 'detach'>;
-  newVaultKind: 'personal' | 'project';
-  setNewVaultKind: (kind: 'personal' | 'project') => void;
-  showConnector: boolean;
-  setShowConnector: (show: boolean) => void;
-  addVault: (kind?: 'personal' | 'project', useDefault?: boolean) => Promise<void>;
-  reindexVault: (vaultId: string) => Promise<void>;
-  deleteVault: (vault: Vault) => Promise<void>;
-  resolveLegacyVaultBinding: (vault: Vault, action: 'keep' | 'detach') => Promise<void>;
-}) {
-  const [selectedId, setSelectedId] = useState('');
-  const [tab, setTab] = useState<'overview' | 'content' | 'rules' | 'activity' | 'pending'>('overview');
-  const [detail, setDetail] = useState<VaultDetail | null>(null);
-  const [files, setFiles] = useState<Array<{ relativePath: string; name: string; directory: string; size: number; updatedAt: string }>>([]);
-  const [preview, setPreview] = useState<{ file: { relativePath: string; content: string; body?: string; frontmatter?: Record<string, unknown> }; links: Array<{ to: string }>; backlinks: string[] } | null>(null);
-  const [query, setQuery] = useState('');
-  const [results, setResults] = useState<Array<{ relativePath: string; summary: string; score?: number; confident?: boolean }>>([]);
-  const [noAnswer, setNoAnswer] = useState('');
-  const [busy, setBusy] = useState('');
-  const [error, setError] = useState('');
-  const vault = vaults.find((item) => item.id === selectedId) || null;
-
-  const loadDetail = useCallback(async (vaultId: string) => {
-    if (!vaultId) return;
-    setBusy('load');
-    try {
-      const [nextDetail, tree] = await Promise.all([
-        requestJson<VaultDetail>(`/api/vaults/${vaultId}`),
-        requestJson<{ files: Array<{ relativePath: string; name: string; directory: string; size: number; updatedAt: string }> }>(`/api/vaults/${vaultId}/tree`),
-      ]);
-      setDetail(nextDetail);
-      setFiles(tree.files || []);
-      setError('');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '资料库详情读取失败。');
-    } finally {
-      setBusy('');
-    }
-  }, []);
-
-  useEffect(() => { if (selectedId) void loadDetail(selectedId); }, [loadDetail, selectedId]);
-
-  const openFile = async (relativePath: string) => {
-    if (!selectedId) return;
-    try {
-      setPreview(await requestJson(`/api/vaults/${selectedId}/file?path=${encodeURIComponent(relativePath)}`));
-      setTab('content');
-      setError('');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '资料库文件读取失败。');
-    }
-  };
-
-  const search = async () => {
-    if (!selectedId || !query.trim()) return;
-    try {
-      const data = await requestJson<{ results: Array<{ relativePath: string; summary: string; score?: number; confident?: boolean }>; message?: string }>(`/api/vaults/${selectedId}/search?q=${encodeURIComponent(query.trim())}`);
-      setResults(data.results || []);
-      setNoAnswer(data.message || '');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '资料库搜索失败。');
-    }
-  };
-
-  const configure = async (managementMode: 'managed' | 'read_only', autonomy: 'fully_autonomous' | 'tiered' | 'all_review') => {
-    if (!selectedId) return;
-    setBusy('configure');
-    try {
-      await requestJson(`/api/vaults/${selectedId}/initialize`, { method: 'POST', body: JSON.stringify({ managementMode, autonomy, confirmUpgrade: true }) });
-      await loadDetail(selectedId);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '资料库配置失败。');
-    } finally { setBusy(''); }
-  };
-
-  const patchConfig = async (patch: Record<string, unknown>) => {
-    if (!selectedId) return;
-    setBusy('configure');
-    try {
-      await requestJson(`/api/vaults/${selectedId}/config`, { method: 'PATCH', body: JSON.stringify(patch) });
-      await loadDetail(selectedId);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '配置保存失败。');
-    } finally { setBusy(''); }
-  };
-
-  const uploadCuratorAvatar = async (file: File | undefined) => {
-    if (!file || !selectedId) return;
-    if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type)) { setError('仅支持 png、jpg、webp、gif 头像。'); return; }
-    if (file.size > 3 * 1024 * 1024) { setError('头像大小需小于 3MB。'); return; }
-    setBusy('avatar');
-    try {
-      const data = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result || '')); reader.onerror = () => reject(new Error('头像读取失败。')); reader.readAsDataURL(file); });
-      await requestJson(`/api/vaults/${selectedId}/curator-avatar`, { method: 'POST', body: JSON.stringify({ mimeType: file.type, data }) });
-      await loadDetail(selectedId);
-    } catch (err) { setError(err instanceof Error ? err.message : '头像保存失败。'); } finally { setBusy(''); }
-  };
-
-  const removeCuratorAvatar = async () => {
-    if (!selectedId) return;
-    setBusy('avatar');
-    try { await requestJson(`/api/vaults/${selectedId}/curator-avatar`, { method: 'DELETE' }); await loadDetail(selectedId); }
-    catch (err) { setError(err instanceof Error ? err.message : '头像移除失败。'); } finally { setBusy(''); }
-  };
-
-  const uploadVaultAvatar = async (file: File | undefined) => {
-    if (!file || !selectedId) return;
-    if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type) || file.size > 3 * 1024 * 1024) { setError('请上传小于 3MB 的 png、jpg、webp 或 gif 图片。'); return; }
-    setBusy('vault-avatar');
-    try {
-      const data = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result || '')); reader.onerror = () => reject(new Error('图片读取失败。')); reader.readAsDataURL(file); });
-      await requestJson(`/api/vaults/${selectedId}/avatar`, { method: 'POST', body: JSON.stringify({ mimeType: file.type, data }) });
-      await loadDetail(selectedId);
-    } catch (err) { setError(err instanceof Error ? err.message : '资料库头像保存失败。'); } finally { setBusy(''); }
-  };
-
-  const removeVaultAvatar = async () => {
-    if (!selectedId) return;
-    setBusy('vault-avatar');
-    try { await requestJson(`/api/vaults/${selectedId}/avatar`, { method: 'DELETE' }); await loadDetail(selectedId); }
-    catch (err) { setError(err instanceof Error ? err.message : '资料库头像移除失败。'); } finally { setBusy(''); }
-  };
-
-  const runAction = async (key: string, endpoint: string) => {
-    setBusy(key);
-    try {
-      await requestJson(endpoint, { method: 'POST', body: '{}' });
-      if (selectedId) await loadDetail(selectedId);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '操作失败。');
-    } finally { setBusy(''); }
-  };
-
-  if (!vault) return <>
-    <div className="settings-head"><div><h2>资料库 <span className="feature-beta">Beta</span></h2><p className="settings-description">个人资料库参与全局检索；项目资料库只在连接的对话中注入规则和知识。</p></div><button className="send-btn" onClick={() => setShowConnector(!showConnector)}><Plus size={15} />{showConnector ? '收起' : '新建资料库'}</button></div>
-    {showConnector && <div className="vault-form"><select value={newVaultKind} onChange={(event) => setNewVaultKind(event.target.value as 'personal' | 'project')}><option value="project">项目资料库</option><option value="personal">个人资料库</option></select><input value={vaultPathInput} onChange={(event) => setVaultPathInput(event.target.value)} placeholder="选择本地 Markdown 目录" /><button className="send-btn" onClick={() => void addVault(newVaultKind)}>创建或连接</button>{newVaultKind === 'personal' && <button className="secondary-btn" onClick={() => void addVault('personal', true)}>使用默认目录</button>}</div>}
-    {vaultError && <div className="form-error">{vaultError}</div>}
-    <div className="knowledge-vault-list">
-      {vaults.map((item) => <button className="knowledge-vault-list-row" key={item.id} onClick={() => setSelectedId(item.id)}>
-        <span className="knowledge-vault-icon">{item.avatarUrl ? <img src={item.avatarUrl} alt="" /> : <BookOpenText size={18} />}</span><span><strong>{item.name}</strong><small>{item.kind === 'personal' ? '个人资料库' : '项目资料库'} · {item.documentCount || 0} 个 Markdown</small></span><span className={`knowledge-state ${item.managementMode === 'read_only' || item.onboardingStatus === 'needs_upgrade_confirmation' ? 'warning' : ''}`}>{item.kind === 'personal' ? '默认资料库' : item.managementMode === 'read_only' ? '只读连接' : item.onboardingStatus === 'needs_upgrade_confirmation' ? '待升级' : 'AI 自治'}</span><ChevronRight size={17} />
-      </button>)}
-      {!vaults.length && <div className="empty-state"><Database size={22} /><strong>还没有资料库</strong><span>新建后立即可以连接对话，AI 设置在资料库详情中完成。</span></div>}
-    </div>
-  </>;
-
-  const pendingSources = detail?.sources.filter((source) => ['pending', 'drifted'].includes(source.status)) || [];
-  const pendingOperations = detail?.recentOperations.filter((operation) => ['awaiting_review', 'conflict'].includes(operation.status)) || [];
-  return <div className="knowledge-vault-detail">
-    <div className="settings-head knowledge-vault-head"><div><button className="knowledge-back" onClick={() => { setSelectedId(''); setDetail(null); setPreview(null); }}><ArrowLeft size={16} />资料库</button><h2>{vault.name}</h2><p className="settings-description" title={vault.path}>{vault.path}</p></div><div className="settings-inline-actions">{vault.obsidianAvailable && window.frakioDesktop?.openObsidianVault && <button className="secondary-btn" onClick={() => void window.frakioDesktop?.openObsidianVault?.(vault.path)}><ExternalLink size={15} />Obsidian</button>}<AppMenu><AppMenuTrigger asChild><button className="icon-btn" aria-label="资料库更多操作"><MoreHorizontal size={17} /></button></AppMenuTrigger><AppMenuContent align="end"><AppMenuItem onSelect={() => void reindexVault(vault.id)}><RefreshCw size={15} />重建索引</AppMenuItem>{window.frakioDesktop?.showItemInFolder && <AppMenuItem onSelect={() => void window.frakioDesktop?.showItemInFolder?.(vault.path)}><FolderOpen size={15} />在 Finder 显示</AppMenuItem>}{vault.legacyWorkspaceBinding && <><AppMenuSeparator /><AppMenuItem onSelect={() => void resolveLegacyVaultBinding(vault, 'keep')}>保留项目连接</AppMenuItem><AppMenuItem onSelect={() => void resolveLegacyVaultBinding(vault, 'detach')}>解除旧版连接</AppMenuItem></>}<AppMenuSeparator /><AppMenuItem variant="destructive" onSelect={() => void deleteVault(vault)}><Trash2 size={15} />移除资料库</AppMenuItem></AppMenuContent></AppMenu></div></div>
-    <div className="knowledge-vault-tabs" role="tablist">{([['overview', '概览'], ['content', '内容'], ['rules', '规则与 Agent'], ['activity', '活动记录'], ['pending', `待确认${detail?.stats.pending ? ` ${detail.stats.pending}` : ''}`]] as const).map(([id, label]) => <button role="tab" aria-selected={tab === id} className={tab === id ? 'selected' : ''} key={id} onClick={() => setTab(id)}>{label}</button>)}</div>
-    {busy === 'load' && !detail ? <div className="knowledge-loading"><LoaderCircle className="spin" size={18} />读取资料库</div> : null}
-    {detail && tab === 'overview' && <div className="knowledge-overview">
-      <section className="knowledge-overview-section"><div><h3>资料库头像</h3></div><div className="knowledge-vault-avatar-form"><span className="knowledge-vault-icon large">{vault.avatarUrl ? <img src={`${vault.avatarUrl}?v=${Date.now()}`} alt="" /> : <BookOpenText size={21} />}</span><label className="secondary-btn">上传头像<input type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden disabled={busy === 'vault-avatar'} onChange={(event) => { void uploadVaultAvatar(event.target.files?.[0]); event.currentTarget.value = ''; }} /></label>{vault.avatarUrl && <button className="secondary-btn" disabled={busy === 'vault-avatar'} onClick={() => void removeVaultAvatar()}>恢复默认图标</button>}</div></section>
-      {detail.config.onboardingStatus !== 'ready' && <section className="knowledge-setup-band"><div><Sparkles size={20} /><span><strong>让 Frakio 接管日常维护</strong><small>现有文件不会移动。来源、发布和回滚从确认后开始受 Runtime 管理。</small></span></div><span className="settings-inline-actions"><button className="send-btn" disabled={busy === 'configure'} onClick={() => void configure('managed', 'fully_autonomous')}>一键自动配置</button><button className="secondary-btn" disabled={busy === 'configure'} onClick={() => void configure('managed', 'tiered')}>分级自治</button><button className="secondary-btn" disabled={busy === 'configure'} onClick={() => void configure('read_only', 'all_review')}>只读连接</button></span></section>}
-      <div className="knowledge-stat-grid"><div><strong>{detail.stats.documents}</strong><span>Markdown</span></div><div><strong>{detail.stats.sources}</strong><span>已收录来源</span></div><div><strong>{detail.stats.pending}</strong><span>待确认</span></div><div><strong>{detail.stats.issues}</strong><span>健康问题</span></div></div>
-      <section className="knowledge-overview-section"><div><h3>运行状态</h3><button className="secondary-btn" disabled={busy === 'lint'} onClick={() => void runAction('lint', `/api/vaults/${vault.id}/lint`)}><ShieldCheck size={15} />运行健康检查</button></div><div className="knowledge-status-lines"><span><strong>管理方式</strong>{detail.config.managementMode === 'managed' ? 'Frakio 管理' : '只读连接'}</span><span><strong>自治档位</strong>{detail.config.autonomy === 'fully_autonomous' ? '完全自治' : detail.config.autonomy === 'tiered' ? '分级自治' : '全部审核'}</span><span><strong>维护者</strong>{detail.curator?.displayName || '无上的霸王龙'}</span><span><strong>来源边界</strong>{detail.config.immutableRoots.join('、')}</span></div></section>
-      <section className="knowledge-overview-section"><div><h3>最近活动</h3><button className="knowledge-text-button" onClick={() => setTab('activity')}>查看全部 <ChevronRight size={14} /></button></div>{detail.recentOperations.slice(0, 4).map((operation) => <div className="knowledge-activity-row" key={operation.id}><Activity size={15} /><span><strong>{operation.summary}</strong><small>{formatTime(operation.createdAt)} · {operation.files.length} 个文件</small></span><em>{operation.status === 'published' ? '已发布' : operation.status === 'awaiting_review' ? '待确认' : operation.status}</em></div>)}{!detail.recentOperations.length && <div className="overview-empty">还没有维护活动。</div>}</section>
-    </div>}
-    {detail && tab === 'content' && <div className="knowledge-content-view"><aside><div className="knowledge-search"><Search size={15} /><input value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void search(); }} placeholder="搜索资料库" /><button onClick={() => void search()} aria-label="搜索"><ArrowUp size={14} /></button></div>{query && <div className="knowledge-search-results">{noAnswer && <div className="knowledge-no-answer">{noAnswer}</div>}{results.map((result) => <button key={result.relativePath} onClick={() => void openFile(result.relativePath)}><strong>{result.relativePath}</strong><small>{result.summary}</small></button>)}</div>}<KnowledgeFileTree files={files} selectedPath={preview?.file.relativePath || ''} onOpen={(relativePath) => void openFile(relativePath)} /></aside><main>{preview ? <><header><div><strong>{preview.file.relativePath}</strong><small>{Object.keys(preview.file.frontmatter || {}).length} 个属性 · {preview.links.length} 个出链 · {preview.backlinks.length} 个反向链接</small></div></header><div className="knowledge-markdown"><MarkdownMessage content={preview.file.body ?? preview.file.content} /></div>{(preview.links.length > 0 || preview.backlinks.length > 0) && <footer>{preview.links.map((link) => <button key={`out-${link.to}`} onClick={() => void openFile(link.to)}><Link2 size={13} />{link.to}</button>)}{preview.backlinks.map((from) => <button key={`back-${from}`} onClick={() => void openFile(from)}><GitBranch size={13} />{from}</button>)}</footer>}</> : <div className="knowledge-preview-empty"><FileText size={24} /><span>从左侧选择一个 Markdown 文件</span></div>}</main></div>}
-    {detail && tab === 'rules' && <div className="knowledge-rules-view"><section className="knowledge-curator-panel"><div className="knowledge-curator-heading"><span className="knowledge-curator-avatar">{detail.curator?.avatarUrl ? <img src={detail.curator.avatarUrl} alt="" /> : <img src={launchDinoUrl} alt="" />}</span><div><h3>{detail.curator?.displayName || '无上的霸王龙'}</h3><p>系统维护者 / frakio-knowledge-curator · 固定通过 Hermes 执行</p></div></div><div className="knowledge-curator-form"><label>昵称<input defaultValue={detail.config.curatorPresentation.displayName} maxLength={48} onBlur={(event) => { const displayName = event.target.value.trim() || '无上的霸王龙'; if (displayName !== detail.config.curatorPresentation.displayName) void patchConfig({ curatorPresentation: { displayName } }); }} /></label><label>头像<input type="file" accept="image/png,image/jpeg,image/webp,image/gif" disabled={busy === 'avatar'} onChange={(event) => { void uploadCuratorAvatar(event.target.files?.[0]); event.currentTarget.value = ''; }} /></label>{detail.curator?.avatarUrl && <button className="secondary-btn" disabled={busy === 'avatar'} onClick={() => void removeCuratorAvatar()}>恢复默认头像</button>}<label>模型路线<select value={detail.config.curatorExecution.mode} onChange={(event) => void patchConfig({ curatorExecution: { mode: event.target.value }, curatorReferenceAgentId: event.target.value === 'follow_agent' ? detail.config.curatorReferenceAgentId : '' })}><option value="auto">自动（全局维护者模型）</option><option value="explicit_model">指定模型</option><option value="follow_agent">跟随 Agent 模型</option></select></label>{detail.config.curatorExecution.mode === 'explicit_model' && <label>指定模型<select value={`${detail.config.curatorExecution.provider}::${detail.config.curatorExecution.model}`} onChange={(event) => { const [provider, model] = event.target.value.split('::'); void patchConfig({ curatorExecution: { provider, model } }); }}><option value="::">选择模型</option>{models.flatMap((item) => modelNamesForProvider(item).map((name) => <option key={`${item.providerKey}::${name}`} value={`${item.providerKey}::${name}`}>{item.name} / {name}</option>))}</select></label>}{detail.config.curatorExecution.mode === 'follow_agent' && <label>参考 Agent<select value={detail.config.curatorReferenceAgentId} onChange={(event) => void patchConfig({ curatorReferenceAgentId: event.target.value })}><option value="">选择 Agent</option>{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select></label>}<label>调用超时<input type="number" min="30" max="900" value={detail.config.curatorExecution.timeout} onChange={(event) => void patchConfig({ curatorExecution: { timeout: Number(event.target.value) || 600 } })} /></label><span className="knowledge-curator-effective">当前：Hermes · {detail.curator?.modelLabel || '自动'} · {detail.curator?.modelSource === 'reference_agent' ? `模型路线参考自 ${detail.curator.referenceAgentName}` : detail.curator?.modelSource === 'vault_model' ? '资料库专属模型' : detail.curator?.modelSource === 'global_curator' ? '全局默认模型' : '默认 Agent 模型'}</span></div></section><section><div><h3>自治策略</h3><p>规则和 Agent 权限变更始终进入待确认。</p></div><select value={detail.config.autonomy} disabled={busy === 'configure' || detail.config.managementMode === 'read_only'} onChange={(event) => void patchConfig({ autonomy: event.target.value })}><option value="fully_autonomous">完全自治</option><option value="tiered">分级自治</option><option value="all_review">全部审核</option></select></section><section><div><h3>管理方式</h3><p>只读连接保留检索和规则注入，但暂停 AI 发布。</p></div><select value={detail.config.managementMode} disabled={busy === 'configure'} onChange={(event) => void patchConfig({ managementMode: event.target.value })}><option value="managed">Frakio 管理</option><option value="read_only">只读连接</option></select></section><section className="knowledge-rule-paths"><div><h3>实际注入规则</h3><p>这些路径由 manifest 授权，普通 Markdown 不能扩大权限。</p></div>{detail.config.trustedRulePaths.length ? detail.config.trustedRulePaths.map((rulePath) => <button key={rulePath} onClick={() => void openFile(rulePath)}><ShieldCheck size={15} />{rulePath}<ChevronRight size={14} /></button>) : <span className="overview-empty">个人资料库不注入项目工作流规则。</span>}</section><section className="knowledge-rule-paths"><div><h3>维护规则</h3><p>{detail.curator?.displayName || '无上的霸王龙'}读取这些规则来整理来源和知识。</p></div>{detail.config.maintenanceRulePaths.map((rulePath) => <button key={rulePath} onClick={() => void openFile(rulePath)}><Bot size={15} />{rulePath}<ChevronRight size={14} /></button>)}</section></div>}
-    {detail && tab === 'activity' && <div className="knowledge-activity-view"><div className="knowledge-section-toolbar"><div><h3>维护操作</h3><p>每次发布都有文件级历史，可以整体回滚。</p></div><button className="secondary-btn" onClick={() => void loadDetail(vault.id)}><RefreshCw size={15} />刷新</button></div>{detail.recentOperations.map((operation) => <div className="knowledge-operation-row" key={operation.id}><span className={`knowledge-operation-icon ${operation.status}`}><Activity size={15} /></span><span><strong>{operation.summary}</strong><small>{formatTime(operation.createdAt)} · {operation.kind} · {operation.files.map((file) => file.relativePath).join('、')}</small></span><em>{operation.status === 'published' ? '已发布' : operation.status === 'rejected' ? '已拒绝' : operation.status === 'conflict' ? '冲突' : '待确认'}</em>{operation.status === 'published' && !operation.rolledBackAt && <button className="secondary-btn" disabled={busy === operation.id} onClick={() => void runAction(operation.id, `/api/vaults/${vault.id}/operations/${operation.id}/rollback`)}>回滚</button>}</div>)}{!detail.recentOperations.length && !detail.recentJobs.length && <div className="knowledge-empty-line">还没有维护活动。</div>}{detail.recentJobs.length > 0 && <><div className="knowledge-section-toolbar compact"><div><h3>维护任务</h3></div></div>{detail.recentJobs.map((job) => <div className="knowledge-job-row" key={job.id}><Clock3 size={14} /><span><strong>{job.kind}</strong><small>{formatTime(job.updatedAt)}{job.error ? ` · ${job.error}` : ''}</small></span><em>{job.status}</em></div>)}</>}</div>}
-    {detail && tab === 'pending' && <div className="knowledge-pending-view"><div className="knowledge-section-toolbar"><div><h3>来源确认</h3><p>任何来源首次进入资料库都需要确认。</p></div></div>{pendingSources.map((source) => <div className="knowledge-pending-row" key={source.id}><Globe2 size={16} /><span><strong>{source.title}</strong><small>{source.origin || source.kind} · {source.status === 'drifted' ? '内容已变化' : '等待收录'}</small></span><button className="send-btn" disabled={busy === source.id} onClick={() => void runAction(source.id, `/api/vaults/${vault.id}/sources/${source.id}/accept`)}>确认收录</button><button className="secondary-btn" disabled={busy === source.id} onClick={() => void runAction(source.id, `/api/vaults/${vault.id}/sources/${source.id}/reject`)}>拒绝</button></div>)}{!pendingSources.length && <div className="knowledge-empty-line">没有待确认来源。</div>}<div className="knowledge-section-toolbar"><div><h3>变更审核</h3><p>规则、删除、矛盾裁决和大批量变更始终在这里确认。</p></div></div>{pendingOperations.map((operation) => <div className="knowledge-pending-row operation" key={operation.id}><GitCompareArrows size={16} /><span><strong>{operation.summary}</strong><small>{operation.files.length} 个文件 · {operation.status === 'conflict' ? '外部文件已变化' : operation.files.map((file) => file.relativePath).join('、')}</small></span>{operation.status !== 'conflict' && <button className="send-btn" disabled={busy === operation.id} onClick={() => void runAction(operation.id, `/api/vaults/${vault.id}/operations/${operation.id}/publish`)}>发布</button>}<button className="secondary-btn" disabled={busy === operation.id} onClick={() => void runAction(operation.id, `/api/vaults/${vault.id}/operations/${operation.id}/reject`)}>拒绝</button></div>)}{!pendingOperations.length && <div className="knowledge-empty-line">没有待审核变更。</div>}{detail.issues.length > 0 && <><div className="knowledge-section-toolbar"><div><h3>健康问题</h3></div></div>{detail.issues.map((issue) => <div className="knowledge-issue-row" key={issue.id}><TriangleAlert size={15} /><span><strong>{issue.message}</strong><small>{issue.relativePath || issue.code}</small></span><em>{issue.severity}</em></div>)}</>}</div>}
-    {error && <div className="form-error">{error}</div>}
   </div>;
 }
 
@@ -14112,7 +14996,7 @@ function HermesBackupPanel({ status, busy, onCreate, onRollback, onDelete, onCle
   );
 }
 
-function SettingsPage({ vaults, models, modelCapabilities, agents, hermesStatus, hermesBootstrap, hermesRuntime, hermesDiagnostics, hermesApiAvailability, hermesError, updatesStatus, updatesBusy, updatesError, updatesResult, desktopUpdateState, onCheckDesktopUpdate, onDownloadDesktopUpdate, onCancelDesktopUpdate, onOpenDesktopUpdate, onCheckHermesRuntime, onInstallHermesRuntime, onActivateHermesRuntime, onUseBundledHermesRuntime, onDeleteHermesRuntime, onCreateHermesBackup, onRollbackHermesBackup, onDeleteHermesBackup, onCleanupHermesBackups, userProfile, uiSettings, telemetryStatus, isImportingHermes, vaultPathInput, setVaultPathInput, vaultError, vaultBusy, addVault, reindexVault, deleteVault, resolveLegacyVaultBinding, onImportHermes, onRunFirstUseGuide, firstUseGuideRunning, onStartHermesRuntime, onRefreshHermesRuntime, onStartProfileGateway, onStopProfileGateway, onUpdateUi, onUserProfileSaved, pinnedNav, onTogglePinned, modelError, saveModel, deleteModel, fetchAvailableModels, onCapabilityChanged, activeSection, onSectionChange, archivedThreads, onRefreshArchivedThreads, onRestoreThread, onDeleteThread, selectedOrgAgentId, onSelectAgent, onProfilesChanged, onUpdateAgent, onDeleteAgent, onCreateAgent, profileEditor, onUpdateDefaultAgent, onOpenMemorySource }: {
+function SettingsPage({ vaults, models, modelCapabilities, agents, hermesStatus, hermesBootstrap, hermesRuntime, hermesDiagnostics, hermesApiAvailability, hermesError, updatesStatus, updatesBusy, updatesError, updatesResult, desktopUpdateState, onCheckDesktopUpdate, onDownloadDesktopUpdate, onCancelDesktopUpdate, onOpenDesktopUpdate, onCheckHermesRuntime, onInstallHermesRuntime, onActivateHermesRuntime, onUseBundledHermesRuntime, onDeleteHermesRuntime, onCreateHermesBackup, onRollbackHermesBackup, onDeleteHermesBackup, onCleanupHermesBackups, userProfile, authState, uiSettings, telemetryStatus, isImportingHermes, onImportHermes, onRunFirstUseGuide, firstUseGuideRunning, onStartHermesRuntime, onRefreshHermesRuntime, onStartProfileGateway, onStopProfileGateway, onUpdateUi, onUserProfileSaved, pinnedNav, onTogglePinned, modelError, saveModel, deleteModel, fetchAvailableModels, onCapabilityChanged, activeSection, onSectionChange, archivedThreads, onRefreshArchivedThreads, onRestoreThread, onDeleteThread, selectedOrgAgentId, onSelectAgent, onProfilesChanged, onUpdateAgent, onDeleteAgent, onCreateAgent, profileEditor, onUpdateDefaultAgent, cloudAccount, cloudUsage, cloudModels, onRefreshCloud, onOpenMemorySource }: {
   vaults: Vault[];
   models: ModelProfile[];
   modelCapabilities: Record<string, ModelCapability>;
@@ -14142,17 +15026,10 @@ function SettingsPage({ vaults, models, modelCapabilities, agents, hermesStatus,
   onDeleteHermesBackup: (backup: HermesBackup) => Promise<void>;
   onCleanupHermesBackups: (mode: 'older-than-30-days' | 'keep-latest-10') => Promise<void>;
   userProfile: UserProfile;
+  authState: DesktopAuthState;
   uiSettings: WorkbenchUiSettings;
   telemetryStatus: TelemetryStatus | null;
   isImportingHermes: boolean;
-  vaultPathInput: string;
-  setVaultPathInput: (value: string) => void;
-  vaultError: string;
-  vaultBusy: Record<string, 'index' | 'delete' | 'keep' | 'detach'>;
-  addVault: (kind?: 'personal' | 'project', useDefault?: boolean) => Promise<void>;
-  reindexVault: (vaultId: string) => Promise<void>;
-  deleteVault: (vault: Vault) => Promise<void>;
-  resolveLegacyVaultBinding: (vault: Vault, action: 'keep' | 'detach') => Promise<void>;
   onImportHermes: () => Promise<void>;
   onRunFirstUseGuide: () => void;
   firstUseGuideRunning: boolean;
@@ -14184,9 +15061,11 @@ function SettingsPage({ vaults, models, modelCapabilities, agents, hermesStatus,
   profileEditor: ProfileEditorControls;
   onUpdateDefaultAgent: (agentId: string) => void;
   onOpenMemorySource: (threadId: string, messageId?: string) => void;
+  cloudAccount: CloudAccountState;
+  cloudUsage: CloudUsageRecord[];
+  cloudModels: CloudOfficialModel[];
+  onRefreshCloud: () => void;
 }) {
-  const [newVaultKind, setNewVaultKind] = useState<'personal' | 'project'>('project');
-  const [showVaultConnector, setShowVaultConnector] = useState(false);
   const localProfiles = hermesBootstrap?.profiles.length ? hermesBootstrap.profiles : hermesStatus?.profiles || [];
   const detectedProfiles = localProfiles.length;
   const hermesPath = hermesBootstrap?.installPath || hermesStatus?.profiles?.[0]?.path?.replace(/\/profiles\/[^/]+$/, '') || '~/.hermes';
@@ -14283,6 +15162,7 @@ function SettingsPage({ vaults, models, modelCapabilities, agents, hermesStatus,
               <UserProfilePanel
                 userProfile={userProfile}
                 defaultAgent={defaultAgent}
+                authState={authState}
                 onSaved={onUserProfileSaved}
               />
             </>
@@ -14342,6 +15222,9 @@ function SettingsPage({ vaults, models, modelCapabilities, agents, hermesStatus,
             <TelemetrySettingsPanel uiSettings={uiSettings} status={telemetryStatus} onUpdateUi={onUpdateUi} />
           </>}
 
+          {activeSection === 'cloudWallet' && <CloudWalletPage account={cloudAccount} usage={cloudUsage} models={cloudModels} onRefresh={onRefreshCloud} view="wallet" />}
+          {activeSection === 'cloudModels' && <CloudWalletPage account={cloudAccount} usage={cloudUsage} models={cloudModels} onRefresh={onRefreshCloud} view="models" />}
+
           {activeSection === 'models' && <ModelCenter models={models} profiles={localProfiles} defaultProfile={defaultAgentProfile || uiSettings.defaultProfile || 'default'} modelError={modelError} saveModel={saveModel} deleteModel={deleteModel} fetchAvailableModels={fetchAvailableModels} onCapabilityChanged={onCapabilityChanged} />}
           {activeSection === 'skills' && <HermesModulesPage kind="skill" onStartProfileGateway={onStartProfileGateway} />}
           {activeSection === 'archivedThreads' && <ArchivedThreadsPanel threads={archivedThreads} onRefresh={onRefreshArchivedThreads} onRestore={onRestoreThread} onDelete={onDeleteThread} />}
@@ -14350,7 +15233,6 @@ function SettingsPage({ vaults, models, modelCapabilities, agents, hermesStatus,
           {activeSection === 'plugins' && <HermesModulesPage kind="plugin" onStartProfileGateway={onStartProfileGateway} />}
           {activeSection === 'jobs' && <JobsPage profiles={localProfiles} defaultProfile={defaultAgentProfile || uiSettings.defaultProfile || hermesBootstrap?.approval.profileName || 'default'} embedded />}
           {activeSection === 'monitoring' && <MonitoringPage embedded />}
-          {activeSection === 'vaults' && <KnowledgeVaultsPage vaults={vaults} models={models} agents={agents} vaultPathInput={vaultPathInput} setVaultPathInput={setVaultPathInput} vaultError={vaultError} vaultBusy={vaultBusy} newVaultKind={newVaultKind} setNewVaultKind={setNewVaultKind} showConnector={showVaultConnector} setShowConnector={setShowVaultConnector} addVault={addVault} reindexVault={reindexVault} deleteVault={deleteVault} resolveLegacyVaultBinding={resolveLegacyVaultBinding} />}
       </div>
     </section>
   );
@@ -14853,6 +15735,107 @@ function modelChoiceValue(model: ModelProfile, modelName = model.model) {
   return `${model.id}::${modelName || model.model}`;
 }
 
+function formatCloudYuan(microyuan: string | bigint) {
+  const value = BigInt(microyuan || 0);
+  const sign = value < 0n ? '-' : '';
+  const absolute = value < 0n ? -value : value;
+  const whole = absolute / 1_000_000n;
+  const fraction = (absolute % 1_000_000n).toString().padStart(6, '0');
+  return `${sign}${whole}.${fraction}`;
+}
+
+function formatCloudYuanRounded(microyuan: string | bigint) {
+  const value = BigInt(microyuan || 0);
+  const sign = value < 0n ? '-' : '';
+  const absolute = value < 0n ? -value : value;
+  const cents = (absolute + 5_000n) / 10_000n;
+  return `${sign}${cents / 100n}.${(cents % 100n).toString().padStart(2, '0')}`;
+}
+
+function formatCloudModelPrice(model: CloudOfficialModel, component: 'input' | 'output' | 'cacheRead' | 'cacheCreation') {
+  const range = model.priceRange;
+  const rangeKeys = {
+    input: ['inputMin', 'inputMax'],
+    output: ['outputMin', 'outputMax'],
+    cacheRead: ['cacheReadMin', 'cacheReadMax'],
+    cacheCreation: ['cacheCreationMin', 'cacheCreationMax'],
+  } as const;
+  const [minKey, maxKey] = rangeKeys[component];
+  const min = range?.[minKey];
+  const max = range?.[maxKey];
+  if (min !== null && min !== undefined && max !== null && max !== undefined) {
+    const formattedMin = formatCloudYuanRounded(min);
+    const formattedMax = formatCloudYuanRounded(max);
+    return formattedMin === formattedMax ? `¥${formattedMin}` : `¥${formattedMin} - ¥${formattedMax}`;
+  }
+  const fallback = model.prices[component === 'input' ? 'inputMicroyuanPerMillion' : component === 'output' ? 'outputMicroyuanPerMillion' : component === 'cacheRead' ? 'cacheReadMicroyuanPerMillion' : 'cacheCreationMicroyuanPerMillion'];
+  return fallback === null ? '暂不计费' : `¥${formatCloudYuanRounded(fallback)}`;
+}
+
+function formatCloudYuanCompact(microyuan: string | bigint) {
+  const value = BigInt(microyuan || 0);
+  const sign = value < 0n ? '-' : '';
+  const absolute = value < 0n ? -value : value;
+  const scaled = (absolute + 5_000n) / 10_000n;
+  return `${sign}${scaled / 100n}.${(scaled % 100n).toString().padStart(2, '0')}`;
+}
+
+function cloudActionErrorMessage(error: unknown, fallback: string) {
+  const raw = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  const message = raw
+    .replace(/^Error invoking remote method '[^']+':\s*/i, '')
+    .replace(/^(?:Error:\s*)+/i, '')
+    .trim();
+  return message || fallback;
+}
+
+const cloudWalletShopUrl = 'https://9.plus/shop/frakio-work';
+const cloudWalletOrderUrl = 'https://9.plus/order';
+const cloudWalletFundingOptions = [
+  { amount: 5, bonus: 0 },
+  { amount: 10, bonus: 0 },
+  { amount: 25, bonus: 0 },
+  { amount: 50, bonus: 0 },
+  { amount: 100, bonus: 2 },
+  { amount: 200, bonus: 5 },
+  { amount: 500, bonus: 12 },
+  { amount: 1000, bonus: 25 },
+] as const;
+
+function CloudWalletPage({ account, usage, models, onRefresh, view = 'wallet' }: { account: CloudAccountState; usage: CloudUsageRecord[]; models: CloudOfficialModel[]; onRefresh: () => void; view?: 'wallet' | 'models' }) {
+  const wallet = account.wallet;
+  const [voucherCode, setVoucherCode] = useState('');
+  const [voucherBusy, setVoucherBusy] = useState(false);
+  const [voucherMessage, setVoucherMessage] = useState('');
+  return <section className="cloud-wallet-page">
+    <header><div><h1>{view === 'wallet' ? '钱包' : '官方模型'}</h1><p>{view === 'wallet' ? 'Frakio Cloud 余额与资金' : '官方模型零售价格'}</p></div><button className="icon-btn" onClick={onRefresh} aria-label="刷新 Cloud 数据" title="刷新"><RefreshCw size={16}/></button></header>
+    {view === 'wallet' && !account.authenticated ? <div className="cloud-wallet-empty"><CircleDollarSign size={22}/><strong>登录后使用 Frakio Cloud</strong><button type="button" className="secondary-btn compact" onClick={() => void window.frakioDesktop?.auth?.login?.()}>登录 Frakio 账号</button></div> : account.error && view === 'wallet' ? <div className="cloud-wallet-error">{account.error}</div> : <>
+      {view === 'wallet' ? <>
+      <section className="cloud-wallet-summary">
+        <div><span>可用余额</span><strong>¥{wallet ? formatCloudYuanRounded(wallet.availableMicroyuan) : '0.00'}</strong></div>
+        <div><span>冻结余额</span><strong>¥{wallet ? formatCloudYuanRounded(wallet.reservedMicroyuan) : '0.00'}</strong></div>
+        <div><span>付费余额</span><strong>¥{wallet ? formatCloudYuanRounded(wallet.paidAvailableMicroyuan || '0') : '0.00'}</strong></div>
+        <div><span>赠金余额</span><strong>¥{wallet ? formatCloudYuanRounded(wallet.bonusAvailableMicroyuan || '0') : '0.00'}</strong></div>
+        <div><span>累计充值</span><strong>¥{wallet ? formatCloudYuanRounded(wallet.totalRechargeMicroyuan) : '0.00'}</strong></div>
+        <div><span>累计消费</span><strong>¥{wallet ? formatCloudYuanRounded(wallet.totalSpentMicroyuan) : '0.00'}</strong></div>
+      </section>
+      <section className="cloud-wallet-funding" aria-labelledby="cloud-wallet-funding-title">
+        <header>
+          <h2 id="cloud-wallet-funding-title">余额充值</h2>
+          <button type="button" className="cloud-wallet-order-link" onClick={() => void openExternalUrl(cloudWalletOrderUrl)}><span>订单查询</span><ExternalLink size={14} aria-hidden="true" /></button>
+        </header>
+        <div className="cloud-wallet-funding-grid">
+          {cloudWalletFundingOptions.map((option) => <button type="button" className="cloud-wallet-funding-card" data-amount={option.amount} data-bonus={option.bonus} key={option.amount} aria-label={`前往 9.plus 购买 ¥${option.amount}${option.bonus ? `，额外赠送 ¥${option.bonus}` : ''}`} onClick={() => void openExternalUrl(cloudWalletShopUrl)}><strong>¥{option.amount}</strong><span className={option.bonus ? 'has-bonus' : ''}>{option.bonus ? `+¥${option.bonus} 赠金` : ''}</span><ExternalLink size={13} aria-hidden="true" /></button>)}
+        </div>
+        <div className="cloud-wallet-funding-divider" />
+        <form className="cloud-voucher-form" onSubmit={(event) => { event.preventDefault(); if (!voucherCode.trim() || voucherBusy) return; setVoucherBusy(true); setVoucherMessage(''); void window.frakioDesktop?.cloud?.redeemVoucher?.(voucherCode.trim()).then((result) => { setVoucherMessage(`已到账 ¥${formatCloudYuanRounded(result?.totalCreditMicroyuan || '0')}`); setVoucherCode(''); onRefresh(); }).catch((error) => setVoucherMessage(cloudActionErrorMessage(error, '卡密兑换失败。'))).finally(() => setVoucherBusy(false)); }}><input aria-label="卡密" placeholder="输入卡密" value={voucherCode} onChange={(event) => setVoucherCode(event.target.value)} /><button type="submit" className="secondary-btn" disabled={voucherBusy || !voucherCode.trim()}>{voucherBusy ? '兑换中' : '兑换卡密'}</button></form>
+      </section>{voucherMessage && <p className="cloud-voucher-message">{voucherMessage}</p>}
+      <section className="cloud-wallet-usage cloud-usage-detail"><h2>官方模型消费</h2><div className="cloud-wallet-table"><table><thead><tr><th>时间</th><th>来源</th><th>模型</th><th>输入</th><th>输出</th><th>缓存读取</th><th>缓存创建</th><th>总 Tokens</th><th>费用</th><th>状态</th><th>Request ID</th></tr></thead><tbody>{usage.length ? usage.slice().sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).map((record) => <tr key={record.requestId}><td>{record.createdAt ? new Date(record.createdAt).toLocaleString('zh-CN') : '-'}</td><td>Frakio Cloud</td><td><strong>{record.model}</strong></td><td>{record.inputTokens == null ? '-' : Number(record.inputTokens).toLocaleString('zh-CN')}</td><td>{record.outputTokens == null ? '-' : Number(record.outputTokens).toLocaleString('zh-CN')}</td><td>{record.cacheReadTokens == null ? '-' : Number(record.cacheReadTokens).toLocaleString('zh-CN')}</td><td>{record.cacheCreationTokens == null ? '-' : Number(record.cacheCreationTokens).toLocaleString('zh-CN')}</td><td>{record.totalTokens == null ? '-' : Number(record.totalTokens).toLocaleString('zh-CN')}</td><td>¥{formatCloudYuan(record.retailDeductionMicroyuan || '0')}</td><td><span className={`cloud-usage-status ${record.status}`}>{record.status === 'settled' ? '已结算' : record.status === 'reconciling' ? '待对账' : record.status === 'released' ? '已释放' : record.status || '已记录'}</span></td><td><code title={record.requestId}>{record.requestId.slice(0, 12)}</code></td></tr>) : <tr><td colSpan={11} className="cloud-wallet-no-usage">暂无 Frakio Cloud 官方模型消费记录。</td></tr>}</tbody></table></div></section>
+      </> : <section className="cloud-wallet-usage cloud-model-price-table"><h2>官方模型零售价格</h2><div className="cloud-wallet-table"><table><thead><tr><th>模型</th><th>输入 / 1M</th><th>输出 / 1M</th><th>缓存读取 / 1M</th><th>缓存创建 / 1M</th><th>状态</th></tr></thead><tbody>{models.map((model) => <tr key={model.id}><td><strong>{model.name}</strong></td><td>{formatCloudModelPrice(model, 'input')}</td><td>{formatCloudModelPrice(model, 'output')}</td><td>{formatCloudModelPrice(model, 'cacheRead')}</td><td>{model.prices.cacheCreationMicroyuanPerMillion === null ? '暂不计费' : formatCloudModelPrice(model, 'cacheCreation')}</td><td><span className="cloud-usage-status settled">正常</span></td></tr>)}</tbody></table></div></section>}
+    </>}
+  </section>;
+}
+
 function splitModelChoiceValue(value: string) {
   const separator = '::';
   if (!value.includes(separator)) return { modelId: value, modelName: '' };
@@ -15007,7 +15990,7 @@ function ProviderModelPicker({ models, value, onChange, runtimeId = 'hermes', ag
       if (!cancelled) setRuntimeCatalog(payload);
     }).catch(() => { if (!cancelled) setRuntimeCatalog({ runtimeId, source: 'frakio-model-center', models: [], usableModelCount: 0 }); });
     return () => { cancelled = true; };
-  }, [runtimeId]);
+  }, [runtimeId, models.map((model) => `${model.id}:${model.runtimeRevision || ''}:${model.models?.join(',') || model.model || ''}`).join('|')]);
 
   const positionMenu = useCallback(() => {
     const trigger = rootRef.current?.getBoundingClientRect();
@@ -15091,16 +16074,19 @@ function ProviderModelPicker({ models, value, onChange, runtimeId = 'hermes', ag
           </button>
         )}
         {providers.length ? providers.map((provider) => (
-          <section className="provider-model-group" key={provider.id}>
-            <strong>{provider.name || provider.provider}</strong>
+          <section className={`provider-model-group${provider.source === 'cloud' ? ' is-cloud' : ''}`} key={provider.id}>
+            {provider.source === 'cloud' ? <div className="provider-model-cloud-label"><img src={frakioBrandLogoUrl} alt="" /><strong>Frakio Work 官方</strong></div> : <strong>{provider.name || provider.provider}</strong>}
             <div>{modelNamesForProvider(provider).map((modelName) => {
               const itemValue = modelChoiceValue(provider, modelName);
               const isSelected = selected.value === itemValue;
               const catalogEntry = runtimeCatalog?.models.find((entry) => entry.id === provider.id);
               const compatibility = catalogEntry?.modelCompatibilities?.[modelName] || catalogEntry?.compatibility;
-              const usable = Boolean(compatibility?.usableModelIds.includes(modelName));
+              const usable = provider.source === 'cloud' && !runtimeCatalog
+                ? true
+                : Boolean(compatibility?.usableModelIds.includes(modelName));
               const compatibilityLabel = compatibility?.compatibility === 'bridged' ? '通过 Frakio 兼容桥使用' : '可由当前 Runtime 直接使用';
-              return <button type="button" className={`${isSelected ? 'selected' : ''}${runtimeCatalog && !usable ? ' incompatible' : ''}`} key={itemValue} onClick={() => chooseModel(itemValue)} disabled={saving || !runtimeCatalog || !usable} title={usable ? compatibilityLabel : compatibility?.reason || '当前 Runtime 不支持该模型'}><span>{modelName}{usable && compatibility?.compatibility === 'bridged' ? ' · 兼容桥' : ''}</span>{isSelected && <Check size={14} aria-hidden="true" />}</button>;
+              const unavailable = Boolean(runtimeCatalog && !usable);
+              return <button type="button" className={`${isSelected ? 'selected' : ''}${unavailable ? ' incompatible' : ''}`} key={itemValue} onClick={() => chooseModel(itemValue)} disabled={saving || unavailable} title={usable ? compatibilityLabel : compatibility?.reason || '当前 Runtime 不支持该模型'}><span>{modelName}{usable && compatibility?.compatibility === 'bridged' ? ' · 兼容桥' : ''}</span>{isSelected && <Check size={14} aria-hidden="true" />}</button>;
             })}</div>
           </section>
         )) : <span className="provider-model-empty">{emptyLabel}</span>}
@@ -15465,6 +16451,10 @@ function ModelCenter({ models, profiles, defaultProfile, modelError, saveModel, 
             runtimeId,
             compatibility: runtimeCatalogs[runtimeId]?.models.find((item) => item.id === model.id)?.compatibility,
           }));
+          if (model.source === 'cloud') return <div className="model-card model-card-cloud" key={model.id} aria-label="Frakio Work 官方">
+            <img src={frakioBrandLogoUrl} alt="" />
+            <strong>Frakio Work 官方</strong>
+          </div>;
           return <div className="model-card" key={model.id} role="button" tabIndex={0} onClick={() => { setEditingModel(model); setModalOpen(true); }} onKeyDown={(event) => { if (event.key === 'Enter') { setEditingModel(model); setModalOpen(true); } }}>
             <div className="model-card-top">
               <span>{modelKindLabel(model.kind)}</span>
@@ -15526,7 +16516,7 @@ function OAuthAccountsPanel({ accounts, onChanged }: { accounts: OAuthAccount[];
 }
 
 function ModelEditorModal({ model, oauthAccounts, onAccountsChanged, onClose, onSave, fetchAvailableModels, onCapabilityChanged }: { model: ModelProfile | null; oauthAccounts: OAuthAccount[]; onAccountsChanged: () => Promise<void>; onClose: () => void; onSave: (payload: ModelPayload, options?: { close?: boolean; persistedModels?: ModelProfile[] }) => Promise<boolean>; fetchAvailableModels: FetchAvailableModels; onCapabilityChanged: (modelId: string, modelName: string, capability: ModelCapability) => void }) {
-  const emptyPricing: ModelPricing = { input: null, output: null, cacheRead: null, cacheCreation: null };
+  const emptyPricing: ModelPricing = { currency: 'USD', input: null, output: null, cacheRead: null, cacheCreation: null };
   const titleId = useId();
   const providerTypeForModel = (value: ModelProfile | null): 'preset' | 'custom' => value && (!value.providerKey || value.providerKey.startsWith('custom:') || compatibilityRelayProviderKeys.has(value.providerKey)) ? 'custom' : 'preset';
   const draftForModel = (value: ModelProfile | null): ModelPayload => ({
@@ -15534,7 +16524,7 @@ function ModelEditorModal({ model, oauthAccounts, onAccountsChanged, onClose, on
     model: value?.model || '', models: value?.models?.length ? value.models : [value?.model || ''].filter(Boolean), baseUrl: value?.baseUrl || '', apiKey: '',
     providerKey: value?.providerKey || '', oauthAccountId: value?.oauthAccountId || '', apiMode: value?.apiMode || '', apiModePreference: value?.apiModePreference || (value ? (value.apiMode === 'codex_responses' || value.apiMode === 'openai_responses' ? 'openai_responses' : value.apiMode === 'anthropic_messages' ? 'anthropic_messages' : 'chat_completions') : 'auto'), modelsUrl: value?.modelsUrl || '', modelApiModes: value?.modelApiModes || {},
     compat: value?.compat || { thinkingFormat: 'openai', requestOverrides: {} }, modelCompat: value?.modelCompat || {}, contextLimit: value?.contextLimit || null,
-    pricing: value?.pricing || emptyPricing, capabilityMode: value?.capabilityMode || 'auto', capabilityOverrides: value?.capabilityOverrides || {},
+    pricing: { ...emptyPricing, ...(value?.pricing || {}) }, pricingByModel: value?.pricingByModel || {}, modelConnections: value?.modelConnections || {}, capabilityMode: value?.capabilityMode || 'auto', capabilityOverrides: value?.capabilityOverrides || {},
   });
   const secureOrigin = (value: string) => {
     try { const url = new URL(value); return url.protocol === 'https:' ? url.origin.toLowerCase() : ''; } catch { return ''; }
@@ -15561,7 +16551,10 @@ function ModelEditorModal({ model, oauthAccounts, onAccountsChanged, onClose, on
   const [capabilityProbeInfo, setCapabilityProbeInfo] = useState<{ active?: boolean; models?: Array<{ modelId: string; status: string; stage?: string; error?: string }> }>({});
   const [capabilityRefreshTick, setCapabilityRefreshTick] = useState(0);
   const [retryingCapabilityModel, setRetryingCapabilityModel] = useState('');
+  const [pricingModel, setPricingModel] = useState('');
   const [catalogInfo, setCatalogInfo] = useState<CatalogInfo | null>(null);
+  const [availabilitySessionId, setAvailabilitySessionId] = useState('');
+  const [modelConnections, setModelConnections] = useState<Record<string, ModelConnection>>(model?.modelConnections || {});
   const [verifyState, setVerifyState] = useState<'idle' | 'running' | 'passed' | 'failed'>('idle');
   const [verifyMessage, setVerifyMessage] = useState('');
   const [fetchError, setFetchError] = useState('');
@@ -15570,6 +16563,14 @@ function ModelEditorModal({ model, oauthAccounts, onAccountsChanged, onClose, on
   const [detectionStage, setDetectionStage] = useState('');
   const [baseHelpOpen, setBaseHelpOpen] = useState(false);
   const detectionAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => {
+    if (!pricingModel) return;
+    const panelId = `provider-pricing-${encodeURIComponent(pricingModel)}`;
+    const frame = window.requestAnimationFrame(() => {
+      document.getElementById(panelId)?.scrollIntoView({ block: 'nearest' });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [pricingModel]);
   const selectedPresetData = presets.find((preset) => preset.value === selectedPreset) || null;
   const selectedAuthType = selectedPresetData?.authType || null;
   const providerAccounts = oauthAccounts.filter((account) => account.providerKey === draft.providerKey);
@@ -15581,7 +16582,7 @@ function ModelEditorModal({ model, oauthAccounts, onAccountsChanged, onClose, on
   const fetchModelsDisabled = isFetching || !draft.baseUrl || !hasUsableApiKey || !/^https?:\/\//i.test(draft.baseUrl);
   const isDirty = comparableDraft(draft) !== comparableDraft(savedDraft);
   const connectionDirty = connectionSignature(draft) !== connectionSignature(savedDraft);
-  const routeChanged = draft.apiMode !== savedDraft.apiMode || draft.baseUrl.trim().replace(/\/+$/, '').toLowerCase() !== savedDraft.baseUrl.trim().replace(/\/+$/, '').toLowerCase();
+  const routeChanged = Boolean(model) && (draft.apiMode !== savedDraft.apiMode || draft.baseUrl.trim().replace(/\/+$/, '').toLowerCase() !== savedDraft.baseUrl.trim().replace(/\/+$/, '').toLowerCase());
   const verificationSignature = connectionSignature(draft);
   const previousVerificationSignature = useRef(verificationSignature);
 
@@ -15596,6 +16597,27 @@ function ModelEditorModal({ model, oauthAccounts, onAccountsChanged, onClose, on
   }, [verifyState]);
 
   useEffect(() => () => detectionAbortRef.current?.abort(), []);
+
+  useEffect(() => {
+    if (!availabilitySessionId) return undefined;
+    let cancelled = false;
+    let timer: number | null = null;
+    const poll = async () => {
+      try {
+        const response = await fetch(`/api/model-providers/availability/${encodeURIComponent(availabilitySessionId)}`);
+        const data = await response.json().catch(() => ({}));
+        if (cancelled || !response.ok) return;
+        const nextConnections = (data.models || {}) as Record<string, ModelConnection>;
+        setModelConnections(nextConnections);
+        setDraft((current) => ({ ...current, modelConnections: nextConnections }));
+        if (data.active) timer = window.setTimeout(poll, 800);
+      } catch {
+        if (!cancelled) timer = window.setTimeout(poll, 1200);
+      }
+    };
+    void poll();
+    return () => { cancelled = true; if (timer) window.clearTimeout(timer); };
+  }, [availabilitySessionId]);
 
   useEffect(() => {
     if (previousVerificationSignature.current === verificationSignature) return;
@@ -15620,6 +16642,8 @@ function ModelEditorModal({ model, oauthAccounts, onAccountsChanged, onClose, on
     setDetectedCapabilities({});
     setCapabilityProbeInfo({});
     setCatalogInfo(null);
+    setAvailabilitySessionId('');
+    setModelConnections(model?.modelConnections || {});
     setVerifyState('idle');
     setVerifyMessage('');
     setRetryingCapabilityModel('');
@@ -15731,6 +16755,8 @@ function ModelEditorModal({ model, oauthAccounts, onAccountsChanged, onClose, on
     setProviderQuery('');
     setProviderOpen(false);
     setAvailableModels([]);
+    setAvailabilitySessionId('');
+    setModelConnections({});
     setFetchError('');
     setDraft({
       name: '',
@@ -15746,10 +16772,13 @@ function ModelEditorModal({ model, oauthAccounts, onAccountsChanged, onClose, on
       apiModePreference: 'auto',
       modelsUrl: '',
       modelApiModes: {},
+      modelConnections: {},
+      availabilitySessionId: '',
       compat: { thinkingFormat: 'openai', requestOverrides: {} },
       modelCompat: {},
       contextLimit: null,
       pricing: emptyPricing,
+      pricingByModel: {},
       capabilityMode: 'auto',
       capabilityOverrides: {},
     });
@@ -15761,11 +16790,31 @@ function ModelEditorModal({ model, oauthAccounts, onAccountsChanged, onClose, on
     setDetectionStage('');
   }
   function updateCustomBaseUrl(baseUrl: string) {
+    setAvailableModels([]);
+    setAvailabilitySessionId('');
+    setModelConnections({});
+    setCatalogInfo(null);
+    setVerifyState('idle');
+    setVerifyMessage('');
     setDraft((current) => ({
       ...current,
       baseUrl,
+      model: '',
+      models: [],
+      modelConnections: {},
+      availabilitySessionId: '',
       name: current.name || autoNameFromBaseUrl(baseUrl),
     }));
+  }
+  function selectDefaultModel(modelName: string) {
+    setDraft((current) => ({ ...current, model: modelName }));
+    setVerifyState('idle');
+    setVerifyMessage('');
+    if (availabilitySessionId) {
+      void fetch(`/api/model-providers/availability/${encodeURIComponent(availabilitySessionId)}/prioritize`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ modelId: modelName }),
+      }).catch(() => {});
+    }
   }
   async function handleFetchModels() {
     setFetchError('');
@@ -15774,20 +16823,72 @@ function ModelEditorModal({ model, oauthAccounts, onAccountsChanged, onClose, on
       return;
     }
     setIsFetching(true);
+    setVerifyState('idle');
+    setVerifyMessage('');
+    setDetectionStage('正在获取模型目录');
+    const controller = new AbortController();
+    detectionAbortRef.current?.abort();
+    detectionAbortRef.current = controller;
+    try {
+      const response = await fetch('/api/model-providers/fetch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({ ...currentPayload(), modelId: model?.id, apiKey: draft.apiKey }),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || '模型目录获取失败。');
+      if (detectionAbortRef.current !== controller) return;
+      const nextModels = Array.isArray(result.models) ? result.models as string[] : [];
+      if (!nextModels.length) throw new Error('供应商返回了响应，但没有识别到模型 ID。');
+      const nextModel = nextModels.includes(draft.model) ? draft.model : String(nextModels[0] || '');
+      const nextDraft: ModelPayload = {
+        ...draft,
+        baseUrl: String(result.baseUrl || draft.baseUrl),
+        models: nextModels,
+        model: nextModel,
+        modelConnections: (result.availability?.models || {}) as Record<string, ModelConnection>,
+        availabilitySessionId: result.availabilitySessionId || '',
+        capabilityMode: 'auto',
+      };
+      setDetectedCapabilities((result.capabilities || {}) as Record<string, ModelCapability>);
+      setCatalogInfo(result.catalog || null);
+      setAvailableModels(nextModels);
+      setAvailabilitySessionId(result.availabilitySessionId || '');
+      setModelConnections((result.availability?.models || {}) as Record<string, ModelConnection>);
+      setDraft(nextDraft);
+      setDetectionStage('模型目录已获取');
+      setVerifyMessage(`已找到 ${nextModels.length} 个模型，可选择默认模型后直接添加。可用性验证将在后台继续。`);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      setDetectionStage('目录获取失败');
+      setFetchError(error instanceof Error ? error.message : '模型列表获取失败。');
+    } finally {
+      if (detectionAbortRef.current === controller) {
+        detectionAbortRef.current = null;
+        setIsFetching(false);
+      }
+    }
+  }
+  async function handleVerifyCurrentModel(): Promise<ModelPayload | null> {
+    if (!draft.model || !availableModels.includes(draft.model)) {
+      setFetchError('请先获取模型目录并选择默认模型。');
+      return null;
+    }
+    setFetchError('');
+    setIsFetching(true);
     setVerifyState('running');
     setVerifyMessage('');
-    setDetectionStage('正在获取模型并验证连接');
+    setDetectionStage('正在验证当前模型的流式会话');
     const controller = new AbortController();
     detectionAbortRef.current?.abort();
     detectionAbortRef.current = controller;
     try {
       const response = await fetch('/api/model-providers/detect', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({ ...currentPayload(), modelId: model?.id, apiKey: draft.apiKey, stream: true }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
+        body: JSON.stringify({ ...currentPayload(), mode: 'quick', providerId: model?.id, modelId: draft.model, models: availableModels, apiKey: draft.apiKey, stream: true }),
       });
-      if (!response.body) throw new Error('检测响应不可读取。');
+      if (!response.body) throw new Error('验证响应不可读取。');
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
@@ -15797,10 +16898,7 @@ function ModelEditorModal({ model, oauthAccounts, onAccountsChanged, onClose, on
         const event = JSON.parse(line);
         if (event.type === 'stage' && typeof event.stage === 'string') setDetectionStage(event.stage);
         if (event.type === 'result') result = event.data;
-        if (event.type === 'error') {
-          const detail = [event.protocol, event.path, event.status ? `HTTP ${event.status}` : '', event.error].filter(Boolean).join(' · ');
-          throw new Error(detail || 'Provider 检测失败。');
-        }
+        if (event.type === 'error') throw new Error([event.protocol, event.path, event.status ? `HTTP ${event.status}` : '', event.error].filter(Boolean).join(' · ') || '模型验证失败。');
       };
       while (true) {
         const chunk = await reader.read();
@@ -15811,54 +16909,58 @@ function ModelEditorModal({ model, oauthAccounts, onAccountsChanged, onClose, on
         if (chunk.done) break;
       }
       if (buffer.trim()) consumeLine(buffer);
-      if (!result) throw new Error('检测没有返回有效结果。');
-      if (detectionAbortRef.current !== controller) return;
-      const nextModels = Array.isArray(result.models) ? result.models as string[] : [];
-      const nextModel = nextModels.includes(draft.model) ? draft.model : String(result.model || nextModels[0] || '');
+      if (!result) throw new Error('验证没有返回有效结果。');
       const nextDraft: ModelPayload = {
-        ...draft,
-        baseUrl: String(result.baseUrl || draft.baseUrl),
-        apiMode: result.apiMode as ProviderApiMode,
-        apiModePreference: result.apiModePreference as ProviderApiModePreference,
+        ...draft, baseUrl: String(result.baseUrl || draft.baseUrl), apiMode: result.apiMode as ProviderApiMode,
         protocol: protocolFromApiMode(result.apiMode as ProviderApiMode),
-        models: nextModels,
-        model: nextModel,
-        capabilityMode: 'auto',
+        modelApiModes: { ...(draft.modelApiModes || {}), [draft.model]: result.apiMode as ProviderApiMode },
       };
-      setDetectedCapabilities((result.capabilities || (result.capability && nextModel ? { [nextModel]: result.capability } : {})) as Record<string, ModelCapability>);
-      setCatalogInfo(result.catalog || null);
-      setAvailableModels(nextModels);
       setDraft(nextDraft);
       previousVerificationSignature.current = connectionSignature(nextDraft);
       setVerifyState('passed');
-      setDetectionStage('检测完成');
-      const capability = result.capability as ModelCapability | undefined;
-      const reasoning = capability?.reasoningEfforts?.length ? `支持 ${capability.reasoningEfforts.length} 档推理` : '推理能力尚未确认';
-      setVerifyMessage(result.autoCompletedV1
-        ? `已自动补全 /v1，连接验证通过 · ${protocolLabel(result.apiMode)} · ${reasoning}`
-        : `检测完成 · ${protocolLabel(result.apiMode)} · ${reasoning}`);
+      setDetectionStage('当前模型验证完成');
+      setVerifyMessage(`${draft.model} · ${protocolLabel(result.apiMode)} · 流式会话验证通过`);
+      return nextDraft;
     } catch (error) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted) return null;
       setVerifyState('failed');
-      setDetectionStage('检测失败');
-      setFetchError(error instanceof Error ? error.message : '模型列表获取失败。');
+      setDetectionStage('当前模型验证失败');
+      setFetchError(error instanceof Error ? error.message : '当前模型验证失败。');
+      return null;
     } finally {
-      if (detectionAbortRef.current === controller) {
-        detectionAbortRef.current = null;
-        setIsFetching(false);
-      }
+      if (detectionAbortRef.current === controller) { detectionAbortRef.current = null; setIsFetching(false); }
     }
   }
-  function currentPayload(): ModelPayload {
+  function currentPayload(source: ModelPayload = draft): ModelPayload {
     return {
-      ...draft,
-      name: draft.name || draft.provider || draft.model,
-      provider: draft.provider || selectedPresetData?.label || 'Custom',
-      protocol: protocolFromApiMode(draft.apiMode),
-      kind: providerType === 'custom' ? 'relay' : draft.kind,
-      models: availableModels.length ? availableModels : draft.models,
-      pricing: draft.pricing || emptyPricing,
+      ...source,
+      name: source.name || source.provider || source.model,
+      provider: source.provider || selectedPresetData?.label || 'Custom',
+      protocol: protocolFromApiMode(source.apiMode),
+      kind: providerType === 'custom' ? 'relay' : source.kind,
+      models: availableModels.length ? availableModels : source.models,
+      modelConnections: Object.keys(modelConnections).length ? modelConnections : source.modelConnections,
+      availabilitySessionId: availabilitySessionId || source.availabilitySessionId,
+      pricing: source.pricing || emptyPricing,
     };
+  }
+  async function waitForDefaultAvailability(): Promise<ModelConnection | null> {
+    if (!availabilitySessionId || !draft.model) return null;
+    await fetch(`/api/model-providers/availability/${encodeURIComponent(availabilitySessionId)}/prioritize`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ modelId: draft.model }),
+    }).catch(() => {});
+    for (let attempt = 0; attempt < 25; attempt += 1) {
+      const response = await fetch(`/api/model-providers/availability/${encodeURIComponent(availabilitySessionId)}`).catch(() => null);
+      const data = response ? await response.json().catch(() => ({})) : null;
+      if (response?.ok && data?.models?.[draft.model]) {
+        const connection = data.models[draft.model] as ModelConnection;
+        setModelConnections((data.models || {}) as Record<string, ModelConnection>);
+        setDraft((current) => ({ ...current, modelConnections: data.models || {} }));
+        if (connection.status === 'available' || connection.status === 'unavailable') return connection;
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, 800));
+    }
+    return null;
   }
   async function saveDraft() {
     if (selectedAuthType && !draft.oauthAccountId) {
@@ -15870,8 +16972,33 @@ function ModelEditorModal({ model, oauthAccounts, onAccountsChanged, onClose, on
       setAuthType(selectedAuthType);
       return;
     }
+    if (!selectedAuthType && availabilitySessionId) {
+      setFetchError('');
+      setIsFetching(true);
+      setDetectionStage('正在确认默认模型可用性');
+      const connection = await waitForDefaultAvailability();
+      setIsFetching(false);
+      if (!connection || connection.status !== 'available') {
+        setFetchError(connection?.error || '默认模型尚未通过基础可用性验证。');
+        return;
+      }
+      const verifiedDraft: ModelPayload = {
+        ...draft,
+        baseUrl: connection.baseUrl || draft.baseUrl,
+        apiMode: connection.apiMode || draft.apiMode,
+        protocol: protocolFromApiMode(connection.apiMode || draft.apiMode),
+        modelApiModes: { ...(draft.modelApiModes || {}), ...(connection.apiMode ? { [draft.model]: connection.apiMode } : {}) },
+        modelConnections: { ...modelConnections, [draft.model]: connection },
+        availabilitySessionId,
+      };
+      setDraft(verifiedDraft);
+      await onSave(currentPayload(verifiedDraft));
+      return;
+    }
     if (!selectedAuthType && connectionDirty && verifyState !== 'passed') {
-      setFetchError('连接参数已变化，请先完成获取并检测。');
+      const verifiedDraft = await handleVerifyCurrentModel();
+      if (!verifiedDraft) return;
+      await onSave(currentPayload(verifiedDraft));
       return;
     }
     await onSave(currentPayload());
@@ -15938,13 +17065,23 @@ function ModelEditorModal({ model, oauthAccounts, onAccountsChanged, onClose, on
   }
   const needsAuthorization = Boolean(selectedAuthType && !draft.oauthAccountId);
   const saveDisabled = providerType === 'preset'
-    ? !selectedPreset || (needsAuthorization ? true : (!draft.model || !(availableModels.length || draft.models.length) || (!selectedAuthType && !draft.baseUrl)))
-    : isFetching || !draft.baseUrl || !hasUsableApiKey || !draft.model || !(availableModels.length || draft.models.length) || (connectionDirty && verifyState !== 'passed');
+    ? isFetching || !selectedPreset || (needsAuthorization ? true : (!draft.model || !availableModels.length || (!selectedAuthType && !draft.baseUrl)))
+    : isFetching || !draft.baseUrl || !hasUsableApiKey || !draft.model || !availableModels.length || modelConnections[draft.model]?.status === 'unavailable';
   const activeCapability = routeChanged && verifyState !== 'passed' ? undefined : detectedCapabilities[draft.model];
   const capabilitySummary = activeCapability
     ? `${activeCapability.reasoning ? `支持 ${activeCapability.reasoningEfforts.length} 档推理` : '推理能力尚未确认'} · ${activeCapability.serviceTiers.length ? '线路接受快速模式' : '快速模式尚未确认'}${activeCapability.confidence === 'inferred' ? ' · 推断结果' : ''}`
     : '获取模型后显示自动识别结果。';
   const capabilityProbeByModel = Object.fromEntries((capabilityProbeInfo.models || []).map((item) => [item.modelId, item]));
+  const availabilityFor = (modelName: string) => modelConnections[modelName];
+  const availabilityLabel = (modelName: string) => {
+    const status = availabilityFor(modelName)?.status;
+    if (status === 'available') return '可用';
+    if (status === 'unavailable') return '不可用';
+    if (status === 'running') return '验证中';
+    if (status === 'queued') return '等待验证';
+    return availabilitySessionId ? '等待验证' : '未验证';
+  };
+  const defaultAvailability = draft.model ? availabilityFor(draft.model)?.status : '';
   const capabilityStatusLabel = (modelName: string) => {
     const capability = detectedCapabilities[modelName];
     const probe = capabilityProbeByModel[modelName];
@@ -15980,6 +17117,43 @@ function ModelEditorModal({ model, oauthAccounts, onAccountsChanged, onClose, on
       setRetryingCapabilityModel('');
     }
   }
+  async function probeAllCapabilities() {
+    if (!model?.id || retryingCapabilityModel || !availableModels.length) return;
+    setRetryingCapabilityModel('__all__');
+    setFetchError('');
+    try {
+      const response = await fetch(`/api/models/${model.id}/capabilities/probe`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ modelIds: availableModels }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || '全部能力识别启动失败。');
+      setCapabilityProbeInfo(data.probe || {});
+      setCapabilityRefreshTick((value) => value + 1);
+    } catch (error) {
+      setFetchError(error instanceof Error ? error.message : '全部能力识别启动失败。');
+    } finally {
+      setRetryingCapabilityModel('');
+    }
+  }
+  function updatePricing(key: 'input' | 'output' | 'cacheRead' | 'cacheCreation', value: string) {
+    const parsed = value === '' ? null : Number(value);
+    setDraft((current) => ({ ...current, pricing: { ...emptyPricing, ...(current.pricing || {}), [key]: parsed !== null && Number.isFinite(parsed) && parsed >= 0 ? parsed : null } }));
+  }
+  function updateModelPricing(modelName: string, patch: Partial<ModelPricing>) {
+    setDraft((current) => ({
+      ...current,
+      pricingByModel: {
+        ...(current.pricingByModel || {}),
+        [modelName]: { ...emptyPricing, ...(current.pricingByModel?.[modelName] || {}), ...patch },
+      },
+    }));
+  }
+  const modelPricingLabel = (modelName: string) => {
+    const pricing = draft.pricingByModel?.[modelName];
+    if (pricing && [pricing.input, pricing.output, pricing.cacheRead, pricing.cacheCreation].some((value) => value != null)) return '已设置成本';
+    if ([draft.pricing?.input, draft.pricing?.output, draft.pricing?.cacheRead, draft.pricing?.cacheCreation].some((value) => value != null)) return '继承默认成本';
+    return '成本未设置';
+  };
   const effectiveProtocolLabel = draft.apiMode ? protocolLabel(draft.apiMode) : '';
   const baseUrlNeedsV1 = (() => {
     if (!['auto', 'chat_completions', 'openai_responses'].includes(draft.apiModePreference || 'auto')) return false;
@@ -16015,33 +17189,36 @@ function ModelEditorModal({ model, oauthAccounts, onAccountsChanged, onClose, on
               {!selectedAuthType && <label className="provider-field"><span>API Key <em>*</em></span><input disabled={isFetching} value={draft.apiKey} onChange={(event) => setDraft({ ...draft, apiKey: event.target.value })} placeholder={model?.hasApiKey ? '已保存，留空表示继续使用' : 'sk-...'} type="password" />{model?.hasApiKey && !savedCredentialReusable && !draft.apiKey && <small className="error">Base URL 地址已变化，请重新输入 API Key。</small>}</label>}
               {selectedAuthType && <label className="provider-field"><span>选择授权账户 <em>*</em></span><select value={draft.oauthAccountId || ''} onChange={(event) => void selectOAuthAccount(event.target.value)}><option value="">请选择账户</option>{providerAccounts.map((account) => <option value={account.id} key={account.id}>{account.label} · {account.identity}</option>)}</select><button type="button" className="secondary-btn provider-fetch" onClick={() => { setNewAccountId(crypto.randomUUID()); setAuthType(selectedAuthType); }}>授权新账号</button></label>}
               {selectedAuthType && <div className="auth-provider-note"><ShieldCheck size={16} /><span>{oauthState === 'ready' ? `${selectedPresetData?.label} 已授权到 Frakio Work，模型目录已就绪。` : oauthState === 'catalog_error' ? `${selectedPresetData?.label} 已授权到 Frakio Work，但模型目录尚不可用。` : oauthState === 'authorized_loading_catalog' ? '正在读取授权账号的模型目录。' : `${selectedPresetData?.label} 将授权给整个 Frakio Work。`}</span></div>}
-              <label className="provider-field"><span>默认模型 <em>*</em></span>{availableModels.length ? <select disabled={isFetching} value={draft.model} onChange={(event) => setDraft({ ...draft, model: event.target.value })}>{availableModels.map((item) => <option key={item} value={item}>{item}</option>)}</select> : selectedAuthType ? <input value="" disabled placeholder="授权后获取模型" /> : <input disabled={isFetching} value={draft.model} onChange={(event) => setDraft({ ...draft, model: event.target.value })} />}</label>
+          <label className="provider-field"><span>默认模型 <em>*</em></span>{availableModels.length ? <select disabled={isFetching} value={draft.model} onChange={(event) => selectDefaultModel(event.target.value)}>{availableModels.map((item) => <option key={item} value={item} disabled={modelConnections[item]?.status === 'unavailable'}>{item}{modelConnections[item]?.status === 'unavailable' ? '（不可用）' : ''}</option>)}</select> : <input value="" disabled placeholder={selectedAuthType ? '授权后获取模型' : '请先获取模型'} />}</label>
             </>
           ) : (
             <>
               <label className="provider-field"><span>名称</span><input value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })} placeholder="根据 Base URL 自动生成" /></label>
               <label className="provider-field"><span>Base URL <em>*</em></span><div className="provider-base-url-control"><input disabled={isFetching} value={draft.baseUrl} onChange={(event) => updateCustomBaseUrl(event.target.value)} placeholder="例如 https://api.example.com/v1" /><button type="button" className={baseUrlNeedsV1 ? 'provider-base-help warning' : 'provider-base-help'} aria-label="Base URL 帮助" aria-expanded={baseHelpOpen} onClick={() => setBaseHelpOpen((open) => !open)} onBlur={() => window.setTimeout(() => setBaseHelpOpen(false), 120)}>{baseUrlNeedsV1 ? <TriangleAlert size={15} /> : <CircleHelp size={15} />}</button><span className={baseHelpOpen ? 'provider-base-tooltip open' : 'provider-base-tooltip'} role="tooltip">{baseUrlNeedsV1 ? '当前地址可能缺少 /v1。检测时会同时尝试原地址和 /v1 地址，验证成功后自动使用正确地址。' : 'OpenAI 兼容接口通常以 /v1 结尾；Anthropic 官方地址无需添加。系统会在检测时确认并补全正确路径。'}</span></div></label>
-              <label className="provider-field"><span>API Key <em>*</em></span><input disabled={isFetching} value={draft.apiKey} onChange={(event) => setDraft({ ...draft, apiKey: event.target.value })} placeholder={model?.hasApiKey ? '已保存，留空表示继续使用' : 'sk-...'} type="password" />{model?.hasApiKey && !savedCredentialReusable && !draft.apiKey && <small className="error">Base URL 地址已变化，请重新输入 API Key。</small>}</label>
-              <label className="provider-field"><span>默认模型 <em>*</em></span>{availableModels.length ? <select disabled={isFetching} value={draft.model} onChange={(event) => setDraft({ ...draft, model: event.target.value })}>{availableModels.map((item) => <option key={item} value={item}>{item}</option>)}</select> : <input disabled={isFetching} value={draft.model} onChange={(event) => setDraft({ ...draft, model: event.target.value })} />}</label>
+              <label className="provider-field"><span>API Key <em>*</em></span><input disabled={isFetching} value={draft.apiKey} onChange={(event) => { setDraft({ ...draft, apiKey: event.target.value }); setVerifyState('idle'); setVerifyMessage(''); }} placeholder={model?.hasApiKey ? '已保存，留空表示继续使用' : 'sk-...'} type="password" />{model?.hasApiKey && !savedCredentialReusable && !draft.apiKey && <small className="error">Base URL 地址已变化，请重新输入 API Key。</small>}</label>
+          <label className="provider-field"><span>默认模型 <em>*</em></span>{availableModels.length ? <select disabled={isFetching} value={draft.model} onChange={(event) => selectDefaultModel(event.target.value)}>{availableModels.map((item) => <option key={item} value={item} disabled={modelConnections[item]?.status === 'unavailable'}>{item}{modelConnections[item]?.status === 'unavailable' ? '（不可用）' : ''}</option>)}</select> : <input value="" disabled placeholder="请先获取模型" />}</label>
               <label className="provider-field"><span>上下文长度</span><input value={draft.contextLimit ?? ''} onChange={(event) => { const parsed = Number(event.target.value); setDraft({ ...draft, contextLimit: event.target.value && Number.isFinite(parsed) ? Math.max(0, parsed) : null }); }} placeholder="例如 256000（可选）" inputMode="numeric" /></label>
-              <label className="provider-field"><span>API 协议</span><div className="provider-protocol-control"><select disabled={isFetching} value={draft.apiModePreference || 'auto'} onChange={(event) => { const preference = event.target.value as ProviderApiModePreference; setDraft({ ...draft, apiModePreference: preference, apiMode: preference === 'auto' ? '' : preference }); }}><option value="auto">自动适配（推荐）</option><option value="chat_completions">OpenAI Chat Completions</option><option value="openai_responses">OpenAI Responses</option><option value="anthropic_messages">Anthropic Messages</option></select><small>{draft.apiModePreference === 'auto' ? (effectiveProtocolLabel ? `当前使用 ${effectiveProtocolLabel}` : '检测后自动选择') : '手动指定'}</small></div></label>
+              <label className="provider-field"><span>API 协议</span><div className="provider-protocol-control"><select disabled={isFetching} value={draft.apiModePreference || 'auto'} onChange={(event) => { const preference = event.target.value as ProviderApiModePreference; setDraft({ ...draft, apiModePreference: preference, apiMode: preference === 'auto' ? '' : preference }); setVerifyState('idle'); setVerifyMessage(''); }}><option value="auto">自动适配（推荐）</option><option value="chat_completions">OpenAI Chat Completions</option><option value="openai_responses">OpenAI Responses</option><option value="anthropic_messages">Anthropic Messages</option></select><small>{draft.apiModePreference === 'auto' ? (effectiveProtocolLabel ? `当前使用 ${effectiveProtocolLabel}` : '验证后自动选择') : '手动指定'}</small></div></label>
             </>
           )}
-          {fetchModelsVisible && <button type="button" className="secondary-btn provider-fetch" onClick={() => void handleFetchModels()} disabled={fetchModelsDisabled}>{isFetching ? <><LoaderCircle className="spin" size={15} />正在检测</> : verifyState === 'failed' ? '重新检测' : '获取并检测'}</button>}
+          {fetchModelsVisible && <button type="button" className="secondary-btn provider-fetch" onClick={() => void handleFetchModels()} disabled={fetchModelsDisabled}>{isFetching && detectionStage.includes('目录') ? <><LoaderCircle className="spin" size={15} />正在获取</> : '获取模型'}</button>}
           {selectedAuthType && draft.providerKey === 'openai-codex' && draft.oauthAccountId && <button type="button" className="secondary-btn provider-fetch" onClick={() => void refreshOAuthCatalog()} disabled={isFetching}>{isFetching ? '正在获取模型' : availableModels.length ? '刷新模型目录' : '获取模型目录'}</button>}
           {fetchError && <div className="form-error">{fetchError}</div>}
-          {isFetching && <div className="provider-detection-status" aria-live="polite" aria-busy="true"><div className="provider-detection-line"><LoaderCircle className="spin" size={16} /><strong>{detectionStage}</strong><span>已等待 {elapsedSeconds} 秒</span></div><div className="provider-detection-progress" aria-hidden="true"><i /></div><small>{detectionWaitMessage}</small></div>}
+          {isFetching && <div className="provider-detection-status" aria-live="polite" aria-busy="true"><div className="provider-detection-line"><LoaderCircle className="spin" size={16} /><strong>{detectionStage}</strong><span>已等待 {elapsedSeconds} 秒</span></div><div className="provider-detection-progress" aria-hidden="true"><i /></div><small>{detectionStage.includes('目录') ? '正在读取供应商模型目录。' : detectionWaitMessage}</small></div>}
           {!isFetching && verifyMessage && <div className={verifyState === 'failed' ? 'provider-detection-status failed' : 'provider-detection-status complete'} aria-live="polite" aria-busy="false"><strong>{verifyMessage}</strong></div>}
-          {routeChanged && verifyState !== 'passed' && draft.baseUrl.trim().replace(/\/+$/, '').toLowerCase() !== savedDraft.baseUrl.trim().replace(/\/+$/, '').toLowerCase() ? <div className="provider-catalog-status"><strong>模型列表待重新检测</strong></div> : catalogInfo && <div className="provider-catalog-status"><strong>已找到 {availableModels.length} 个模型</strong><small>{catalogInfo.lastSuccessAt ? `最近检测 ${new Date(catalogInfo.lastSuccessAt).toLocaleString()}` : '本次检测已完成'}</small></div>}
+          {catalogInfo && <div className="provider-catalog-status"><strong>已找到 {availableModels.length} 个模型</strong><small>{catalogInfo.lastSuccessAt ? `最近获取 ${new Date(catalogInfo.lastSuccessAt).toLocaleString()}` : '本次获取已完成'}{availabilitySessionId ? ` · ${Object.values(modelConnections).filter((item) => item.status === 'available').length}/${availableModels.length} 个模型可用` : ''}</small></div>}
           <section className="provider-capability-settings">
-            <div className="provider-capability-head"><div><strong>能力识别</strong><small>{draft.model || '请先完成检测'}</small></div><span className="provider-auto-badge">自动</span></div>
+            <div className="provider-capability-head"><div><strong>模型列表</strong><small>{draft.model ? `默认模型 · ${draft.model}${defaultAvailability ? ` · ${availabilityLabel(draft.model)}` : ''}` : '请先获取模型'}</small></div>{model?.id ? <button type="button" className="secondary-btn provider-probe-all" disabled={Boolean(retryingCapabilityModel) || !availableModels.length} onClick={() => void probeAllCapabilities()}>{retryingCapabilityModel === '__all__' ? <LoaderCircle className="spin" size={13} /> : <Scan size={13} />}检测推理与速度</button> : <span className="provider-auto-badge">保存后手动检测能力</span>}</div>
             <p className="provider-capability-summary">{capabilitySummary}</p>
             {availableModels.length > 0 && <div className="provider-capability-models">{availableModels.map((modelName) => {
               const probe = capabilityProbeByModel[modelName];
               const capability = detectedCapabilities[modelName];
-              const retryable = Boolean(model?.id && (['failed', 'unresolved'].includes(probe?.status || '') || ['unknown', 'verification_failed'].includes(capability?.status || 'unknown')));
+              const retryable = Boolean(model?.id);
               const retrying = retryingCapabilityModel === modelName || probe?.status === 'queued' || probe?.status === 'running';
-              return <div key={modelName} className={probe?.status === 'failed' ? 'failed' : ''} title={probe?.error || ''}><span>{modelName}</span><em>{capabilityStatusLabel(modelName)}</em>{retryable && <button type="button" className="provider-capability-retry" disabled={retrying || Boolean(retryingCapabilityModel)} onClick={() => void retryCapabilityProbe(modelName)} aria-label={`重新识别 ${modelName} 的模型能力`} title="重新识别">{retrying ? <LoaderCircle className="spin" size={13} /> : <RefreshCw size={13} />}</button>}</div>;
+              const pricing = draft.pricingByModel?.[modelName] || emptyPricing;
+              const pricingPanelId = `provider-pricing-${encodeURIComponent(modelName)}`;
+              const pricingOpen = pricingModel === modelName;
+              return <React.Fragment key={modelName}><div className={`${probe?.status === 'failed' ? 'failed ' : ''}provider-model-row${pricingOpen ? ' is-pricing-open' : ''}`} title={probe?.error || availabilityFor(modelName)?.error || ''}><span>{modelName}</span><em>{availabilityLabel(modelName)} · {capabilityStatusLabel(modelName)} · {modelPricingLabel(modelName)}</em><span className="provider-model-actions">{retryable && <button type="button" className="provider-capability-retry" disabled={retrying || Boolean(retryingCapabilityModel)} onClick={() => void retryCapabilityProbe(modelName)} aria-label={`检测 ${modelName} 的推理与速度`} title="检测推理与速度">{retrying ? <LoaderCircle className="spin" size={13} /> : <RefreshCw size={13} />}</button>}<button type="button" className="provider-capability-retry" aria-expanded={pricingOpen} aria-controls={pricingPanelId} onClick={() => setPricingModel(pricingOpen ? '' : modelName)} aria-label={`${pricingOpen ? '收起' : '配置'} ${modelName} 的成本`} title={pricingOpen ? '收起成本配置' : '配置成本'}><CircleDollarSign size={14} /></button></span></div>{pricingOpen && <div id={pricingPanelId} className="provider-model-pricing"><div className="provider-model-pricing-head"><strong>{modelName}</strong><span>每 100 万 Tokens</span><select aria-label={`${modelName} 价格币种`} value={pricing.currency || 'USD'} onChange={(event) => updateModelPricing(modelName, { currency: event.target.value as 'USD' | 'CNY' })}><option value="USD">USD</option><option value="CNY">CNY</option></select></div><div className="provider-pricing-grid"><label><span>输入</span><input type="number" min="0" step="0.000001" value={pricing.input ?? ''} onChange={(event) => updateModelPricing(modelName, { input: event.target.value === '' ? null : Math.max(0, Number(event.target.value)) })} placeholder="未知" /></label><label><span>输出</span><input type="number" min="0" step="0.000001" value={pricing.output ?? ''} onChange={(event) => updateModelPricing(modelName, { output: event.target.value === '' ? null : Math.max(0, Number(event.target.value)) })} placeholder="未知" /></label><label><span>缓存读取</span><input type="number" min="0" step="0.000001" value={pricing.cacheRead ?? ''} onChange={(event) => updateModelPricing(modelName, { cacheRead: event.target.value === '' ? null : Math.max(0, Number(event.target.value)) })} placeholder="未知" /></label><label><span>缓存写入</span><input type="number" min="0" step="0.000001" value={pricing.cacheCreation ?? ''} onChange={(event) => updateModelPricing(modelName, { cacheCreation: event.target.value === '' ? null : Math.max(0, Number(event.target.value)) })} placeholder="未知" /></label></div></div>}</React.Fragment>;
             })}</div>}
           </section>
         </div>
@@ -16218,7 +17395,7 @@ function modelAuthorizationLabel(model: ModelProfile) {
 
 function modelPricingSummary(pricing?: ModelPricing) {
   if (!pricing || [pricing.input, pricing.output, pricing.cacheRead, pricing.cacheCreation].every((value) => value == null)) return '默认价格';
-  return `in $${pricing.input ?? 0}/M · out $${pricing.output ?? 0}/M`;
+  return `in ${pricing.currency || 'USD'} ${pricing.input ?? 0}/M · out ${pricing.output ?? 0}/M`;
 }
 
 function pricingSourceLabel(source?: string) {
@@ -16638,6 +17815,90 @@ function AgentAvatar({ agent, size = 'md' }: { agent: Agent; size?: 'sm' | 'md' 
   );
 }
 
+function ColleagueGroupAvatar({ group, agents }: { group: ThreadSummary; agents: Agent[] }) {
+  if (group.groupAvatarUrl) return <span className="colleague-group-avatar custom" aria-hidden="true"><img src={group.groupAvatarUrl} alt="" /></span>;
+  const members = group.participantAgentIds.map((id) => agents.find((agent) => agent.id === id)).filter(Boolean) as Agent[];
+  if (!members.length) return <span className="colleague-group-avatar" aria-hidden="true"><UsersRound size={17} /></span>;
+  return <span className="colleague-group-avatar member-grid" aria-hidden="true">{members.slice(0, 3).map((agent) => <AgentAvatar key={agent.id} agent={agent} size="sm" />)}{members.length > 3 && <i>+{members.length - 3}</i>}</span>;
+}
+
+function ColleagueDroppableList({ sectionId, children, className = '' }: { sectionId: string; children: React.ReactNode; className?: string }) {
+  const { setNodeRef, isOver } = useDroppable({ id: `colleague-section:${sectionId}` });
+  return <div ref={setNodeRef} data-colleague-section={sectionId} className={`${className}${isOver ? ' is-drop-over' : ''}`}>{children}</div>;
+}
+
+function ColleagueSectionDropHead({ sectionId, children, className = '' }: { sectionId: string; children: React.ReactNode; className?: string }) {
+  const { setNodeRef, isOver } = useDroppable({ id: `colleague-section-head:${sectionId}` });
+  return <div ref={setNodeRef} className={`${className}${isOver ? ' drop-target' : ''}`}>{children}</div>;
+}
+
+function ColleagueSortableRow({
+  itemId,
+  agent,
+  group,
+  agents,
+  active,
+  onClick,
+  onContextMenu,
+}: {
+  itemId: ColleagueItemRef;
+  agent?: Agent | null;
+  group?: ThreadSummary | null;
+  agents: Agent[];
+  active: boolean;
+  onClick: () => void;
+  onContextMenu: (event: React.MouseEvent<HTMLButtonElement>) => void;
+}) {
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: itemId });
+  const style: React.CSSProperties = {
+    transform: DndCSS.Transform.toString(transform),
+    transition: [
+      transition,
+      'height .3s cubic-bezier(.2, .8, .2, 1)',
+      'min-height .3s cubic-bezier(.2, .8, .2, 1)',
+      'max-height .3s cubic-bezier(.2, .8, .2, 1)',
+      'padding .3s cubic-bezier(.2, .8, .2, 1)',
+    ].filter(Boolean).join(', '),
+  };
+  if (agent) return <button
+    ref={setNodeRef}
+    type="button"
+    {...attributes}
+    {...listeners}
+    style={style}
+    data-colleague-item={itemId}
+    aria-label={`${agent.name} ${agentRoleLabel(agent)}`}
+    title={`${agent.name} · ${agentRoleLabel(agent)}`}
+    className={`${active ? 'rail-agent-row active' : 'rail-agent-row'}${isDragging ? ' is-dragging' : ''}`}
+    onClick={onClick}
+    onContextMenu={onContextMenu}
+  ><AgentAvatar agent={agent} size="sm" /><span className="rail-agent-main"><span className="rail-agent-heading"><strong>{agent.name}</strong><em>{agentRoleLabel(agent)}</em></span><small>{agent.homePreview || '还没有消息'}</small></span>{agent.homeUpdatedAt && <time dateTime={agent.homeUpdatedAt}>{formatColleagueTime(agent.homeUpdatedAt)}</time>}{agent.homeUnreadCount ? <i className="colleague-unread-dot" aria-label={`${agent.homeUnreadCount} 条未读`} /> : null}</button>;
+  if (!group) return null;
+  return <button
+    ref={setNodeRef}
+    type="button"
+    {...attributes}
+    {...listeners}
+    style={style}
+    data-colleague-item={itemId}
+    className={`${active ? 'rail-agent-row colleague-group-row active' : 'rail-agent-row colleague-group-row'}${isDragging ? ' is-dragging' : ''}`}
+    aria-label={`群组 ${group.title}`}
+    title={group.title}
+    onClick={onClick}
+    onContextMenu={onContextMenu}
+  ><ColleagueGroupAvatar group={group} agents={agents} /><span className="rail-agent-main"><strong>{group.title}</strong><small>{group.preview || '还没有消息'}</small></span>{group.updatedAt && <time dateTime={group.updatedAt}>{formatColleagueTime(group.updatedAt)}</time>}</button>;
+}
+
+function ColleagueDragOverlayRow({ agent, group, agents }: { agent?: Agent | null; group?: ThreadSummary | null; agents: Agent[] }) {
+  if (agent) return <div className="rail-agent-row colleague-drag-overlay"><AgentAvatar agent={agent} size="sm" /><span className="rail-agent-main"><span className="rail-agent-heading"><strong>{agent.name}</strong><em>{agentRoleLabel(agent)}</em></span><small>{agent.homePreview || '还没有消息'}</small></span></div>;
+  if (!group) return null;
+  return <div className="rail-agent-row colleague-drag-overlay"><ColleagueGroupAvatar group={group} agents={agents} /><span className="rail-agent-main"><strong>{group.title}</strong><small>{group.preview || '还没有消息'}</small></span></div>;
+}
+
+function agentRoleLabel(agent: Agent) {
+  return String(agent.role || 'Agent').split(/[\/|·]/, 1)[0].trim() || 'Agent';
+}
+
 function RailScrollingTitle({ title, className = '' }: { title: string; className?: string }) {
   const titleRef = useRef<HTMLElement>(null);
 
@@ -16954,6 +18215,22 @@ function MessageAvatar({ message, agents, userProfile }: { message: ChatEvent; a
   return <span className="agent-avatar" style={{ background: agentColor(agents, message.agentId) }}>{message.agentName.slice(0, 1)}</span>;
 }
 
+function ColleagueGroupMessageIdentity({ message, agents, userProfile, visible }: { message: ChatEvent; agents: Agent[]; userProfile: UserProfile; visible: boolean }) {
+  if (!visible) return <span className="colleague-message-avatar-slot is-placeholder" aria-hidden="true" />;
+  if (message.agentId === 'user') {
+    const nickname = String(userProfile.nickname || '').trim() || '你';
+    const avatarUrl = String(userProfile.avatarUrl || '').trim();
+    return <span className="colleague-message-avatar-slot" title={nickname} aria-label={nickname}>
+      <span className="user-message-avatar">{avatarUrl ? <img src={avatarUrl} alt="" /> : nickname.slice(0, 1).toUpperCase()}</span>
+    </span>;
+  }
+  const agent = agents.find((item) => item.id === message.agentId);
+  const label = agent ? `${agent.name}，${agentRoleLabel(agent)}` : message.agentName || 'Agent';
+  return <span className="colleague-message-avatar-slot" title={label} aria-label={label}>
+    <MessageAvatar message={message} agents={agents} />
+  </span>;
+}
+
 function AgentMessageAvatar({ message, agent }: { message: ChatEvent; agent: Agent }) {
   if (message.agentAvatarUrl) return <span className="agent-avatar"><img src={message.agentAvatarUrl} alt="" /></span>;
   return <AgentAvatar agent={agent} />;
@@ -17137,15 +18414,73 @@ function MentionTextarea({ value, onChange, onSend, sendKey, agents, selectedAge
   const [slashActive, setSlashActive] = useState(false);
   const options = buildMentionOptions(agents, selectedAgentIds, mentionQuery).slice(0, 8);
 
-  useEffect(() => {
+  const measureTextareaHeight = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
-    el.style.height = 'auto';
-    const maxHeight = Number.parseFloat(getComputedStyle(el).maxHeight);
-    const nextHeight = Number.isFinite(maxHeight) ? Math.min(el.scrollHeight, maxHeight) : el.scrollHeight;
+    const styles = getComputedStyle(el);
+    const lineHeight = Number.parseFloat(styles.lineHeight) || 24;
+    const minHeight = Number.parseFloat(styles.minHeight) || lineHeight;
+    const maxLines = Number.parseFloat(styles.getPropertyValue('--composer-textarea-max-lines')) || 6;
+    const maxHeight = Math.max(minHeight, lineHeight * maxLines);
+    const measurement = el.cloneNode() as HTMLTextAreaElement;
+    measurement.value = el.value;
+    measurement.tabIndex = -1;
+    measurement.setAttribute('aria-hidden', 'true');
+    Object.assign(measurement.style, {
+      height: '0px',
+      minHeight: '0px',
+      maxHeight: 'none',
+      overflow: 'hidden',
+      pointerEvents: 'none',
+      position: 'absolute',
+      top: '0px',
+      left: '-9999px',
+      visibility: 'hidden',
+      width: `${el.clientWidth}px`,
+    });
+    el.parentElement?.appendChild(measurement);
+    const contentHeight = measurement.scrollHeight;
+    measurement.remove();
+    const nextHeight = Math.max(minHeight, Math.min(contentHeight, maxHeight));
     el.style.height = `${nextHeight}px`;
-    el.style.overflowY = el.scrollHeight > nextHeight + 1 ? 'auto' : 'hidden';
-  }, [value]);
+    el.style.overflowY = contentHeight > nextHeight + 1 ? 'auto' : 'hidden';
+  }, []);
+
+  useLayoutEffect(() => {
+    measureTextareaHeight();
+  }, [measureTextareaHeight, value]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    const container = el?.parentElement?.parentElement;
+    if (!el || !container) return;
+
+    let frame = 0;
+    let cancelled = false;
+    let measuredWidth = container.clientWidth;
+    const scheduleMeasure = () => {
+      if (frame) cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        if (!cancelled) measureTextareaHeight();
+      });
+    };
+    const observer = new ResizeObserver(([entry]) => {
+      if (!entry || Math.abs(entry.contentRect.width - measuredWidth) < 0.5) return;
+      measuredWidth = entry.contentRect.width;
+      scheduleMeasure();
+    });
+    observer.observe(container);
+    window.addEventListener('resize', scheduleMeasure);
+    void document.fonts?.ready.then(() => { if (!cancelled) scheduleMeasure(); });
+
+    return () => {
+      cancelled = true;
+      if (frame) cancelAnimationFrame(frame);
+      observer.disconnect();
+      window.removeEventListener('resize', scheduleMeasure);
+    };
+  }, [measureTextareaHeight]);
 
   useEffect(() => {
     function onMouseDown(event: MouseEvent) {
@@ -17268,10 +18603,11 @@ function MentionTextarea({ value, onChange, onSend, sendKey, agents, selectedAge
   }
 
   return (
-    <div className="mention-textarea-wrap">
+    <div className="mention-textarea-wrap" style={{ display: 'block' }}>
       <textarea
         ref={textareaRef}
         value={value}
+        onInput={() => requestAnimationFrame(measureTextareaHeight)}
         onChange={(event) => {
           const nextValue = event.target.value;
           if (applyCollaborationCommand(nextValue)) return;
@@ -17353,7 +18689,7 @@ function AgentSessionModelModal({ agent, models, value, onClose, onSave, onOpenM
   );
 }
 
-function RailContextMenu({ target, canShowInFinder, onClose, onToggleWorkspacePinned, onRenameWorkspace, onArchiveWorkspace, onDeleteWorkspace, onShowInFinder, onCopyText, onEditSpace, onToggleThreadPinned, onRenameThread, onArchiveThread, onDeleteThread }: {
+function RailContextMenu({ target, canShowInFinder, onClose, onToggleWorkspacePinned, onRenameWorkspace, onArchiveWorkspace, onDeleteWorkspace, onShowInFinder, onCopyText, onEditSpace, onToggleThreadPinned, onRenameThread, onArchiveThread, onDeleteThread, onEditAgent, onEditGroup, onRemoveAgentFromSidebar, colleagueSections, onMoveColleagueItem, onCreateSection }: {
   target: RailContextMenuTarget;
   canShowInFinder: boolean;
   onClose: () => void;
@@ -17368,11 +18704,18 @@ function RailContextMenu({ target, canShowInFinder, onClose, onToggleWorkspacePi
   onRenameThread: (thread: ThreadSummary) => Promise<void>;
   onArchiveThread: (thread: ThreadSummary) => void;
   onDeleteThread: (thread: ThreadSummary) => void;
+  onEditAgent: (agent: Agent) => void;
+  onEditGroup: (thread: ThreadSummary) => void;
+  onRemoveAgentFromSidebar: (agent: Agent) => void;
+  colleagueSections: ColleagueSection[];
+  onMoveColleagueItem: (itemId: ColleagueItemRef, sectionId: string) => void;
+  onCreateSection: (itemId: ColleagueItemRef) => void;
 }) {
   const isWorkspace = target.kind === 'workspace';
   const workspace = isWorkspace ? target.workspace : null;
   const thread = target.kind === 'thread' ? target.thread : null;
   const space = target.kind === 'space' ? target.space : null;
+  const agent = target.kind === 'agent' ? target.agent : null;
   const rootPath = workspace?.rootPath || thread?.workspaceRootPath || '';
   const anchorStyle = {
     left: Math.max(8, Math.min(target.x, window.innerWidth - 8)),
@@ -17408,6 +18751,15 @@ function RailContextMenu({ target, canShowInFinder, onClose, onToggleWorkspacePi
           </>
         ) : thread ? (
           <>
+            {thread.threadKind === 'colleague-group' && <AppMenuSub>
+              <AppMenuSubTrigger><FolderOpen /><span>移动到</span></AppMenuSubTrigger>
+              <AppMenuSubContent>
+                {colleagueSections.map((section) => <AppMenuItem key={section.id} onSelect={() => void run(() => onMoveColleagueItem(`thread:${thread.id}`, section.id))}><span className="rail-menu-indent">{section.id === 'unassigned' ? '会话' : section.name}</span></AppMenuItem>)}
+                <AppMenuSeparator />
+                <AppMenuItem onSelect={() => void run(() => onCreateSection(`thread:${thread.id}`))}><FolderOpen /><span>新建 Section</span></AppMenuItem>
+              </AppMenuSubContent>
+            </AppMenuSub>}
+            {thread.threadKind === 'colleague-group' && <AppMenuItem onSelect={() => void run(() => onEditGroup(thread))}><Pencil /><span>编辑群组</span></AppMenuItem>}
             <AppMenuItem onSelect={() => void run(() => onToggleThreadPinned(thread))}><Pin /><span>{thread.pinnedAt ? '取消置顶对话' : '置顶对话'}</span></AppMenuItem>
             <AppMenuItem onSelect={() => void run(() => onRenameThread(thread))}><Pencil /><span>重命名对话</span></AppMenuItem>
             <AppMenuItem onSelect={() => void run(() => onArchiveThread(thread))}><Archive /><span>归档对话</span></AppMenuItem>
@@ -17417,6 +18769,23 @@ function RailContextMenu({ target, canShowInFinder, onClose, onToggleWorkspacePi
             <AppMenuItem onSelect={() => void run(() => onCopyText(thread.id))}><Copy /><span>复制会话 ID</span></AppMenuItem>
             <AppMenuSeparator />
             <AppMenuItem variant="destructive" onSelect={() => void run(() => onDeleteThread(thread))}><Trash2 /><span>删除对话</span></AppMenuItem>
+          </>
+        ) : agent ? (
+          <>
+            <AppMenuSub>
+              <AppMenuSubTrigger><FolderOpen /><span>移动到</span></AppMenuSubTrigger>
+              <AppMenuSubContent>
+                {colleagueSections.map((section) => <AppMenuItem key={section.id} onSelect={() => void run(() => onMoveColleagueItem(`agent:${agent.id}`, section.id))}><span className="rail-menu-indent">{section.id === 'unassigned' ? '会话' : section.name}</span></AppMenuItem>)}
+                <AppMenuSeparator />
+                <AppMenuItem onSelect={() => void run(() => onCreateSection(`agent:${agent.id}`))}><FolderOpen /><span>新建 Section</span></AppMenuItem>
+              </AppMenuSubContent>
+            </AppMenuSub>
+            <AppMenuSeparator />
+            <AppMenuItem onSelect={() => void run(() => onEditAgent(agent))}><Pencil /><span>编辑 Agent</span></AppMenuItem>
+            <AppMenuItem onSelect={() => void run(() => onCopyText(agent.id))}><Copy /><span>复制 Agent ID</span></AppMenuItem>
+            <AppMenuSeparator />
+            <AppMenuItem onSelect={() => void run(() => onCopyText(agent.name))}><Copy /><span>复制 Agent 名称</span></AppMenuItem>
+            <AppMenuItem onSelect={() => void run(() => onRemoveAgentFromSidebar(agent))}><Minus /><span>从侧栏移除</span></AppMenuItem>
           </>
         ) : null}
       </AppMenuContent>
@@ -17591,6 +18960,186 @@ function useStreamRevealFrame(rawContent: string, enabled: boolean, reduceMotion
 
 function MarkdownMessage({ content, streaming, streamReveal, threadId, workspaceId }: { content: string; streaming?: boolean; streamReveal?: StreamRevealFrame; threadId?: string | null; workspaceId?: string | null }) {
   return <RichMarkdown content={trimMessageStart(content)} streaming={streaming} streamReveal={streamReveal} threadId={threadId} workspaceId={workspaceId} />;
+}
+
+const colleagueRevealedMessageIds = new Set<string>();
+
+function isHiddenColleagueExchangeEvent(message: ChatEvent) {
+  return ['exchange_started', 'exchange_received'].includes(String(message.messageKind || ''))
+    || (message.messageKind === 'exchange_result' && message.agentId === 'system');
+}
+
+function colleagueMessageBlockKey(messageId: string, blockIndex: number) {
+  return `${messageId}:${blockIndex}`;
+}
+
+function buildColleagueMessageBubblePositions(messages: ChatEvent[]) {
+  const items: Array<{ key: string; senderId: string; connectable: boolean }> = [];
+  messages.forEach((message) => {
+    if (isHiddenColleagueExchangeEvent(message)) return;
+    const specialContent = ['collaboration_suggestion', 'plan'].includes(String(message.contentType || ''));
+    const specialMessage = ['exchange_started', 'exchange_received', 'exchange_result'].includes(String(message.messageKind || ''));
+    recoverColleagueDisplayBlocks(message).forEach((block, blockIndex) => {
+      items.push({
+        key: colleagueMessageBlockKey(message.id, blockIndex),
+        senderId: message.agentId,
+        connectable: message.agentId !== 'system' && !specialContent && !specialMessage && block.kind === 'text',
+      });
+    });
+  });
+  return buildColleagueBubblePositions(items);
+}
+
+function buildColleagueMessageGroupPositions(messages: ChatEvent[]) {
+  return buildColleagueBubblePositions(messages.map((message) => ({
+    key: message.id,
+    senderId: message.agentId,
+    connectable: isColleagueMessageIdentityConnectable(message),
+  })));
+}
+
+function isColleagueMessageIdentityConnectable(message: ChatEvent) {
+  if (message.agentId === 'system') return false;
+  if (['collaboration_suggestion', 'plan'].includes(String(message.contentType || ''))) return false;
+  if (['exchange_started', 'exchange_received', 'exchange_result'].includes(String(message.messageKind || ''))) return false;
+  return recoverColleagueDisplayBlocks(message).every((block) => block.kind === 'text');
+}
+
+function recoverColleagueDisplayBlocks(message: ChatEvent): ColleagueDisplayBlock[] {
+  const targetLabel = (content: string) => content.match(/(?:联系|转交给?|找到|等待)\s*([\p{L}\p{N}_-]{2,30})/u)?.[1] || '对方';
+  const sanitize = (blocks: ColleagueDisplayBlock[]) => blocks.map((block) => {
+    const content = String(block.content || '').trim();
+    if (/没有可用的会话|没有可用的 Agent home 会话|系统这边转接没成功|转交没有成功/.test(content)) {
+      return { ...block, content: `${targetLabel(content)} 当前没有可用会话，消息尚未送达。` };
+    }
+    if (/等他恢复在线|通道恢复|稍后提醒我再试一次|重试/.test(content) && /联系|明天上午|消息/.test(content)) {
+      return { ...block, content: '恢复在线后，我会把这个问题转过去。' };
+    }
+    return block;
+  });
+  const blocks = Array.isArray(message.displayBlocks) && message.displayBlocks.length
+    ? message.displayBlocks
+    : [{ id: `${message.id}:legacy`, kind: 'text' as const, role: 'detail', content: trimMessageStart(message.content) }];
+  if (blocks.length !== 1) return sanitize(blocks);
+  const content = String(blocks[0]?.content || '');
+  const start = content.search(/\{\s*["']version["']\s*:/);
+  const end = content.lastIndexOf('}');
+  if (start < 0 || end <= start) return sanitize(blocks);
+  try {
+    const envelope = JSON.parse(content.slice(start, end + 1));
+    if (!Array.isArray(envelope?.blocks)) return sanitize(blocks);
+    const recovered = envelope.blocks.filter((block: unknown): block is ColleagueDisplayBlock => Boolean(
+      block && typeof block === 'object' && typeof (block as ColleagueDisplayBlock).content === 'string',
+    ));
+    return sanitize(recovered.length ? recovered : blocks);
+  } catch {
+    return sanitize(blocks);
+  }
+}
+
+function ColleagueMessageSegment({ block, position, plain, threadId, workspaceId }: {
+  block: ColleagueDisplayBlock;
+  position: ColleagueBubblePosition;
+  plain?: boolean;
+  threadId?: string | null;
+  workspaceId?: string | null;
+}) {
+  const content = String(block.content || '');
+  const compactCandidate = isColleagueTextBubble(block.kind, content);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const [singleLine, setSingleLine] = useState(false);
+
+  useLayoutEffect(() => {
+    const root = contentRef.current;
+    if (!root || !compactCandidate) {
+      setSingleLine(false);
+      return undefined;
+    }
+    const measure = () => {
+      const lineTops: number[] = [];
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let textNode = walker.nextNode();
+      while (textNode) {
+        if (textNode.textContent?.trim()) {
+          const range = document.createRange();
+          range.selectNodeContents(textNode);
+          Array.from(range.getClientRects()).forEach((rect) => {
+            if (rect.width < 0.5 || rect.height < 0.5) return;
+            if (!lineTops.some((top) => Math.abs(top - rect.top) < 1.5)) lineTops.push(rect.top);
+          });
+        }
+        textNode = walker.nextNode();
+      }
+      setSingleLine(lineTops.length === 1);
+    };
+    const observer = new ResizeObserver(measure);
+    let cancelled = false;
+    observer.observe(root);
+    if (root.parentElement) observer.observe(root.parentElement);
+    measure();
+    void document.fonts?.ready.then(() => { if (!cancelled) measure(); });
+    return () => {
+      cancelled = true;
+      observer.disconnect();
+    };
+  }, [compactCandidate, content]);
+
+  return <div className={`colleague-message-segment position-${position}${singleLine ? ' compact' : ''}${block.kind !== 'text' ? ` kind-${block.kind}` : ''}`}>
+    <div className="colleague-message-segment-content" ref={contentRef}>
+      {block.kind === 'exchange'
+        ? <span className="colleague-exchange-inline">{content}</span>
+        : plain
+          ? <p className="message-text">{content}</p>
+          : <MarkdownMessage content={content} threadId={threadId} workspaceId={workspaceId} />}
+    </div>
+  </div>;
+}
+
+function ColleagueMessageContent({ message, positions, plain, threadId, workspaceId, reduceMotion }: {
+  message: ChatEvent;
+  positions: ColleagueBubblePosition[];
+  plain?: boolean;
+  threadId?: string | null;
+  workspaceId?: string | null;
+  reduceMotion?: boolean;
+}) {
+  const persistedBlocks = recoverColleagueDisplayBlocks(message);
+  const isFresh = Boolean(message.createdAt && Date.now() - Date.parse(message.createdAt) < 20_000);
+  const shouldAnimate = persistedBlocks.length > 1 && isFresh && !colleagueRevealedMessageIds.has(message.id) && !reduceMotion;
+  const [visibleCount, setVisibleCount] = useState(() => shouldAnimate ? 1 : persistedBlocks.length);
+
+  useEffect(() => {
+    if (!shouldAnimate) {
+      colleagueRevealedMessageIds.add(message.id);
+      setVisibleCount(persistedBlocks.length);
+      return undefined;
+    }
+    let index = 1;
+    const timer = window.setInterval(() => {
+      index += 1;
+      setVisibleCount(Math.min(index, persistedBlocks.length));
+      if (index >= persistedBlocks.length) {
+        window.clearInterval(timer);
+        colleagueRevealedMessageIds.add(message.id);
+      }
+    }, 420);
+    return () => window.clearInterval(timer);
+  }, [message.id, persistedBlocks.length, shouldAnimate]);
+
+  const blocks = persistedBlocks.slice(0, visibleCount);
+  return <div className="colleague-message-segments" data-block-count={persistedBlocks.length}>
+    {blocks.map((block, index) => {
+      const content = String(block.content || '');
+      return <ColleagueMessageSegment
+        block={block}
+        position={positions[index] || 'single'}
+        plain={plain}
+        threadId={threadId}
+        workspaceId={workspaceId}
+        key={block.id || `${index}:${content.slice(0, 24)}`}
+      />;
+    })}
+  </div>;
 }
 
 function useReplyPresenceHandoff(hasVisibleDraft: boolean, reduceMotion: boolean) {
@@ -17912,9 +19461,9 @@ function ChatRunStatus({
     ? <RunTranscriptContent content={visibleDraft} groups={activityGroups} streaming={streamingDraft} streamReveal={reduceMotion ? undefined : revealFrame} runFinished={false} showAwaiting={presentationPhase === 'activity'} threadId={threadId} workspaceId={workspaceId} />
     : null;
   const presence = showPresence || exitingInitialPresence ? (
-    <div className={`processing-presence ${hasVisibleDraft || activityGroups.length ? 'after-activity' : ''} ${exitingInitialPresence ? 'is-exiting' : ''}`} data-testid="run-presence" aria-live="polite" aria-atomic="true">
-      <LoaderCircle className="processing-presence-spinner" size={13} aria-hidden="true" />
-      <span className="processing-presence-message" key={processingText}>{processingText}</span>
+    <div className={`processing-presence ${hasVisibleDraft || activityGroups.length ? 'after-activity' : ''} ${exitingInitialPresence ? 'is-exiting' : ''}`} data-testid="run-presence">
+      <LoaderCircle className="processing-presence-spinner" size={15} aria-hidden="true" />
+      <AnimatedTextTransition text={processingText} className="processing-presence-message" animateInitial />
       {elapsed >= 1 && <time>{formatRunElapsed(elapsed)}</time>}
     </div>
   ) : null;
@@ -18139,55 +19688,161 @@ function MessageActions({ message, copied, feedbackBusy, branching, error, onCop
   );
 }
 
-function AgentEditorModal({ title, models, agent, onClose, onSave }: { title: string; models: ModelProfile[]; agent: Agent | null; onClose: () => void; onSave: (payload: Partial<Agent>) => Promise<void> }) {
-  const emptyAgent: Agent = { id: '', name: '', role: '', model: '', color: '#0f766e', soul: '', scope: '', runtimePolicy: { defaultRuntimeId: 'pi', defaultHarnessId: 'native', allowedRuntimeIds: ['pi'], permissionProfileId: 'default' } };
+function ColleagueGroupEditor({ group, agents, onClose, onSave }: { group: ThreadSummary; agents: Agent[]; onClose: () => void; onSave: (payload: { title: string; groupDescription: string; avatarData?: string; avatarMimeType?: string }) => Promise<void> }) {
+  const [title, setTitle] = useState(group.title);
+  const [description, setDescription] = useState(group.groupDescription || '');
+  const [avatarData, setAvatarData] = useState('');
+  const [avatarMimeType, setAvatarMimeType] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const dirty = title.trim() !== group.title || description !== (group.groupDescription || '') || Boolean(avatarData);
+  async function chooseAvatar(file?: File) {
+    if (!file) return;
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 5 * 1024 * 1024) { setError('群组头像只支持不超过 5MB 的 PNG、JPG 或 WebP。'); return; }
+    const reader = new FileReader();
+    reader.onload = () => { setAvatarData(String(reader.result || '')); setAvatarMimeType(file.type); setError(''); };
+    reader.readAsDataURL(file);
+  }
+  async function save() { if (!title.trim() || saving) return; setSaving(true); setError(''); try { await onSave({ title: title.trim().slice(0, 60), groupDescription: description.slice(0, 500), ...(avatarData ? { avatarData, avatarMimeType } : {}) }); } catch (saveError) { setError(saveError instanceof Error ? saveError.message : '群组保存失败。'); } finally { setSaving(false); } }
+  const members = group.participantAgentIds.map((id) => agents.find((agent) => agent.id === id)).filter(Boolean) as Agent[];
+  return <div className="agent-editor-rail-shell"><div className="agent-editor agent-editor-rail" role="dialog" aria-modal="false" aria-labelledby="group-editor-title"><div className="modal-head agent-settings-head"><div><h2 id="group-editor-title">群组设置</h2></div><button className="icon-btn" onClick={onClose} aria-label="关闭"><X size={14} /></button></div><div className="agent-editor-body group-editor-body"><button type="button" className="group-editor-avatar" onClick={() => inputRef.current?.click()} aria-label="更换群组头像">{avatarData ? <img src={avatarData} alt="" /> : group.groupAvatarUrl ? <img src={group.groupAvatarUrl} alt="" /> : <ColleagueGroupAvatar group={group} agents={agents} />}<input ref={inputRef} type="file" accept="image/png,image/jpeg,image/webp" onChange={(event) => void chooseAvatar(event.target.files?.[0])} /></button><label className="group-editor-field"><span>名称</span><input value={title} onChange={(event) => setTitle(event.target.value)} /></label><label className="group-editor-field"><span>描述</span><textarea value={description} onChange={(event) => setDescription(event.target.value)} rows={5} placeholder="这个群组用于什么？" /></label><section className="group-editor-members"><span>成员</span>{members.map((agent) => <div key={agent.id}><AgentAvatar agent={agent} size="sm" /><span>{agent.name}</span><small>{agentRoleLabel(agent)}</small></div>)}</section>{error && <div className="form-error" role="alert">{error}</div>}</div><div className="agent-editor-footer"><button className="send-btn full" disabled={saving || !dirty || !title.trim()} onClick={() => void save()}>{saving ? '保存中...' : '保存群组'}</button></div></div></div>;
+}
+
+function AgentEditorModal({ title, models, agent, variant = 'modal', onClose, onSave }: { title: string; models: ModelProfile[]; agent: Agent | null; variant?: 'modal' | 'rail'; onClose: () => void; onSave: (payload: Partial<Agent>) => Promise<void> }) {
+  const emptyAgent: Agent = { id: '', name: '', role: '', model: '', color: '#0f766e', soul: '', scope: '', notifications: true, runtimePolicy: { defaultRuntimeId: 'pi', defaultHarnessId: 'native', allowedRuntimeIds: ['pi'], permissionProfileId: 'default' } };
   const [draft, setDraft] = useState<Agent>(agent || emptyAgent);
   const [saving, setSaving] = useState(false);
+  const [discardOpen, setDiscardOpen] = useState(false);
+  const [error, setError] = useState('');
+  const dirty = agentEditorHasUnsavedChanges(draft, agent || emptyAgent);
   useEffect(() => {
     setDraft(agent || emptyAgent);
+    setDiscardOpen(false);
+    setError('');
   }, [agent?.id]);
+  function requestClose() {
+    if (saving) return;
+    if (dirty) setDiscardOpen(true);
+    else onClose();
+  }
   async function save() {
     if (saving) return;
     setSaving(true);
+    setError('');
     try {
       await onSave(draft);
+    } catch (saveError) {
+      setError(saveError instanceof Error ? saveError.message : 'Agent 保存失败。');
     } finally {
       setSaving(false);
     }
   }
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal agent-editor" role="dialog" aria-modal="true" aria-labelledby="agent-editor-title" onClick={(event) => event.stopPropagation()}>
-        <div className="modal-head"><div><h2 id="agent-editor-title">{title}</h2><p>编辑 Agent 的人格、模型、职责和默认 Harness。</p></div><button className="icon-btn" onClick={onClose} aria-label="关闭"><X size={18} /></button></div>
+    <div className={variant === 'rail' ? 'agent-editor-rail-shell' : 'modal-backdrop'} onClick={(event) => { if (variant !== 'rail' && event.target === event.currentTarget) requestClose(); }}>
+      <div className={variant === 'rail' ? 'agent-editor agent-editor-rail' : 'modal agent-editor'} role="dialog" aria-modal={variant !== 'rail'} aria-labelledby="agent-editor-title" onClick={(event) => event.stopPropagation()} onKeyDown={(event) => { if (event.key === 'Escape') { event.preventDefault(); requestClose(); } }}>
+        <div className={variant === 'rail' ? 'modal-head agent-settings-head' : 'modal-head'}><div><h2 id="agent-editor-title">{variant === 'rail' ? (agent ? '设置' : '创建 Agent') : title}</h2>{variant !== 'rail' && <p>编辑 Agent 的人格、模型、职责和运行内核。</p>}</div><button className="icon-btn" onClick={requestClose} aria-label="关闭"><X size={variant === 'rail' ? 14 : 18} /></button></div>
         <div className="agent-editor-body">
-          <AgentFields draft={draft} setDraft={setDraft} models={models} />
+          <AgentFields draft={draft} setDraft={setDraft} models={models} onError={setError} compact={variant === 'rail'} />
+          {error && <div className="form-error" role="alert">{error}</div>}
         </div>
-        <div className="agent-editor-footer"><button className="send-btn full" disabled={saving} onClick={() => void save()}>{saving ? '正在创建...' : '保存 Agent'}</button></div>
+        <div className="agent-editor-footer"><button className="send-btn full" disabled={saving || !dirty} onClick={() => void save()}>{saving ? '保存中...' : '保存 Agent'}</button></div>
       </div>
+      <AppAlertDialog open={discardOpen} onOpenChange={setDiscardOpen}>
+        <AppAlertDialogContent>
+          <AppAlertDialogTitle className="app-alert-title">放弃未保存的修改？</AppAlertDialogTitle>
+          <AppAlertDialogDescription className="app-alert-description">关闭后，本次 Agent Profile 修改将丢失。</AppAlertDialogDescription>
+          <div className="app-alert-actions">
+            <AppAlertDialogCancel className="cancel">继续编辑</AppAlertDialogCancel>
+            <AppAlertDialogAction className="danger" onClick={onClose}>放弃修改</AppAlertDialogAction>
+          </div>
+        </AppAlertDialogContent>
+      </AppAlertDialog>
     </div>
   );
 }
 
-function AgentFields({ draft, setDraft, models }: { draft: Agent; setDraft: (agent: Agent) => void; models: ModelProfile[] }) {
+function agentEditorHasUnsavedChanges(draft: Agent, original: Agent) {
+  const fields: Array<keyof Agent> = ['name', 'role', 'model', 'color', 'soul', 'scope', 'notifications', 'avatarData', 'avatarMimeType', 'runtimePolicy'];
+  return fields.some((field) => JSON.stringify(draft[field] ?? null) !== JSON.stringify(original[field] ?? null));
+}
+
+function AgentFields({ draft, setDraft, models, onError, compact = false }: { draft: Agent; setDraft: (agent: Agent) => void; models: ModelProfile[]; onError: (message: string) => void; compact?: boolean }) {
   const modelChoices = models.flatMap((model) => modelNamesForProvider(model).map((modelName) => ({ value: modelChoiceValue(model, modelName), label: `${model.name} · ${modelName}` })));
   const policy = draft.runtimePolicy || { defaultRuntimeId: 'pi', defaultHarnessId: 'native', allowedRuntimeIds: ['pi'], permissionProfileId: 'default' };
   const setRuntimePolicy = (next: AgentRuntimePolicy) => setDraft({ ...draft, runtimePolicy: next });
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  async function chooseAvatar(file?: File) {
+    if (!file) return;
+    onError('');
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      onError('头像只支持 PNG、JPG 或 WebP。');
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      onError('头像不能超过 5MB。');
+      return;
+    }
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      const dimensions = await new Promise<{ width: number; height: number }>((resolve, reject) => {
+        const image = new window.Image();
+        image.onload = () => resolve({ width: image.naturalWidth, height: image.naturalHeight });
+        image.onerror = () => reject(new Error('图片无法读取。'));
+        image.src = objectUrl;
+      });
+      if (!dimensions.width || !dimensions.height || dimensions.width > 8192 || dimensions.height > 8192 || dimensions.width * dimensions.height > 32_000_000) {
+        onError('头像尺寸过大，请使用不超过 8192px 且 3200 万像素的图片。');
+        return;
+      }
+      const reader = new FileReader();
+      const data = await new Promise<string>((resolve, reject) => {
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('头像读取失败。'));
+        reader.readAsDataURL(file);
+      });
+      setDraft({ ...draft, avatarData: data, avatarMimeType: file.type });
+    } catch (avatarError) {
+      onError(avatarError instanceof Error ? avatarError.message : '头像读取失败。');
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+      if (avatarInputRef.current) avatarInputRef.current.value = '';
+    }
+  }
   return (
     <div className="agent-fields">
+      <div className="agent-avatar-field"><button type="button" className="agent-avatar-preview" style={draft.avatarData || draft.avatarUrl ? undefined : { background: draft.color || '#0f766e' }} onClick={() => avatarInputRef.current?.click()} aria-label="更换 Agent 头像">{draft.avatarData || draft.avatarUrl ? <img src={draft.avatarData || draft.avatarUrl} alt="" /> : (draft.name || 'A').slice(0, 1).toUpperCase()}</button><input ref={avatarInputRef} type="file" accept="image/png,image/jpeg,image/webp" onChange={(event) => void chooseAvatar(event.target.files?.[0])} /></div>
       <label>名称<input value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })} /></label>
-      <label>角色<input value={draft.role} onChange={(event) => setDraft({ ...draft, role: event.target.value })} /></label>
-      <label>模型<select value={resolveModelChoice(draft.model, models).value} onChange={(event) => setDraft({ ...draft, model: event.target.value })}><option value="">未配置模型</option>{modelChoices.map((choice) => <option key={choice.value} value={choice.value}>{choice.label}</option>)}</select></label>
-      <section className="agent-runtime-section" aria-labelledby="agent-runtime-title">
-        <div className="agent-runtime-section-head">
-          <div><strong id="agent-runtime-title">默认 Harness</strong><span>只影响之后创建的会话。已有会话继续使用原来的 Harness。</span></div>
-        </div>
-        <HarnessChoiceGrid value={(policy.defaultHarnessId || (policy.defaultRuntimeId === 'pi' ? 'native' : policy.defaultRuntimeId)) as HarnessId} onChange={(defaultHarnessId) => {
+      <label>职位<input value={draft.role} onChange={(event) => setDraft({ ...draft, role: event.target.value })} /></label>
+      <div className="agent-notification-field"><SettingsSwitch checked={draft.notifications !== false} ariaLabel="Agent 完成任务或需要输入时通知我" onChange={(checked) => setDraft({ ...draft, notifications: checked })} /><span>Agent 完成任务或需要输入时通知我</span></div>
+      {compact ? (
+        <section className="agent-advanced-settings" aria-labelledby="agent-advanced-settings-title">
+          <div className="agent-advanced-settings-heading" id="agent-advanced-settings-title">高级设置</div>
+          <div className="agent-advanced-settings-body">
+            <label>模型<select value={resolveModelChoice(draft.model, models).value} onChange={(event) => setDraft({ ...draft, model: event.target.value })}><option value="">未配置模型</option>{modelChoices.map((choice) => <option key={choice.value} value={choice.value}>{choice.label}</option>)}</select></label>
+            <section className="agent-runtime-section" aria-labelledby="agent-runtime-title">
+              <div className="agent-runtime-section-head"><div><strong id="agent-runtime-title">运行内核</strong><span>只影响之后创建的会话。已有会话继续使用原来的运行内核。</span></div></div>
+              <HarnessChoiceGrid value={(policy.defaultHarnessId || (policy.defaultRuntimeId === 'pi' ? 'native' : policy.defaultRuntimeId)) as HarnessId} onChange={(defaultHarnessId) => {
+                const defaultRuntimeId = defaultHarnessId === 'native' ? 'pi' : defaultHarnessId;
+                setRuntimePolicy({ ...policy, defaultHarnessId, defaultRuntimeId, allowedRuntimeIds: [defaultRuntimeId] });
+              }} />
+            </section>
+            <label>Soul<textarea value={draft.soul} onChange={(event) => setDraft({ ...draft, soul: event.target.value })} /></label>
+            <label>职责范围<textarea value={draft.scope} onChange={(event) => setDraft({ ...draft, scope: event.target.value })} /></label>
+          </div>
+        </section>
+      ) : <>
+        <label>模型<select value={resolveModelChoice(draft.model, models).value} onChange={(event) => setDraft({ ...draft, model: event.target.value })}><option value="">未配置模型</option>{modelChoices.map((choice) => <option key={choice.value} value={choice.value}>{choice.label}</option>)}</select></label>
+        <section className="agent-runtime-section" aria-labelledby="agent-runtime-title">
+          <div className="agent-runtime-section-head"><div><strong id="agent-runtime-title">运行内核</strong><span>只影响之后创建的会话。已有会话继续使用原来的运行内核。</span></div></div>
+          <HarnessChoiceGrid value={(policy.defaultHarnessId || (policy.defaultRuntimeId === 'pi' ? 'native' : policy.defaultRuntimeId)) as HarnessId} onChange={(defaultHarnessId) => {
             const defaultRuntimeId = defaultHarnessId === 'native' ? 'pi' : defaultHarnessId;
             setRuntimePolicy({ ...policy, defaultHarnessId, defaultRuntimeId, allowedRuntimeIds: [defaultRuntimeId] });
           }} />
-      </section>
-      <label>Soul<textarea value={draft.soul} onChange={(event) => setDraft({ ...draft, soul: event.target.value })} /></label>
-      <label>职责范围<textarea value={draft.scope} onChange={(event) => setDraft({ ...draft, scope: event.target.value })} /></label>
+        </section>
+        <label>Soul<textarea value={draft.soul} onChange={(event) => setDraft({ ...draft, soul: event.target.value })} /></label>
+        <label>职责范围<textarea value={draft.scope} onChange={(event) => setDraft({ ...draft, scope: event.target.value })} /></label>
+      </>}
     </div>
   );
 }
@@ -18222,7 +19877,8 @@ function permissionIcon(mode: string) {
 
 function isVisibleChatMessage(message: ChatEvent) {
   const content = String(message.content || '');
-  if (message.agentId === 'system') return false;
+  if (message.visibility === 'agent_exchange') return false;
+  if (message.agentId === 'system' && !['exchange_started', 'exchange_received', 'exchange_result'].includes(String(message.messageKind || ''))) return false;
   if (message.contentType === 'workflow_final_delivery') return false;
   if (message.agentName === 'Hermes Bridge') return false;
   if (/Local Fallback|检测到 Hermes Studio|没有可用的模型 API Key|已回退到本地模拟/.test(`${message.role} ${content}`)) return false;
@@ -18962,10 +20618,26 @@ function formatUsd(value: number) {
   return `$${Number(value || 0).toFixed(value >= 10 ? 2 : 4)}`;
 }
 
+function formatUsageCost(value: number, currency: 'USD' | 'CNY' | undefined) {
+  return currency === 'CNY' ? `¥${Number(value || 0).toFixed(6)}` : formatUsd(Number(value || 0));
+}
+
 function formatTime(value: string) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
   return date.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+}
+
+function formatExchangeDate(value: string) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', weekday: 'short', hour: '2-digit', minute: '2-digit' });
+}
+
+function formatExchangeTime(value: string) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
 }
 
 function formatDuration(totalSeconds: number) {

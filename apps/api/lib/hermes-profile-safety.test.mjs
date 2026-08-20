@@ -9,6 +9,9 @@ import {
 
 test('Hermes Default is internal and hidden from user-visible profiles', () => {
   assert.equal(isSystemHermesProfile('default'), true);
+  assert.equal(isSystemHermesProfile('worker-terminal'), true);
+  assert.equal(isSystemHermesProfile('iris-recovery'), true);
+  assert.equal(isSystemHermesProfile('iris-terminal'), true);
   assert.equal(isSystemHermesProfile('iris', 'hermes-default'), true);
   assert.deepEqual(userVisibleHermesProfiles([{ name: 'default' }, { name: 'iris' }]), [{ name: 'iris' }]);
 });

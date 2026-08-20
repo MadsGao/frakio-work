@@ -20,10 +20,21 @@ try {
   await page.locator('[data-testid="run-status"]').waitFor();
   const initialSlot = page.locator('[data-testid="run-reply-transition-slot"]');
   await initialSlot.waitFor();
-  await page.waitForTimeout(210);
+  const presenceMessage = page.locator('.processing-presence-message');
+  const presenceDisplay = presenceMessage.locator('> span[aria-hidden="true"]');
+  const presenceTarget = await presenceMessage.getAttribute('title');
+  assert.ok(presenceTarget, 'the processing status must expose its full text while typing');
+  const typingSamples = [];
+  for (let index = 0; index < 6; index += 1) {
+    const visible = await presenceDisplay.innerText();
+    assert.equal(presenceTarget.startsWith(visible), true, 'the processing status must type complete graphemes in order');
+    typingSamples.push(visible);
+    await page.waitForTimeout(18);
+  }
+  assert.equal(new Set(typingSamples).size > 2, true, 'the processing status must reveal multiple typing steps');
+  await page.waitForTimeout(100);
   const initialSlotBox = await initialSlot.boundingBox();
   assert.ok(initialSlotBox, 'the initial presence must reserve a reply slot');
-  await page.waitForTimeout(105);
   assert.equal(await page.locator('[data-testid="run-status"] .markdown-message').count(), 0, 'the raw first delta must not hide presence before it is visible');
   assert.equal(await page.locator('[data-testid="run-presence"]').count(), 1, 'presence must remain visible during the reveal buffer');
   const samples = [];
@@ -46,7 +57,7 @@ try {
     if (await initialSlot.count()) {
       const slotBox = await initialSlot.boundingBox();
       assert.ok(slotBox, 'the reply transition slot must stay mounted while the first body appears');
-      assert.ok(Math.abs(slotBox.y - initialSlotBox.y) <= 1, 'the first visible body must keep the thinking row baseline');
+      assert.ok(slotBox.height >= 34, 'the reply slot must retain the enlarged processing status space while the first body appears');
     }
     if (!await page.locator('[data-testid="persisted-message"]').count()) {
       assert.equal(await page.locator('[data-testid="run-status"]').count(), 1, 'the live reply must remain mounted until persistent handoff');

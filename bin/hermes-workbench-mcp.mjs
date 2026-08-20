@@ -23,6 +23,16 @@ const apiCatalog = [
   { method: 'POST', path: '/api/threads/:id/plans/:planId/submit', description: 'Submit a structured Plan draft for user approval' },
   { method: 'GET', path: '/api/threads/:id/collaboration/plans/:rootTaskId', description: 'Read a Work execution plan and revision' },
   { method: 'POST', path: '/api/threads/:id/collaboration/plans', description: 'Publish a validated Work execution plan revision' },
+  { method: 'GET', path: '/api/company', description: 'Read the Frakio company snapshot' },
+  { method: 'GET', path: '/api/company/overview', description: 'Read the Frakio company operations overview' },
+  { method: 'POST', path: '/api/company/agents', description: 'Create one project Agent as Max when an existing capability is insufficient' },
+  { method: 'POST', path: '/api/company/projects/agent-proposals', description: 'Create an Iris or Max project card for user confirmation' },
+  { method: 'POST', path: '/api/company/recruitment/requests', description: 'Submit a company recruitment request as Max or the optional recruiting lead' },
+  { method: 'POST', path: '/api/company/employees/:id/experiences/draft', description: 'Submit an evidence-backed employee experience draft' },
+  { method: 'POST', path: '/api/company/employees/:id/experiences/:experienceId/verify', description: 'Verify an experience as project lead' },
+  { method: 'POST', path: '/api/company/employees/:id/experiences/:experienceId/arbitrate', description: 'Arbitrate a disputed experience as Max' },
+  { method: 'POST', path: '/api/company/employees/:id/experiences/:experienceId/publish', description: 'Publish a verified experience as Max or the project lead' },
+  { method: 'POST', path: '/api/company/discussions', description: 'Open a scoped company discussion' },
 ];
 
 const toolsBySet = {
@@ -50,8 +60,118 @@ const toolsBySet = {
     { name: 'hermes_workbench_protocol_get', description: 'Return the Frakio Workbench MCP protocol version and collaboration capabilities.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
     {
       name: 'frakio_agent_handoff',
-      description: 'Register an intentional Agent-to-Agent handoff for the current reply. Provide a concrete objective and reason. Frakio executes it only after this reply is saved. In Work mode it is routed through the existing scheduler and never creates an unplanned hidden task.',
-      inputSchema: { type: 'object', properties: { threadId: { type: 'string' }, targetAgentId: { type: 'string' }, objective: { type: 'string' }, reason: { type: 'string' }, sourceAgentId: { type: 'string' } }, required: ['threadId', 'targetAgentId', 'objective', 'reason'], additionalProperties: false },
+      description: 'Register an intentional Agent-to-Agent handoff for the current reply. Provide a concrete objective and reason. Do not discover or invent a workspace thread id: Frakio resolves the active Agent home run and executes the handoff only after this reply is saved. In Work mode it is routed through the existing scheduler and never creates an unplanned hidden task.',
+      inputSchema: { type: 'object', properties: { threadId: { type: 'string', description: 'Legacy hint only; omit it in Agent home mode.' }, targetAgentId: { type: 'string' }, objective: { type: 'string' }, reason: { type: 'string' }, sourceAgentId: { type: 'string' } }, required: ['targetAgentId', 'objective', 'reason'], additionalProperties: false },
+    },
+    {
+      name: 'hermes_workbench_agent_create',
+      description: 'Create one new project Agent as Max only when no existing Agent can perform the confirmed work. The new Agent is added to the project when projectId is supplied.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          name: { type: 'string' }, role: { type: 'string' }, scope: { type: 'string' }, soul: { type: 'string' }, notes: { type: 'string' },
+          model: { type: 'string' }, defaultRuntimeId: { type: 'string' }, defaultHarnessId: { type: 'string' }, projectId: { type: 'string' }, idempotencyKey: { type: 'string' },
+        },
+        required: ['name', 'role', 'idempotencyKey'], additionalProperties: false,
+      },
+    },
+    {
+      name: 'frakio_agent_notify_user',
+      description: 'Mark the current Agent exchange so this Agent may publish its own concise reply in its home thread. The internal exchange remains separate.',
+      inputSchema: { type: 'object', properties: { exchangeId: { type: 'string' }, threadId: { type: 'string' } }, required: ['exchangeId'], additionalProperties: false },
+    },
+    {
+      name: 'hermes_workbench_goal_draft_create',
+      description: 'Create a Frakio company Goal draft from the current chief-assistant Agent. This never confirms the Goal or launches a project.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          threadId: { type: 'string' }, title: { type: 'string' }, description: { type: 'string' }, desiredOutcome: { type: 'string' },
+          priority: { type: 'string', enum: ['low', 'normal', 'high', 'critical'] }, dueAt: { type: 'string' }, parentGoalId: { type: 'string' },
+          metrics: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, name: { type: 'string' }, current: { type: 'number' }, target: { type: 'number' }, unit: { type: 'string' }, weight: { type: 'number' } }, required: ['name', 'target'], additionalProperties: false } },
+          idempotencyKey: { type: 'string' },
+        },
+        required: ['threadId', 'title', 'idempotencyKey'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'hermes_workbench_goal_status_update',
+      description: 'Update a company goal as the CEO. User confirmation remains required for confirmation and cancellation.',
+      inputSchema: {
+        type: 'object', properties: {
+          goalId: { type: 'string' }, action: { type: 'string', enum: ['pause', 'resume', 'risk', 'clear-risk', 'achieve'] },
+          expectedRevision: { type: 'integer', minimum: 0 }, idempotencyKey: { type: 'string' }, note: { type: 'string' },
+        }, required: ['goalId', 'action', 'expectedRevision', 'idempotencyKey'], additionalProperties: false,
+      },
+    },
+    {
+      name: 'hermes_workbench_project_proposal_create',
+      description: 'Create a minimal project card as the bound Iris or Max role. Include only the title, task description, and desired outcome. Leave the lead unassigned so Max can assign an existing Agent after the user confirms the card.',
+      inputSchema: {
+        type: 'object', properties: {
+          title: { type: 'string' }, description: { type: 'string' }, desiredOutcome: { type: 'string' },
+          idempotencyKey: { type: 'string' },
+        }, required: ['title', 'idempotencyKey'], additionalProperties: false,
+      },
+    },
+    {
+      name: 'hermes_workbench_project_status_update',
+      description: 'Apply a permitted project status action as Max or the project lead. For lifecycle-v2 projects use lead-review, max-review, revise, or publish explicitly; review is retained only for legacy projects. Project confirmation remains user-only.',
+      inputSchema: {
+        type: 'object', properties: {
+          projectId: { type: 'string' }, action: { type: 'string', enum: ['submit', 'start', 'pause', 'resume', 'risk', 'clear-risk', 'review', 'lead-review', 'max-review', 'revise', 'publish', 'complete', 'archive', 'cancel'] },
+          expectedRevision: { type: 'integer', minimum: 0 }, idempotencyKey: { type: 'string' }, note: { type: 'string' },
+        }, required: ['projectId', 'action', 'expectedRevision', 'idempotencyKey'], additionalProperties: false,
+      },
+    },
+    {
+      name: 'hermes_workbench_employee_experience_submit',
+      description: 'Submit the current Agent employee project experience with traceable evidence for project-lead verification.',
+      inputSchema: { type: 'object', properties: { employeeId: { type: 'string' }, projectId: { type: 'string' }, taskId: { type: 'string' }, deliverableId: { type: 'string' }, title: { type: 'string' }, summary: { type: 'string' }, claimedOutcome: { type: 'string' }, evidence: { type: 'array', items: { type: 'object', properties: { type: { type: 'string' }, id: { type: 'string' }, note: { type: 'string' } }, additionalProperties: false } }, idempotencyKey: { type: 'string' } }, required: ['employeeId', 'projectId', 'title', 'summary', 'evidence', 'idempotencyKey'], additionalProperties: false },
+    },
+    {
+      name: 'hermes_workbench_employee_experience_verify',
+      description: 'Verify, dispute or reject an employee experience as the associated project lead.',
+      inputSchema: { type: 'object', properties: { employeeId: { type: 'string' }, experienceId: { type: 'string' }, decision: { type: 'string', enum: ['verify', 'dispute', 'reject'] }, note: { type: 'string' }, idempotencyKey: { type: 'string' } }, required: ['employeeId', 'experienceId', 'decision', 'idempotencyKey'], additionalProperties: false },
+    },
+    {
+      name: 'hermes_workbench_employee_experience_arbitrate',
+      description: 'Accept or reject a disputed employee experience as Max.',
+      inputSchema: { type: 'object', properties: { employeeId: { type: 'string' }, experienceId: { type: 'string' }, decision: { type: 'string', enum: ['accept', 'reject'] }, note: { type: 'string' }, idempotencyKey: { type: 'string' } }, required: ['employeeId', 'experienceId', 'decision', 'idempotencyKey'], additionalProperties: false },
+    },
+    {
+      name: 'hermes_workbench_employee_experience_publish',
+      description: 'Publish a verified employee experience into the growth CV and Frakio Memory as Max or the project lead.',
+      inputSchema: { type: 'object', properties: { employeeId: { type: 'string' }, experienceId: { type: 'string' }, idempotencyKey: { type: 'string' } }, required: ['employeeId', 'experienceId', 'idempotencyKey'], additionalProperties: false },
+    },
+    {
+      name: 'hermes_workbench_discussion_create',
+      description: 'Open a company, goal or project-scoped discussion as the current Agent.',
+      inputSchema: {
+        type: 'object', properties: {
+          title: { type: 'string' }, body: { type: 'string' }, summary: { type: 'string' }, scope: { type: 'string', enum: ['company', 'project', 'goal'] }, scopeId: { type: 'string' },
+          type: { type: 'string', enum: ['discussion', 'meeting', 'blocker', 'decision'] }, participantEmployeeIds: { type: 'array', items: { type: 'string' } }, idempotencyKey: { type: 'string' },
+        }, required: ['title', 'idempotencyKey'], additionalProperties: false,
+      },
+    },
+    {
+      name: 'hermes_workbench_discussion_post',
+      description: 'Post a message to an active company discussion as the current Agent.',
+      inputSchema: {
+        type: 'object', properties: { discussionId: { type: 'string' }, body: { type: 'string' }, parentId: { type: 'string' }, kind: { type: 'string', enum: ['comment', 'question', 'proposal', 'blocker', 'status'] }, idempotencyKey: { type: 'string' } },
+        required: ['discussionId', 'body', 'idempotencyKey'], additionalProperties: false,
+      },
+    },
+    {
+      name: 'hermes_workbench_discussion_escalate',
+      description: 'Escalate a discussion to its next decision authority.',
+      inputSchema: { type: 'object', properties: { discussionId: { type: 'string' }, reason: { type: 'string' }, idempotencyKey: { type: 'string' } }, required: ['discussionId', 'reason', 'idempotencyKey'], additionalProperties: false },
+    },
+    {
+      name: 'hermes_workbench_discussion_resolve',
+      description: 'Resolve a discussion as its current decision authority.',
+      inputSchema: { type: 'object', properties: { discussionId: { type: 'string' }, resolution: { type: 'string' }, idempotencyKey: { type: 'string' } }, required: ['discussionId', 'resolution', 'idempotencyKey'], additionalProperties: false },
     },
     { name: 'frakio_knowledge_status', description: 'Read governed status, configuration, activity and pending counts for a Frakio vault.', inputSchema: { type: 'object', properties: { vaultId: { type: 'string' } }, required: ['vaultId'], additionalProperties: false } },
     { name: 'frakio_knowledge_search', description: 'Search a Frakio vault with confidence and citation metadata.', inputSchema: { type: 'object', properties: { vaultId: { type: 'string' }, query: { type: 'string' }, limit: { type: 'number' } }, required: ['vaultId', 'query'], additionalProperties: false } },
@@ -133,6 +253,7 @@ const toolsBySet = {
           title: { type: 'string' },
           displayTitle: { type: 'string', description: 'Compact collaboration card title when the active plan is collaborative.' },
           summary: { type: 'string' },
+          projectLeadAgentId: { type: 'string', description: 'For a confirmed company project, explicitly choose the existing Agent who owns daily execution and first review. Use Max only for cross-domain, unclear-ownership, or company-level work.' },
           steps: {
             type: 'array',
             minItems: 1,
@@ -287,10 +408,62 @@ async function listThreads() {
 }
 
 async function callTool(name, args = {}) {
-  if (name === 'hermes_workbench_protocol_get') return { protocolVersion, toolset, capabilities: { collaborationPlans: true, planMode: true, structuredPlanQuestions: true, planRevision: true, steerQueue: true, structuredHandoffs: true } };
+  if (name === 'hermes_workbench_protocol_get') return { protocolVersion, toolset, capabilities: { collaborationPlans: true, planMode: true, structuredPlanQuestions: true, planRevision: true, steerQueue: true, structuredHandoffs: true, companyGoals: true } };
   if (name === 'frakio_agent_handoff') {
     const { threadId, ...body } = args;
-    return requestJson(`/api/threads/${encodeURIComponent(String(threadId || ''))}/handoffs`, { method: 'POST', body });
+    return requestJson('/api/agent-handoffs', { method: 'POST', body: { ...body, ...(threadId ? { threadId } : {}) } });
+  }
+  if (name === 'frakio_agent_notify_user') {
+    return requestJson(`/api/agent-exchanges/${encodeURIComponent(String(args.exchangeId || ''))}/notify`, { method: 'POST', body: { threadId: args.threadId || '' } });
+  }
+  if (name === 'hermes_workbench_goal_draft_create') {
+    const { threadId, ...body } = args;
+    return requestJson('/api/company/goals/agent-drafts', { method: 'POST', body: { ...body, sourceThreadId: threadId, sourceProfile: profile } });
+  }
+  if (name === 'hermes_workbench_goal_status_update') {
+    const { goalId, action, ...body } = args;
+    return requestJson(`/api/company/goals/${encodeURIComponent(String(goalId || ''))}/agent-actions/${encodeURIComponent(String(action || ''))}`, { method: 'POST', body: { ...body, sourceProfile: profile } });
+  }
+  if (name === 'hermes_workbench_project_proposal_create') {
+    return requestJson('/api/company/projects/agent-proposals', { method: 'POST', body: { ...args, sourceProfile: profile } });
+  }
+  if (name === 'hermes_workbench_agent_create') {
+    return requestJson('/api/company/agents', { method: 'POST', body: { ...args, sourceProfile: profile } });
+  }
+  if (name === 'hermes_workbench_project_status_update') {
+    const { projectId, action, ...body } = args;
+    return requestJson(`/api/company/projects/${encodeURIComponent(String(projectId || ''))}/agent-actions/${encodeURIComponent(String(action || ''))}`, { method: 'POST', body: { ...body, sourceProfile: profile } });
+  }
+  if (name === 'hermes_workbench_employee_experience_submit') {
+    const { employeeId, ...body } = args;
+    return requestJson(`/api/company/employees/${encodeURIComponent(String(employeeId || ''))}/experiences/draft`, { method: 'POST', body: { ...body, sourceProfile: profile } });
+  }
+  if (name === 'hermes_workbench_employee_experience_verify') {
+    const { employeeId, experienceId, ...body } = args;
+    return requestJson(`/api/company/employees/${encodeURIComponent(String(employeeId || ''))}/experiences/${encodeURIComponent(String(experienceId || ''))}/verify`, { method: 'POST', body: { ...body, sourceProfile: profile } });
+  }
+  if (name === 'hermes_workbench_employee_experience_arbitrate') {
+    const { employeeId, experienceId, ...body } = args;
+    return requestJson(`/api/company/employees/${encodeURIComponent(String(employeeId || ''))}/experiences/${encodeURIComponent(String(experienceId || ''))}/arbitrate`, { method: 'POST', body: { ...body, sourceProfile: profile } });
+  }
+  if (name === 'hermes_workbench_employee_experience_publish') {
+    const { employeeId, experienceId, ...body } = args;
+    return requestJson(`/api/company/employees/${encodeURIComponent(String(employeeId || ''))}/experiences/${encodeURIComponent(String(experienceId || ''))}/publish`, { method: 'POST', body: { ...body, sourceProfile: profile } });
+  }
+  if (name === 'hermes_workbench_discussion_create') {
+    return requestJson('/api/company/discussions', { method: 'POST', body: { ...args, sourceProfile: profile } });
+  }
+  if (name === 'hermes_workbench_discussion_post') {
+    const { discussionId, ...body } = args;
+    return requestJson(`/api/company/discussions/${encodeURIComponent(String(discussionId || ''))}/messages`, { method: 'POST', body: { ...body, sourceProfile: profile } });
+  }
+  if (name === 'hermes_workbench_discussion_escalate') {
+    const { discussionId, ...body } = args;
+    return requestJson(`/api/company/discussions/${encodeURIComponent(String(discussionId || ''))}/escalate`, { method: 'POST', body: { ...body, sourceProfile: profile } });
+  }
+  if (name === 'hermes_workbench_discussion_resolve') {
+    const { discussionId, ...body } = args;
+    return requestJson(`/api/company/discussions/${encodeURIComponent(String(discussionId || ''))}/resolve`, { method: 'POST', body: { ...body, sourceProfile: profile } });
   }
   if (name === 'frakio_knowledge_status') return requestJson(`/api/vaults/${encodeURIComponent(String(args.vaultId || ''))}`);
   if (name === 'frakio_knowledge_search') {
@@ -324,7 +497,19 @@ async function callTool(name, args = {}) {
     return requestJson(`/api/threads/${encodeURIComponent(String(threadId || ''))}/collaboration/suggestions`, { method: 'POST', body });
   }
   if (name === 'hermes_workbench_use_projects_list') return requestJson('/api/workspaces?includeArchived=true');
-  if (name === 'hermes_workbench_use_agents_list') return requestJson('/api/agents');
+  if (name === 'hermes_workbench_use_agents_list') {
+    const directory = await requestJson('/api/agents');
+    return {
+      agents: (directory.agents || []).map((agent) => ({
+        id: String(agent.id || ''),
+        name: String(agent.name || ''),
+        role: String(agent.role || ''),
+        scope: String(agent.scope || ''),
+        source: String(agent.source || ''),
+        profileName: String(agent.profileName || ''),
+      })),
+    };
+  }
   if (name === 'hermes_workbench_use_models_list') return requestJson('/api/models');
   if (name === 'hermes_workbench_use_runtime_status') {
     const [runtime, bootstrap] = await Promise.all([

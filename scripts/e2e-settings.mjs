@@ -110,7 +110,7 @@ async function assertNoHorizontalOverflow(scope, message) {
   assert.ok(metrics.scrollWidth <= metrics.clientWidth + 1, `${message}: ${metrics.scrollWidth}px > ${metrics.clientWidth}px`);
 }
 
-async function assertBoundaryFade(scope, expectedSize, message) {
+async function assertBoundaryFade(scope, expectedSize, message, expectedTopPadding = expectedSize) {
   const result = await scope.evaluate((element) => {
     const styles = getComputedStyle(element);
     return {
@@ -129,7 +129,7 @@ async function assertBoundaryFade(scope, expectedSize, message) {
   assert.match(result.maskImage, new RegExp(`${expectedSize}px`), `${message} 渐隐尺寸不是 ${expectedSize}px`);
   assert.equal(result.overflowY, 'auto', `${message} 不是独立纵向滚动容器`);
   assert.notEqual(result.scrollbarWidth, 'none', `${message} 滚动条不可操作`);
-  assert.ok(parseFloat(result.paddingTop) >= expectedSize, `${message} 顶部留白不足`);
+  assert.ok(parseFloat(result.paddingTop) >= expectedTopPadding, `${message} 顶部留白不足`);
   assert.ok(parseFloat(result.paddingBottom) >= expectedSize, `${message} 底部留白不足`);
   return result;
 }
@@ -424,14 +424,14 @@ try {
 
   assert.equal(await page.getByRole('heading', { name: '工作台', exact: true }).isVisible(), true, '设置默认入口不是工作台');
   await assertBoundaryFade(page.locator('.settings-nav'), 20, '设置左栏导航');
-  await assertBoundaryFade(page.locator('.settings-content'), 32, '设置中央主卡');
+  await assertBoundaryFade(page.locator('.settings-content'), 32, '设置中央主卡', 24);
   await exerciseScrollBoundary(page.locator('.settings-content'), '设置中央主卡');
   assert.equal(await page.getByRole('button', { name: '返回对话', exact: true }).evaluate((element) => Boolean(element.closest('.settings-nav'))), false, '返回按钮被放进设置导航渐隐容器');
   assert.equal(await page.getByPlaceholder('搜索设置...').evaluate((element) => Boolean(element.closest('.settings-nav'))), false, '设置搜索框被放进导航渐隐容器');
   const expectedNavigation = [
     '个人资料', '工作台', '外观', '隐私', '归档对话',
-    'Agent 配置', '记忆中心Beta', '资料库Beta', '技能', '插件', '工具能力',
-    'Runtime Center', '模型', 'Hermes 集成', 'MCP', '频道', '任务', '监控', '系统状态', '版本更新',
+    '钱包', '官方模型', 'Agent 配置', '记忆中心Beta', '技能', '插件', '工具能力',
+    'Runtime Center', '模型', 'Hermes 集成', 'MCP', '频道', '任务', '用量与监控', '系统状态', '版本更新',
   ];
   const navigationLabels = await page.locator('.settings-nav-group button strong').allTextContents();
   assert.deepEqual(navigationLabels, expectedNavigation, '设置导航顺序不正确');
@@ -441,9 +441,10 @@ try {
     ['外观', '外观'],
     ['隐私', '隐私'],
     ['归档对话', '归档对话'],
+    ['钱包', '钱包'],
+    ['官方模型', '官方模型'],
     ['Agent 配置', 'Agent Profile'],
     ['记忆中心 Beta', '记忆中心 Beta'],
-    ['资料库 Beta', '资料库 Beta'],
     ['技能', '技能'],
     ['插件', '插件'],
     ['工具能力', '工具能力'],
@@ -453,7 +454,7 @@ try {
     ['MCP', 'MCP 服务器'],
     ['频道', '频道'],
     ['任务', '定时任务'],
-    ['监控', '监控'],
+    ['用量与监控', '用量与监控'],
     ['系统状态', '系统状态'],
     ['版本更新', '版本更新'],
   ];
@@ -580,9 +581,10 @@ try {
   const darkEntryHeadings = [
     ['个人资料', '个人资料'],
     ['归档对话', '归档对话'],
+    ['钱包', '钱包'],
+    ['官方模型', '官方模型'],
     ['Agent 配置', 'Agent Profile'],
     ['记忆中心 Beta', '记忆中心 Beta'],
-    ['资料库 Beta', '资料库 Beta'],
     ['工具能力', '工具能力'],
     ['Runtime Center', 'Runtime Center'],
     ['Hermes 集成', 'Hermes 集成'],
@@ -592,7 +594,7 @@ try {
     ['MCP', 'MCP 服务器'],
     ['频道', '频道'],
     ['任务', '定时任务'],
-    ['监控', '监控'],
+    ['用量与监控', '用量与监控'],
     ['系统状态', '系统状态'],
     ['版本更新', '版本更新'],
   ];
@@ -609,6 +611,85 @@ try {
   );
   assert.equal(await page.getByText('组合模型', { exact: true }).count(), 0, '模型页仍存在组合模型内容');
   assert.deepEqual(moaRequests, [], '模型页仍请求组合模型配置接口');
+
+  const providerCards = page.locator('.model-card:not(.add)');
+  const pricingProviderIndex = await providerCards.evaluateAll((cards) => cards.findIndex((card) => {
+    const count = Number(card.textContent?.match(/模型列表：(\d+)/)?.[1] || 0);
+    return count >= 2;
+  }));
+  assert.ok(pricingProviderIndex >= 0, '没有可验证行内成本编辑的多模型 Provider');
+  await providerCards.nth(pricingProviderIndex).click();
+  const providerDialog = page.locator('.provider-editor');
+  await providerDialog.waitFor({ state: 'visible' });
+  const pricingButtons = providerDialog.locator('.provider-model-row .provider-model-actions button:last-child');
+  assert.ok(await pricingButtons.count() >= 2, 'Provider 模型目录没有多个成本入口');
+
+  const firstPricingButton = pricingButtons.first();
+  await firstPricingButton.click();
+  const firstPricingPanel = providerDialog.locator('.provider-model-pricing');
+  assert.equal(await firstPricingPanel.count(), 1, '点击成本入口后没有显示行内面板');
+  assert.equal(await firstPricingButton.getAttribute('aria-expanded'), 'true', '成本入口没有暴露展开状态');
+  assert.equal(await firstPricingButton.getAttribute('aria-controls'), await firstPricingPanel.getAttribute('id'), '成本入口没有关联对应面板');
+  const firstPricingLayout = await firstPricingPanel.evaluate((panel) => {
+    const list = panel.parentElement;
+    const siblings = list ? [...list.children] : [];
+    const panelIndex = siblings.indexOf(panel);
+    const next = siblings[panelIndex + 1];
+    const panelRect = panel.getBoundingClientRect();
+    return {
+      panelHeight: panelRect.height,
+      panelWidth: panelRect.width,
+      listWidth: list?.getBoundingClientRect().width || 0,
+      nextTop: next?.getBoundingClientRect().top || panelRect.bottom,
+      panelBottom: panelRect.bottom,
+    };
+  });
+  assert.ok(firstPricingLayout.panelHeight >= 80, `成本面板高度异常：${firstPricingLayout.panelHeight}px`);
+  assert.ok(Math.abs(firstPricingLayout.panelWidth - firstPricingLayout.listWidth) <= 1, '成本面板没有占满模型目录宽度');
+  assert.ok(firstPricingLayout.nextTop >= firstPricingLayout.panelBottom - 1, '后续模型行与成本面板重叠');
+
+  await firstPricingButton.click();
+  assert.equal(await providerDialog.locator('.provider-model-pricing').count(), 0, '再次点击成本入口后面板没有收起');
+  assert.equal(await firstPricingButton.getAttribute('aria-expanded'), 'false', '收起后 aria-expanded 没有复位');
+
+  await firstPricingButton.click();
+  const secondPricingButton = pricingButtons.nth(1);
+  await secondPricingButton.click();
+  assert.equal(await providerDialog.locator('.provider-model-pricing').count(), 1, '切换模型后残留多个成本面板');
+  assert.equal(await firstPricingButton.getAttribute('aria-expanded'), 'false', '切换模型后旧入口仍是展开状态');
+  assert.equal(await secondPricingButton.getAttribute('aria-expanded'), 'true', '切换模型后新入口没有展开');
+
+  await secondPricingButton.click();
+  assert.equal(await providerDialog.locator('.provider-model-pricing').count(), 0, '准备验证底部模型时当前成本面板没有收起');
+  const lastPricingButton = pricingButtons.last();
+  await lastPricingButton.click();
+  await page.waitForFunction(() => {
+    const panel = document.querySelector('.provider-editor .provider-model-pricing');
+    const list = panel?.parentElement;
+    return Boolean(panel && list && panel.getBoundingClientRect().bottom <= list.getBoundingClientRect().bottom + 1);
+  });
+  const bottomPricingVisibility = await providerDialog.locator('.provider-model-pricing').evaluate((panel) => {
+    const list = panel.parentElement;
+    const panelRect = panel.getBoundingClientRect();
+    const listRect = list?.getBoundingClientRect();
+    return { panelBottom: panelRect.bottom, listBottom: listRect?.bottom || 0, scrollTop: list?.scrollTop || 0 };
+  });
+  assert.ok(bottomPricingVisibility.panelBottom <= bottomPricingVisibility.listBottom + 1, '底部模型的成本面板被滚动区域裁剪');
+  assert.ok(bottomPricingVisibility.scrollTop > 0, '展开底部成本面板后模型目录没有自动滚动');
+
+  const pricingPanel = providerDialog.locator('.provider-model-pricing');
+  await pricingPanel.getByRole('combobox').selectOption('CNY');
+  const pricingInputs = pricingPanel.locator('input[type="number"]');
+  assert.equal(await pricingInputs.count(), 4, '成本面板价格字段数量不正确');
+  await pricingInputs.nth(0).fill('0');
+  await pricingInputs.nth(1).fill('0.000001');
+  await pricingInputs.nth(2).fill('');
+  assert.equal(await pricingInputs.nth(0).inputValue(), '0', '成本字段不接受零值');
+  assert.equal(await pricingInputs.nth(1).inputValue(), '0.000001', '成本字段没有保留现有步进精度');
+  assert.equal(await pricingInputs.nth(2).inputValue(), '', '成本字段不接受空值');
+  page.once('dialog', (dialog) => dialog.accept());
+  await providerDialog.getByRole('button', { name: '取消', exact: true }).click();
+  assert.equal(await providerDialog.count(), 0, '取消没有关闭 Provider 编辑弹窗');
 
   await selectSettingsEntry('技能', '技能');
   const skillScope = page.locator('.managed-scope-strip');
@@ -774,7 +855,7 @@ try {
   await page.keyboard.press('Escape');
   assert.equal(await agentModal.count(), 0, 'Escape 没有关闭 Agent 详情弹窗');
 
-  await selectSettingsEntry('监控', '监控');
+  await selectSettingsEntry('用量与监控', '用量与监控');
   const chartTokens = await page.locator('.app').evaluate((app) => {
     const styles = getComputedStyle(app);
     return {

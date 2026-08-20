@@ -270,7 +270,7 @@ export function compileThreadContextV2({ store, thread, agent, runtimeId, query 
   const remaining = Math.max(0, softLimit - fixedTokens);
   const recent = trimRecords(recentConversation, Math.floor(remaining * 0.35));
   const relevant = trimRecords(candidates, Math.floor(remaining * 0.25));
-  const memoryAndKnowledge = [...(basePacket.memory || []), ...(basePacket.personalKnowledge || []), ...(basePacket.projectKnowledge || []), ...(basePacket.projectRules || [])];
+  const memoryAndKnowledge = [...(basePacket.memory || []), ...(basePacket.personalKnowledge || []), ...(basePacket.projectKnowledge || []), ...(basePacket.projectRules || []), ...(basePacket.companyKnowledge || []), ...(basePacket.companyRules || [])];
   const knowledge = trimRecords(memoryAndKnowledge, Math.floor(remaining * 0.25));
   const artifactReferences = activeItems.filter((item) => item.type === 'artifact').map((item) => ({ id: item.id, statement: item.statement, relatedArtifactIds: item.relatedArtifactIds }));
   const artifacts = trimRecords(artifactReferences, Math.min(Math.floor(remaining * 0.15), Math.floor(effectiveLimit * 0.2)));
@@ -297,7 +297,7 @@ export function compileThreadContextV2({ store, thread, agent, runtimeId, query 
     recentConversation: recent.records,
     relevantHistory: relevant.records,
     memory: basePacket.memory || [],
-    knowledge: [...(basePacket.personalKnowledge || []), ...(basePacket.projectKnowledge || []), ...(basePacket.projectRules || [])],
+    knowledge: [...(basePacket.personalKnowledge || []), ...(basePacket.projectKnowledge || []), ...(basePacket.projectRules || []), ...(basePacket.companyKnowledge || []), ...(basePacket.companyRules || [])],
     artifactReferences: artifacts.records,
     conflicts: snapshot.state?.conflicts || [],
     missingContext: [],
@@ -336,12 +336,14 @@ export function contextPacketPreview(packet) {
       { kind: 'memory', label: '记忆', count: packet.memory?.length || 0 },
       ...(packet.personalVault ? [{ kind: 'personal_vault', label: packet.personalVault.name, count: packet.personalKnowledge?.length || 0 }] : []),
       ...(packet.vault ? [{ kind: 'project_rules', label: `${packet.vault.name} · 受信任规则`, count: packet.projectRules?.length || 0 }, { kind: 'project_reference', label: `${packet.vault.name} · 检索资料`, count: packet.projectKnowledge?.length || 0 }] : []),
+      ...(packet.companyVault ? [{ kind: 'company_rules', label: `${packet.companyVault.name} · 公司规则`, count: packet.companyRules?.length || 0 }, { kind: 'company_reference', label: `${packet.companyVault.name} · ${packet.companyProject?.title || '公司知识'}`, count: packet.companyKnowledge?.length || 0 }] : []),
       { kind: 'artifact', label: '产物引用', count: packet.artifactReferences?.length || 0 },
     ],
     conflicts: packet.conflicts || [],
     warnings: packet.warnings || [],
     projectRulePaths: (packet.projectRules || []).map((rule) => rule.relativePath),
-    retrievedPaths: [...(packet.personalKnowledge || []), ...(packet.projectKnowledge || [])].map((item) => item.relativePath),
+    companyRulePaths: (packet.companyRules || []).map((rule) => rule.relativePath),
+    retrievedPaths: [...(packet.personalKnowledge || []), ...(packet.projectKnowledge || []), ...(packet.companyKnowledge || [])].map((item) => item.relativePath),
   };
 }
 

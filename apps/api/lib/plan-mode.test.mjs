@@ -91,6 +91,35 @@ test('collaboration proposals retain their purpose, handoff, and Workflow revisi
   }, { agentIds: ['iris'] }), /assigneeAgentId/);
 });
 
+test('company collaboration plans preserve an explicit project lead', () => {
+  const thread = { executionMode: 'chat', planSessions: [] };
+  const proposal = createPlanSession(thread, { authorAgentId: 'max', purpose: 'collaboration', targetExecutionMode: 'collaboration' });
+  const draft = submitPlanDraft(proposal, {
+    baseRevision: 0,
+    title: 'Content project',
+    summary: 'Iris owns delivery while Max reviews.',
+    projectLeadAgentId: 'iris',
+    idempotencyKey: 'explicit-project-lead',
+    steps: [
+      { key: 'draft', title: 'Draft', description: 'Write the draft.', assigneeAgentId: 'iris', expectedResult: 'Markdown', dependsOnKeys: [] },
+      { key: 'review', title: 'Review', description: 'Review the draft.', assigneeAgentId: 'max', expectedResult: 'Decision', dependsOnKeys: ['draft'] },
+    ],
+    tests: [],
+    assumptions: [],
+  }, { agentIds: ['iris', 'max'] });
+  assert.equal(draft.projectLeadAgentId, 'iris');
+  assert.throws(() => submitPlanDraft(createPlanSession({ executionMode: 'chat', planSessions: [] }, { authorAgentId: 'max', purpose: 'collaboration', targetExecutionMode: 'collaboration' }), {
+    baseRevision: 0,
+    title: 'Invalid lead',
+    summary: 'Reject unavailable lead.',
+    projectLeadAgentId: 'missing',
+    idempotencyKey: 'invalid-project-lead',
+    steps: [{ key: 'draft', title: 'Draft', description: 'Write.', assigneeAgentId: 'iris', expectedResult: 'Markdown', dependsOnKeys: [] }],
+    tests: [],
+    assumptions: [],
+  }, { agentIds: ['iris', 'max'] }), /projectLeadAgentId/);
+});
+
 test('structured Plan questions resolve answers by question id', () => {
   const thread = { executionMode: 'chat', planSessions: [] };
   const plan = createPlanSession(thread, { authorAgentId: 'iris', targetExecutionMode: 'chat' });

@@ -60,6 +60,10 @@ test('source admission is explicit and immutable paths reject normal changes', a
     assert.equal(accepted.source.status, 'accepted');
     assert.equal(accepted.job.status, 'queued');
     assert.match(await readFile(path.join(current.vault.path, accepted.source.relativePath), 'utf8'), /sha256:/);
+    const duplicate = await current.gateway.proposeSource(current.vault, { title: 'Runtime Notes', origin: 'https://example.com/runtime', kind: 'url', content: '# Runtime\n\nEvidence.' });
+    assert.equal(duplicate.id, source.id);
+    assert.equal(duplicate.status, 'duplicate');
+    assert.equal(current.store.listKnowledgeSources(current.vault.id).length, 1);
     await assert.rejects(() => current.gateway.proposeChanges(current.vault, { changes: [{ relativePath: accepted.source.relativePath, content: 'mutated' }] }), /来源目录不可修改/);
   } finally { await current.close(); }
 });

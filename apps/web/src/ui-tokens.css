@@ -1,0 +1,584 @@
+:root {
+  --ui-font-sans: "Geist", "HarmonyOS Sans SC", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Segoe UI", sans-serif;
+  --ui-font-mono: "Geist Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  --ui-font-weight-regular: 400;
+  --ui-font-weight-medium: 400;
+  --ui-font-weight-semibold: 600;
+  --ui-text-primary: #202124;
+  --ui-text-secondary: #686b70;
+  --ui-text-tertiary: #85888d;
+  --ui-surface: #ffffff;
+  --ui-surface-muted: #f7f7f8;
+  --ui-border: rgb(17 24 39 / 9%);
+  --ui-hover: rgb(17 24 39 / 5%);
+  --ui-selected: rgb(17 24 39 / 9%);
+  --ui-radius-sm: 7px;
+  --ui-radius-md: 9px;
+  --ui-topbar-height: 48px;
+  --ui-shell-top-inset: 12px;
+  --ui-shell-bottom-inset: 12px;
+  --ui-shell-column-gap: 12px;
+  --ui-window-inset: 12px;
+  --ui-banner-height: 38px;
+  --ui-banner-control-size: 24px;
+  --ui-banner-icon-size: 12px;
+  --ui-banner-control-top: 7px;
+  --ui-banner-tab-height: 26px;
+  --ui-banner-tab-top: calc((var(--ui-banner-height) - var(--ui-banner-tab-height)) / 2);
+  --ui-panel-top-inset: var(--ui-banner-height);
+  --ui-conversation-card-top: var(--ui-banner-height);
+  --ui-conversation-card-bottom: var(--ui-shell-bottom-inset);
+  --ui-workspace-card-top: var(--ui-window-inset);
+  --ui-workspace-card-bottom: var(--ui-window-inset);
+  --ui-primary-rail-top: var(--ui-conversation-card-top);
+  --ui-primary-rail-bottom: var(--ui-conversation-card-bottom);
+  --ui-primary-rail-top-offset: calc(var(--ui-primary-rail-top) - var(--ui-window-inset));
+  --ui-workspace-content-top: var(--ui-settings-content-top);
+  --ui-rail-content-inset: 20px;
+  --ui-rail-icon-size: 14px;
+  --ui-rail-icon-text-gap: 10px;
+  --ui-rail-primary-height: 34px;
+  --ui-rail-thread-height: 34px;
+  --ui-rail-project-height: 34px;
+  --ui-rail-subrow-height: 32px;
+  --ui-composer-height: 86px;
+  --ui-composer-radius: 18px;
+  --ui-project-picker-height: 38px;
+  --ui-new-chat-composer-height: 128px;
+  --ui-new-chat-project-height: 42px;
+  --ui-provider-pricing-padding: 10px 8px 12px;
+  --ui-provider-pricing-input-height: 32px;
+  --ui-settings-content-top: 22px;
+  --ui-settings-rail-inset: 4px;
+  --ui-settings-nav-row-height: 34px;
+  --ui-settings-row-height: 54px;
+  --ui-sidebar-row-height: 34px;
+  --ui-sidebar-project-height: 34px;
+  --ui-sidebar-subrow-height: 32px;
+  --ui-composer-bottom-gap: 18px;
+}
+
+.mac-desktop-shell[data-appearance='dark'] {
+  --ui-text-primary: #f1f1f1;
+  --ui-text-secondary: #b3b3b7;
+  --ui-text-tertiary: #85858b;
+  --ui-surface: #202020;
+  --ui-surface-muted: #292929;
+  --ui-border: rgb(255 255 255 / 11%);
+  --ui-hover: rgb(255 255 255 / 7%);
+  --ui-selected: rgb(255 255 255 / 11%);
+}
+
+.mac-desktop-shell[data-appearance='dark'] .cloud-wallet-usage,
+.mac-desktop-shell[data-appearance='dark'] .cloud-wallet-actions {
+  border-color: var(--ui-border);
+  background: var(--ui-surface-muted);
+}
+
+.mac-desktop-shell[data-appearance='dark'] .cloud-wallet-usage h2,
+.mac-desktop-shell[data-appearance='dark'] .cloud-wallet-table td {
+  border-color: var(--ui-border);
+}
+
+.mac-desktop-shell[data-appearance='dark'] .cloud-wallet-table th {
+  color: var(--ui-text-secondary);
+  background: var(--ui-hover);
+}
+
+body,
+button,
+input,
+select,
+textarea {
+  font-family: var(--ui-font-sans);
+}
+
+/* Keep the workbench typography on the shared product stack. Legacy macOS
+   density rules used to restate the system stack on this component root. */
+.mac-desktop-shell,
+.mac-desktop-shell :is(button, input, select, textarea) {
+  font-family: var(--ui-font-sans);
+}
+
+code,
+kbd,
+pre,
+samp {
+  font-family: var(--ui-font-mono);
+}
+
+@media (min-width: 761px) {
+  .mac-desktop-shell {
+    --topbar-height: var(--ui-banner-height);
+    --settings-row-height: var(--ui-settings-row-height);
+  }
+
+  .mac-desktop-shell:not(.settings-mode) {
+    padding-top: var(--ui-shell-top-inset);
+    padding-bottom: var(--ui-shell-bottom-inset);
+    gap: var(--ui-shell-column-gap);
+  }
+
+  .mac-desktop-shell.workspace-surface-mode {
+    grid-template-columns: var(--sidebar-width) 0 minmax(0, 1fr) 0 0;
+  }
+
+  .desktop-shell.mac-desktop-shell.mac-primary-surface-shell {
+    padding-top: var(--ui-window-inset);
+    padding-bottom: var(--ui-window-inset);
+  }
+
+  .desktop-shell.mac-desktop-shell.mac-primary-surface-shell > .persistent-primary-rail {
+    height: calc(100dvh - var(--ui-primary-rail-top) - var(--ui-primary-rail-bottom));
+    min-height: 0;
+    margin-top: var(--ui-primary-rail-top-offset);
+  }
+
+  .desktop-shell.mac-desktop-shell.mac-conversation-shell > .main,
+  .desktop-shell.mac-desktop-shell.mac-conversation-shell > .context {
+    height: calc(100dvh - var(--ui-conversation-card-top) - var(--ui-conversation-card-bottom));
+    margin-top: var(--ui-primary-rail-top-offset);
+  }
+
+  .desktop-shell.mac-desktop-shell.workspace-surface-mode > .main {
+    height: calc(100dvh - var(--ui-workspace-card-top) - var(--ui-workspace-card-bottom));
+    min-height: 0;
+    margin-top: 0;
+  }
+
+  .mac-desktop-shell .mac-window-toolbar {
+    --mac-window-chrome-height: var(--ui-banner-height);
+    --banner-control-size: var(--ui-banner-control-size);
+    --banner-control-top: var(--ui-banner-control-top);
+  }
+
+  .mac-desktop-shell .mac-window-workspace-tabs {
+    top: var(--ui-banner-tab-top);
+    height: var(--ui-banner-tab-height);
+  }
+
+  .mac-desktop-shell .mac-window-workspace-tab {
+    height: var(--ui-banner-tab-height);
+  }
+
+  .mac-desktop-shell .mac-window-add-tab {
+    top: var(--ui-banner-control-top);
+    width: var(--ui-banner-control-size);
+    height: var(--ui-banner-control-size);
+  }
+
+  .mac-desktop-shell .mac-window-add-tab > button {
+    width: var(--ui-banner-control-size);
+    height: var(--ui-banner-control-size);
+  }
+
+  .mac-desktop-shell .mac-window-toolbar .workbench-window-controls {
+    top: var(--ui-banner-control-top);
+    height: var(--ui-banner-control-size);
+  }
+
+  .mac-desktop-shell .mac-window-toolbar .workbench-window-controls .desktop-window-control,
+  .mac-desktop-shell .mac-window-rail-button,
+  .mac-desktop-shell .conversation-external-icon {
+    width: var(--ui-banner-control-size);
+    height: var(--ui-banner-control-size);
+  }
+
+  .mac-desktop-shell .mac-window-toolbar .workbench-window-controls .desktop-window-control svg,
+  .mac-desktop-shell .mac-window-rail-button svg,
+  .mac-desktop-shell .conversation-external-icon svg,
+  .mac-desktop-shell .vault-switcher-icon svg {
+    width: var(--ui-banner-icon-size);
+    height: var(--ui-banner-icon-size);
+  }
+
+  .mac-desktop-shell .rail-actions {
+    padding: 7px 0 8px;
+    gap: 2px;
+  }
+
+  .mac-desktop-shell .rail-action {
+    height: var(--ui-rail-primary-height);
+    min-height: var(--ui-rail-primary-height);
+    padding-inline: 4px;
+    gap: var(--ui-rail-icon-text-gap);
+  }
+
+  .mac-desktop-shell .rail-action svg,
+  .mac-desktop-shell .rail-item svg,
+  .mac-desktop-shell .rail-subitem svg {
+    width: var(--ui-rail-icon-size);
+    height: var(--ui-rail-icon-size);
+  }
+
+  .mac-desktop-shell :is(.rail-item, .rail-subitem) {
+    min-height: var(--ui-rail-thread-height);
+  }
+
+  .mac-desktop-shell .rail-main {
+    min-height: var(--ui-rail-thread-height);
+    padding-inline: 4px;
+  }
+
+  .mac-desktop-shell .rail-subitem,
+  .mac-desktop-shell .rail-subitem .rail-main {
+    min-height: var(--ui-rail-subrow-height);
+  }
+
+  .mac-desktop-shell .rail-project-row {
+    min-height: var(--ui-rail-project-height);
+  }
+
+  .mac-desktop-shell .sidebar-scroll {
+    gap: 10px;
+    padding-inline: 0;
+  }
+
+  .mac-desktop-shell .rail-section-head {
+    padding-inline: 4px;
+  }
+
+  .mac-desktop-shell .sidebar-footer {
+    padding-inline: 0;
+    padding-top: 4px;
+    padding-bottom: 6px;
+  }
+
+  .mac-desktop-shell .user-card {
+    padding-inline: 4px;
+  }
+
+  .mac-desktop-shell.mac-desktop-shell .composer:not(.new-chat-composer) {
+    min-height: var(--ui-composer-height);
+    border-radius: var(--ui-composer-radius);
+    padding: 11px 14px 7px;
+  }
+
+  .mac-desktop-shell.mac-desktop-shell .composer:not(.new-chat-composer) textarea {
+    min-height: 32px;
+    font-size: 14px;
+  }
+
+  .desktop-shell.mac-desktop-shell.new-chat-mode .new-chat-composer {
+    min-height: var(--ui-new-chat-composer-height);
+  }
+
+  .desktop-shell.mac-desktop-shell.new-chat-mode .new-chat-composer textarea {
+    min-height: 52px;
+  }
+
+  .mac-desktop-shell .composer-toolbar {
+    min-height: 30px;
+  }
+
+  .desktop-shell.mac-desktop-shell.new-chat-mode .new-chat-page {
+    place-items: center;
+    padding: 16px 24px 104px;
+  }
+
+  .desktop-shell.mac-desktop-shell.new-chat-mode .new-chat-center {
+    transform: none;
+    gap: 10px;
+  }
+
+  .desktop-shell.mac-desktop-shell.new-chat-mode .new-chat-center h1 {
+    margin-bottom: 10px;
+    font-size: 24px;
+  }
+
+  .desktop-shell.mac-desktop-shell.new-chat-mode .new-chat-agent-wrap,
+  .desktop-shell.mac-desktop-shell.new-chat-mode .new-chat-create-agent {
+    margin-top: 0;
+    margin-bottom: 0;
+  }
+
+  .desktop-shell.mac-desktop-shell.new-chat-mode .new-chat-agent-chip {
+    min-height: 34px;
+    padding-block: 3px;
+  }
+
+  .desktop-shell.mac-desktop-shell.new-chat-mode .new-chat-project-row {
+    height: var(--ui-new-chat-project-height);
+  }
+
+  /* Final shell geometry: zero-width resize tracks must not create visual
+     gutters. The visible panes own the single 12px separation instead. */
+  .desktop-shell.mac-primary-surface-shell {
+    column-gap: 0;
+    row-gap: 0;
+  }
+
+  .desktop-shell.mac-primary-surface-shell > .persistent-primary-rail {
+    margin-inline-end: 12px;
+    padding-inline: 4px;
+    border: 0;
+    border-radius: 0;
+    color: var(--space-rail-text, var(--space-text));
+    background: transparent;
+    box-shadow: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  .desktop-shell.mac-primary-surface-shell > .persistent-primary-rail::after {
+    display: none;
+  }
+
+  .desktop-shell.mac-conversation-shell > .main {
+    margin-inline-end: 12px;
+  }
+
+  .desktop-shell.mac-primary-surface-shell.sidebar-collapsed > .persistent-primary-rail,
+  .desktop-shell.mac-primary-surface-shell.sidebar-auto-collapsed > .persistent-primary-rail {
+    margin-inline-end: 0;
+  }
+
+  .desktop-shell.mac-primary-surface-shell > .persistent-primary-rail .sidebar-scroll {
+    gap: 12px;
+    padding: var(--scroll-boundary-fade-size) 0;
+  }
+
+  .desktop-shell.mac-primary-surface-shell > .persistent-primary-rail .rail-actions {
+    padding-top: 10px;
+  }
+
+  .desktop-shell.mac-primary-surface-shell > .persistent-primary-rail .rail-section {
+    gap: 4px;
+  }
+
+  .desktop-shell.mac-primary-surface-shell > .persistent-primary-rail .rail-list {
+    gap: 2px;
+  }
+
+  .desktop-shell.mac-primary-surface-shell > .persistent-primary-rail :is(.rail-main, .rail-subitem .rail-main) {
+    padding-inline: 7px;
+    border-radius: 7px;
+  }
+
+  .desktop-shell.mac-primary-surface-shell > .persistent-primary-rail :is(.rail-item, .rail-subitem) {
+    border-radius: 7px;
+  }
+
+  .desktop-shell.mac-primary-surface-shell > .persistent-primary-rail .rail-project-row {
+    grid-template-columns: 22px minmax(0, 1fr) 26px;
+    border-radius: 7px;
+  }
+
+  .desktop-shell.mac-primary-surface-shell > .persistent-primary-rail .project-collapse-toggle {
+    width: 22px;
+    height: 32px;
+  }
+
+  .desktop-shell.mac-primary-surface-shell > .persistent-primary-rail .rail-more-button {
+    width: 24px;
+    height: 24px;
+    margin-right: 1px;
+  }
+
+  .desktop-shell.mac-primary-surface-shell.sidebar-auto-collapsed,
+  .desktop-shell.mac-primary-surface-shell.sidebar-auto-collapsed.has-right-rail:not(.right-rail-open) {
+    grid-template-columns: 0 0 minmax(0, 1fr) 0 0;
+  }
+
+  .desktop-shell.mac-primary-surface-shell.sidebar-auto-collapsed.right-rail-open {
+    grid-template-columns: 0 0 minmax(0, 1fr) 0 var(--context-width);
+  }
+
+  .desktop-shell.mac-primary-surface-shell.sidebar-auto-collapsed > .persistent-primary-rail {
+    padding-inline: 0;
+    opacity: 0;
+    transform: translateX(-14px);
+    filter: blur(.5px);
+    pointer-events: none;
+  }
+
+  .desktop-shell.mac-primary-surface-shell.sidebar-auto-collapsed.mac-sidebar-overlay-visible > .persistent-primary-rail {
+    position: fixed;
+    top: var(--ui-primary-rail-top);
+    bottom: var(--ui-primary-rail-bottom);
+    left: var(--ui-window-inset);
+    z-index: 300;
+    display: flex;
+    width: var(--sidebar-width);
+    height: auto;
+    margin: 0;
+    padding-inline: 4px;
+    filter: none;
+    pointer-events: auto;
+    background: var(--mac-drawer-surface);
+    border: 1px solid var(--mac-border);
+    border-radius: 12px;
+    box-shadow: 0 24px 58px var(--mac-shadow), inset 0 1px 0 rgb(255 255 255 / 10%);
+    backdrop-filter: blur(18px) saturate(1.08);
+    -webkit-backdrop-filter: blur(18px) saturate(1.08);
+    transition: opacity .2s ease-out, transform .22s cubic-bezier(.2, .8, .2, 1);
+    -webkit-app-region: no-drag;
+  }
+
+  .desktop-shell.mac-primary-surface-shell.sidebar-auto-collapsed.mac-sidebar-overlay-open > .persistent-primary-rail {
+    opacity: 1;
+    transform: translateX(0);
+  }
+
+  .desktop-shell.mac-primary-surface-shell.sidebar-auto-collapsed.mac-sidebar-overlay-closing > .persistent-primary-rail {
+    opacity: 0;
+    transform: translateX(-14px);
+    pointer-events: none;
+  }
+
+  /* Workspace and settings surfaces use the same two-pane geometry. Keep the
+     left rail anchored while the page content changes underneath it. */
+  .mac-desktop-shell.workspace-surface-mode,
+  .mac-desktop-shell.settings-mode {
+    column-gap: 0;
+    row-gap: 0;
+  }
+
+  .mac-desktop-shell.workspace-surface-mode > .persistent-primary-rail,
+  .mac-desktop-shell.settings-mode > .settings-rail-sidebar {
+    margin-inline-end: 12px;
+  }
+
+  .mac-desktop-shell.workspace-surface-mode > .main,
+  .mac-desktop-shell.settings-mode > .main {
+    margin-inline-end: 12px;
+  }
+
+  .mac-desktop-shell.settings-mode {
+    --settings-rail-width: 212px;
+    --settings-page-gutter: 28px;
+  }
+
+  .mac-desktop-shell.settings-mode > .settings-rail-sidebar {
+    height: calc(100dvh - var(--ui-shell-top-inset) - var(--ui-shell-bottom-inset));
+  }
+
+  .mac-desktop-shell.settings-mode > .settings-rail-sidebar {
+    padding-top: var(--ui-settings-content-top);
+    padding-right: var(--ui-settings-rail-inset);
+    padding-left: var(--ui-settings-rail-inset);
+  }
+
+  .mac-desktop-shell.settings-mode .settings-content {
+    padding-top: var(--ui-settings-content-top);
+  }
+
+  .mac-desktop-shell.settings-mode > .settings-rail-sidebar {
+    padding-inline: var(--ui-settings-rail-inset);
+  }
+
+  .mac-desktop-shell.settings-mode .settings-nav-group button {
+    height: var(--ui-settings-nav-row-height);
+    padding-inline: 4px;
+  }
+
+  .mac-desktop-shell.settings-mode .frakio-settings-row {
+    min-height: var(--ui-settings-row-height);
+  }
+
+  .mac-desktop-shell.settings-mode .cloud-wallet-page {
+    width: min(var(--settings-content-max), 100%);
+    margin-inline: auto;
+    padding: 0 0 60px;
+  }
+
+  .mac-desktop-shell.settings-mode .cloud-wallet-page h1 {
+    font-size: 24px;
+    font-weight: var(--ui-font-weight-semibold);
+  }
+
+  .mac-desktop-shell.settings-mode .cloud-wallet-page header p {
+    color: var(--ui-text-secondary);
+  }
+
+  .mac-desktop-shell[data-appearance='dark'].settings-mode .cloud-wallet-page :is(.cloud-wallet-summary > div, .cloud-wallet-usage, .cloud-wallet-actions) {
+    border-color: var(--ui-border);
+    background: var(--ui-surface-muted);
+  }
+
+  .mac-desktop-shell.settings-mode .cloud-wallet-page > header {
+    min-height: 32px;
+    margin-bottom: 20px;
+  }
+
+  /* Workspace surfaces use the settings-page content rhythm inside the
+     taller card instead of adding a second conversation-banner offset. */
+  .mac-desktop-shell.workspace-surface-mode .collaboration-center-page,
+  .mac-desktop-shell.workspace-surface-mode .company-center {
+    padding-top: var(--ui-workspace-content-top);
+  }
+  .desktop-shell .topbar { min-height: var(--ui-topbar-height); }
+  .desktop-shell .rail-action { height: var(--ui-sidebar-row-height); font-weight: var(--ui-font-weight-medium); }
+  .desktop-shell .rail-main { min-height: var(--ui-sidebar-row-height); padding-block: 0; }
+  .desktop-shell .rail-item { min-height: var(--ui-sidebar-row-height); }
+  .desktop-shell .rail-project-row { min-height: var(--ui-sidebar-project-height); }
+  .desktop-shell .rail-subitem { min-height: var(--ui-sidebar-subrow-height); }
+  .desktop-shell .rail-subitem .rail-main { min-height: var(--ui-sidebar-subrow-height); padding-block: 0; }
+  .desktop-shell .rail-item strong,
+  .desktop-shell .rail-subitem strong { font-size: 13px; font-weight: var(--ui-font-weight-medium); }
+  .desktop-shell .rail-item span,
+  .desktop-shell .rail-subitem span,
+  .desktop-shell .empty-rail { font-size: 12px; }
+  .desktop-shell .rail-section { gap: 3px; }
+  .desktop-shell .sidebar-scroll { gap: 10px; }
+  .desktop-shell .rail-actions { padding-top: 7px; }
+  .desktop-shell .sidebar-footer { padding-top: 5px; padding-bottom: 8px; }
+  .desktop-shell .user-card { min-height: 39px; }
+  .desktop-shell .new-chat-page { padding-top: 36px; padding-bottom: 92px; }
+  .desktop-shell .new-chat-center { transform: none; }
+  .desktop-shell .new-chat-center h1 { margin-bottom: 20px; font-size: 26px; }
+  .desktop-shell .composer-shell { padding-top: 8px; padding-bottom: var(--ui-composer-bottom-gap); }
+  .desktop-shell .context-panel-tabs { min-height: 44px; padding: 6px 10px; }
+  .desktop-shell .context-inner { font-size: 13px; }
+  .desktop-shell .context-section { padding-bottom: 12px; }
+  .desktop-shell .context-section p { font-size: 12px; line-height: 1.55; }
+
+  .mac-desktop-shell.settings-mode {
+    --settings-content-max: 880px;
+    --settings-row-height: 56px;
+    --settings-panel-radius: 12px;
+  }
+
+  .mac-desktop-shell.settings-mode .settings-content {
+    padding-top: 24px;
+    padding-right: clamp(28px, 4vw, 48px);
+    padding-left: clamp(28px, 4vw, 48px);
+  }
+
+  .mac-desktop-shell.settings-mode .settings-head,
+  .mac-desktop-shell.settings-mode .model-center-head,
+  .mac-desktop-shell.settings-mode .monitoring-head,
+  .mac-desktop-shell.settings-mode .studio-toolbar,
+  .mac-desktop-shell.settings-mode .org-toolbar {
+    min-height: 32px;
+    margin-bottom: 20px;
+  }
+
+  .mac-desktop-shell.settings-mode :is(
+    .settings-head h2,
+    .model-center-head h2,
+    .monitoring-head h2,
+    .studio-toolbar h2,
+    .studio-toolbar h3,
+    .org-toolbar h2
+  ) {
+    font-size: 24px;
+    font-weight: var(--ui-font-weight-semibold);
+  }
+
+  .mac-desktop-shell.settings-mode .settings-section-head {
+    min-height: 26px;
+    margin-top: 22px;
+    margin-bottom: 8px;
+  }
+
+  .mac-desktop-shell.settings-mode .settings-section-head.spaced { margin-top: 28px; }
+  .mac-desktop-shell.settings-mode .settings-section-head h3 { font-size: 16px; font-weight: var(--ui-font-weight-semibold); }
+  .mac-desktop-shell.settings-mode :is(.frakio-settings-row, .settings-option-row) { padding-right: 18px; padding-left: 18px; }
+  .mac-desktop-shell.settings-mode :is(.frakio-settings-row-copy strong, .settings-option-row strong) { font-weight: var(--ui-font-weight-medium); }
+  .mac-desktop-shell.settings-mode .settings-nav-group { gap: 1px; }
+  .mac-desktop-shell.settings-mode .settings-nav { gap: 10px; }
+  .mac-desktop-shell.settings-mode .settings-nav-group > span { font-size: 11px; }
+  .mac-desktop-shell.settings-mode .settings-nav-group button { height: 34px; }
+  .mac-desktop-shell.settings-mode .settings-nav-group strong { font-size: 13px; font-weight: var(--ui-font-weight-medium); }
+}

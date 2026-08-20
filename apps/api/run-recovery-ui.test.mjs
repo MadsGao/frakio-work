@@ -137,10 +137,27 @@ test('native collaboration dispatch binds every Runtime Run before the adapter s
   assert.match(startHermes, /runtimeStore\.bindTaskRun[\s\S]*?runtimeHostController\.dispatch/);
 });
 
+test('every Runtime preserves AgentExchange isolation metadata', async () => {
+  const serverSource = await readFile(new URL('./server.mjs', import.meta.url), 'utf8');
+  for (const runtimeStart of [
+    /async function startPiRunRequest[\s\S]*?(?=\nasync function startExternalChannelRunRequest)/,
+    /async function startExternalChannelRunRequest[\s\S]*?(?=\nasync function startRuntimeRunRequest)/,
+    /async function startHermesRunRequest[\s\S]*?(?=\napp\.post\('\/api\/threads\/:id\/runs')/,
+  ]) {
+    const block = serverSource.match(runtimeStart)?.[0] || '';
+    assert.match(block, /exchangeId: String\(req\.body\?\.exchangeId \|\| ''\)/);
+    assert.match(block, /exchangeSourceThreadId: String\(req\.body\?\.exchangeSourceThreadId \|\| ''\)/);
+    assert.match(block, /exchangeSummary: Boolean\(req\.body\?\.exchangeSummary\)/);
+    assert.match(block, /suppressUserMessage/);
+  }
+});
+
 test('removed threads cancel active Runtime Runs during deletion and startup recovery', async () => {
   const serverSource = await readFile(new URL('./server.mjs', import.meta.url), 'utf8');
   assert.match(serverSource, /async function cancelRuntimeRunsForRemovedThreads/);
   assert.match(serverSource, /await cancelRuntimeRunsForRemovedThreads\(result\.deletedThreadIds\)/);
   assert.match(serverSource, /await cancelRuntimeRunsForRemovedThreads\(\[result\.deletedThreadId\]\)/);
   assert.match(serverSource, /await reconcileOrphanRuntimeRuns\(startupState\)/);
+  assert.match(serverSource, /async function healOrphanAgentExchanges/);
+  assert.match(serverSource, /if \(await healOrphanAgentExchanges\(startupState\)\) await writeState\(startupState\)/);
 });

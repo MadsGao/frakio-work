@@ -1,9 +1,9 @@
 {
   "name": "frakio-work",
   "productName": "Frakio Work",
-  "version": "1.4.0",
+  "version": "2.0.0-beta.1",
   "private": true,
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "description": "Frakio Work — a multi-runtime, multi-agent collaboration workspace.",
   "author": "MadsGao",
   "repository": {
@@ -26,13 +26,15 @@
     "build": "npm run typecheck && npm run build --workspace @frakio/web",
     "typecheck": "tsc -b",
     "check:syntax": "node --check apps/api/server.mjs && node --check apps/desktop/main.cjs && node --check bin/hermes-workbench-mcp.mjs",
-    "test": "node --test apps/api/*.test.mjs apps/api/lib/*.test.mjs apps/api/runtime/*.test.mjs apps/desktop/*.test.cjs scripts/*.test.mjs",
+    "test": "node --test --test-concurrency=4 apps/api/*.test.mjs apps/api/lib/*.test.mjs apps/api/runtime/*.test.mjs apps/desktop/*.test.cjs scripts/*.test.mjs",
     "test:bridge": "node scripts/run-bridge-tests.mjs",
     "test:telemetry": "node --test apps/api/telemetry.test.mjs",
     "test:smoke": "node scripts/smoke-api.mjs",
     "verify:desktop-package": "node scripts/verify-desktop-package.mjs",
     "test:smoke:managed-package": "node scripts/smoke-managed-package.mjs",
     "test:e2e:release": "node scripts/e2e-release.mjs",
+    "test:e2e:new-chat-layout": "node scripts/e2e-new-chat-layout.mjs",
+    "test:e2e:cloud-wallet": "node scripts/e2e-cloud-wallet.mjs",
     "test:e2e:settings": "node scripts/e2e-settings.mjs",
     "test:e2e:desktop-update": "node scripts/e2e-desktop-update-badge.mjs",
     "test:e2e:launch": "node scripts/e2e-launch.mjs",
@@ -82,6 +84,12 @@
   },
   "build": {
     "appId": "com.frakio.work",
+    "protocols": [
+      {
+        "name": "Frakio Work Login",
+        "schemes": ["frakio-work"]
+      }
+    ],
     "directories": {
       "output": "release"
     },

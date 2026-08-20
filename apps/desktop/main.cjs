@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, dialog, ipcMain, nativeTheme, shell } = require('electron');
+const { app, BrowserWindow, Menu, dialog, ipcMain, nativeTheme, shell, safeStorage } = require('electron');
 const { spawn } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
@@ -15,6 +15,9 @@ const { desktopRuntimeTarget } = require('./dev-runtime.cjs');
 const { createDesktopUpdateService } = require('./desktop-update.cjs');
 const { guardProcessOutput } = require('./stdio-guard.cjs');
 const { installBrowserWebviewSecurity, registerBrowserWebviewIpc } = require('./browser-webview.cjs');
+const { authPromptForMode, authRevocationTarget, buildLogoutUrl, callbackKey, callbackState, canRestoreAuthSession, createAuthSessionRefreshCoordinator, createPkce, findAuthCallback, isLogoutCallback, isPendingAuthValid, parseAuthCallback, parseLogoutCallback, toPublicAuthState } = require('./desktop-auth.cjs');
+const { createAuthLoopbackServer } = require('./desktop-auth-loopback.cjs');
+const { cloudAuthorizationParams, cloudTokenResourceParams, createCloudClient, createPublicCloudClient, createCloudProxy } = require('./desktop-cloud.cjs');
 
 const APP_NAME = 'Frakio Work';
 const DEFAULT_PORT = 8787;
@@ -33,6 +36,8 @@ let startupError = '';
 let startingPromise = null;
 let closeNoticeShown = false;
 let desktopUpdateService = null;
+let cloudProxy = null;
+let cloudProxyInfo = null;
 installBrowserWebviewSecurity(() => mainWindow);
 registerBrowserWebviewIpc(ipcMain, () => mainWindow);
 
@@ -46,6 +51,44 @@ const apiLogPath = path.join(logsDir, 'api.log');
 const managedServicePath = path.join(userHome, 'runtime', 'service.json');
 const desktopSessionSecretPath = path.join(userHome, 'runtime', 'desktop-session-secret');
 const SERVICE_PROTOCOL = 1;
+const AUTH_ENDPOINT = 'https://auth.frakio.com';
+const AUTH_CLIENT_ID = '1a5s6n6oa6luffyguii9g';
+const AUTH_LEGACY_REDIRECT_URI = 'frakio-work://auth/callback';
+const AUTH_LOGOUT_REDIRECT_URI = 'frakio-work://auth/logout-callback';
+const AUTH_END_SESSION_ENDPOINT = `${AUTH_ENDPOINT}/oidc/session/end`;
+const AUTH_LOGOUT_TIMEOUT_MS = 2 * 60 * 1000;
+const AUTH_REFRESH_TIMEOUT_MS = 15 * 1000;
+const AUTH_SESSION_PATH = path.join(userHome, 'runtime', 'auth-session.bin');
+const AUTH_PENDING_PATH = path.join(userHome, 'runtime', 'auth-pending.bin');
+const CLOUD_BASE_URL = String(process.env.FRAKIO_CLOUD_API_URL || 'https://api.frakio.com').replace(/\/$/, '');
+const CLOUD_SESSION_PATH = path.join(userHome, 'runtime', 'cloud-session.json');
+let authSession = null;
+let authPending = null;
+let authError = '';
+let authSwitching = false;
+let authGeneration = 0;
+let authPendingTimer = null;
+let authLogoutTimer = null;
+let authLoopbackServer = null;
+let pendingAuthCallback = '';
+let activeAuthCallbackKey = '';
+let activeAuthCallbackPromise = null;
+let completedAuthCallbackKey = '';
+let completedLogoutCallbackKey = '';
+
+pendingAuthCallback = findAuthCallback(process.argv);
+
+if (process.defaultApp && process.argv[1]) app.setAsDefaultProtocolClient('frakio-work', process.execPath, [path.resolve(process.argv[1])]);
+else app.setAsDefaultProtocolClient('frakio-work');
+
+app.on('open-url', (event, url) => {
+  event.preventDefault();
+  pendingAuthCallback = String(url || '');
+  if (app.isReady()) {
+    handleProtocolCallback(pendingAuthCallback);
+    showOrLoadMainWindow();
+  }
+});
 
 function ensureLogsDir() {
   fs.mkdirSync(logsDir, { recursive: true });
@@ -63,6 +106,455 @@ function appendApiLog(chunk) {
     ensureLogsDir();
     fs.appendFileSync(apiLogPath, chunk);
   } catch {}
+}
+
+function authPublicState() {
+  return toPublicAuthState({ session: authSession, pending: authPending, switching: authSwitching, error: authError });
+}
+
+function broadcastAuthState() {
+  for (const window of BrowserWindow.getAllWindows()) {
+    if (!window.isDestroyed()) window.webContents.send('frakio:auth-state-changed', authPublicState());
+  }
+}
+
+function saveAuthSession() {
+  if (!authSession || !safeStorage.isEncryptionAvailable()) return false;
+  fs.mkdirSync(path.dirname(AUTH_SESSION_PATH), { recursive: true });
+  const encrypted = safeStorage.encryptString(JSON.stringify(authSession));
+  fs.writeFileSync(AUTH_SESSION_PATH, encrypted);
+  return true;
+}
+
+function savePendingAuth() {
+  if (!authPending || !safeStorage.isEncryptionAvailable()) return false;
+  fs.mkdirSync(path.dirname(AUTH_PENDING_PATH), { recursive: true });
+  fs.writeFileSync(AUTH_PENDING_PATH, safeStorage.encryptString(JSON.stringify(authPending)));
+  return true;
+}
+
+function schedulePendingAuthExpiry() {
+  if (authPendingTimer) clearTimeout(authPendingTimer);
+  authPendingTimer = null;
+  if (!authPending) return;
+  const remaining = Math.max(0, 10 * 60 * 1000 - (Date.now() - Number(authPending.createdAt || 0)));
+  authPendingTimer = setTimeout(() => {
+    if (!authPending || isPendingAuthValid(authPending)) return;
+    clearPendingAuth();
+    authSwitching = false;
+    authError = '登录请求已超时，请重新登录。';
+    broadcastAuthState();
+  }, remaining + 25);
+  authPendingTimer.unref?.();
+}
+
+function loadPendingAuth() {
+  if (authPending || !safeStorage.isEncryptionAvailable()) return;
+  try {
+    authPending = JSON.parse(safeStorage.decryptString(fs.readFileSync(AUTH_PENDING_PATH)));
+    if (!isPendingAuthValid(authPending) || String(authPending.redirectUri || '').startsWith('http://127.0.0.1:')) clearPendingAuth();
+    else schedulePendingAuthExpiry();
+  } catch { clearPendingAuth(); }
+}
+
+function closeAuthLoopbackServer() {
+  const activeServer = authLoopbackServer;
+  authLoopbackServer = null;
+  if (!activeServer) return Promise.resolve();
+  return activeServer.close().catch((error) => {
+    writeDesktopLog(`Local auth callback shutdown failed: ${error?.message || error}`);
+  });
+}
+
+function clearPendingAuth() {
+  authPending = null;
+  if (authPendingTimer) clearTimeout(authPendingTimer);
+  authPendingTimer = null;
+  void closeAuthLoopbackServer();
+  try { fs.rmSync(AUTH_PENDING_PATH, { force: true }); } catch {}
+}
+
+function clearAuthLogoutTimer() {
+  if (authLogoutTimer) clearTimeout(authLogoutTimer);
+  authLogoutTimer = null;
+}
+
+function scheduleAuthLogoutTimeout() {
+  clearAuthLogoutTimer();
+  authLogoutTimer = setTimeout(() => {
+    if (!authSwitching) return;
+    authSwitching = false;
+    authError = '切换账号已超时，已保留当前账号。';
+    broadcastAuthState();
+  }, AUTH_LOGOUT_TIMEOUT_MS);
+  authLogoutTimer.unref?.();
+}
+
+function clearAuthSession() {
+  authSession = null;
+  try { fs.rmSync(AUTH_SESSION_PATH, { force: true }); } catch {}
+  broadcastAuthState();
+}
+
+function loadAuthSession() {
+  if (!safeStorage.isEncryptionAvailable()) return;
+  try {
+    const encrypted = fs.readFileSync(AUTH_SESSION_PATH);
+    authSession = JSON.parse(safeStorage.decryptString(encrypted));
+    if (!canRestoreAuthSession(authSession)) {
+      authSession = null;
+      try { fs.rmSync(AUTH_SESSION_PATH, { force: true }); } catch {}
+    } else {
+      writeAuthSessionDiagnostic('Restored Logto session', authSession);
+    }
+  } catch { authSession = null; }
+}
+
+function authUrlWithParams(params) {
+  const url = new URL('/oidc/auth', `${AUTH_ENDPOINT}/`);
+  Object.entries(params).forEach(([key, value]) => url.searchParams.set(key, value));
+  return url.toString();
+}
+
+async function startPkceLogin(mode = 'login') {
+  try {
+    authError = '';
+    const switching = mode === 'switch';
+    if (switching && !authSwitching) {
+      // Invalidate the old Cloud session before opening the account picker.
+      // The previous token is retained only in memory until this process exits;
+      // no new Cloud request may use it during the transition.
+      authSwitching = true;
+      authGeneration += 1;
+      broadcastAuthState();
+    }
+    await closeAuthLoopbackServer();
+    clearPendingAuth();
+    if (!safeStorage.isEncryptionAvailable()) throw new Error('系统安全存储不可用，暂时无法登录。');
+    const { verifier, challenge, state } = createPkce();
+    authLoopbackServer = await createAuthLoopbackServer({
+      onCallback: async (callbackUrl) => {
+        await handleAuthCallback(callbackUrl);
+        showOrLoadMainWindow();
+      },
+    });
+    const redirectUri = authLoopbackServer.redirectUri;
+    authPending = { verifier, state, redirectUri, createdAt: Date.now() };
+    if (!savePendingAuth()) throw new Error('系统安全存储不可用，无法开始登录。');
+    schedulePendingAuthExpiry();
+    const prompt = authPromptForMode(mode);
+    const url = authUrlWithParams({
+      client_id: AUTH_CLIENT_ID,
+      redirect_uri: redirectUri,
+      response_type: 'code',
+      ...(prompt ? { prompt } : {}),
+      ...cloudAuthorizationParams(),
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      state,
+    });
+    if (!isAllowedExternalUrl(url)) throw new Error('登录地址未通过安全校验。');
+    broadcastAuthState();
+    await shell.openExternal(url);
+    return { ok: true };
+  } catch (error) {
+    clearPendingAuth();
+    if (mode === 'switch') authSwitching = false;
+    authError = String(error?.message || '无法打开登录页面。');
+    broadcastAuthState();
+    throw error;
+  }
+}
+
+async function startAuthLogin(mode = 'login') {
+  if (mode !== 'switch' || !authSession?.user?.sub) return startPkceLogin(mode);
+  try {
+    authError = '';
+    authSwitching = true;
+    authGeneration += 1;
+    completedLogoutCallbackKey = '';
+    scheduleAuthLogoutTimeout();
+    broadcastAuthState();
+    const url = buildLogoutUrl({
+      endSessionEndpoint: AUTH_END_SESSION_ENDPOINT,
+      clientId: AUTH_CLIENT_ID,
+      postLogoutRedirectUri: AUTH_LOGOUT_REDIRECT_URI,
+    });
+    if (!isAllowedExternalUrl(url)) throw new Error('登出地址未通过安全校验。');
+    await shell.openExternal(url);
+    return { ok: true };
+  } catch (error) {
+    clearAuthLogoutTimer();
+    authSwitching = false;
+    authError = String(error?.message || '无法打开账号切换页面。');
+    broadcastAuthState();
+    throw error;
+  }
+}
+
+async function exchangeAuthCode(code, verifier, redirectUri) {
+  const response = await fetch(new URL('/oidc/token', `${AUTH_ENDPOINT}/`), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    signal: AbortSignal.timeout(AUTH_REFRESH_TIMEOUT_MS),
+    body: new URLSearchParams({ grant_type: 'authorization_code', client_id: AUTH_CLIENT_ID, redirect_uri: redirectUri, code, code_verifier: verifier, ...cloudTokenResourceParams() }),
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(payload.error_description || payload.error || `Logto 登录失败（${response.status}）。`);
+  return payload;
+}
+
+async function requestLogtoTokenRefresh(refreshToken) {
+  const response = await fetch(new URL('/oidc/token', `${AUTH_ENDPOINT}/`), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    signal: AbortSignal.timeout(AUTH_REFRESH_TIMEOUT_MS),
+    body: new URLSearchParams({ grant_type: 'refresh_token', client_id: AUTH_CLIENT_ID, refresh_token: refreshToken, ...cloudTokenResourceParams() }),
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error = new Error(payload.error_description || payload.error || 'Logto 登录续期失败。');
+    error.status = response.status;
+    error.oauthError = String(payload.error || '');
+    throw error;
+  }
+  return payload;
+}
+
+function writeAuthRefreshDiagnostic(detail) {
+  if (detail.event === 'refresh-start') {
+    writeDesktopLog(`Logto token refresh started: hasRefreshToken=${detail.hasRefreshToken === true} accessExpiresAt=${authExpiryLabel(detail.expiresAt)}`);
+    return;
+  }
+  if (detail.event === 'refresh-success') {
+    writeDesktopLog(`Logto token refresh succeeded: rotatedRefreshToken=${detail.rotatedRefreshToken === true} accessExpiresAt=${authExpiryLabel(detail.expiresAt)}`);
+    return;
+  }
+  if (detail.event === 'refresh-stale') {
+    writeDesktopLog('Ignored stale Logto token refresh result after the login session changed.');
+    return;
+  }
+  if (detail.event === 'refresh-failed') {
+    writeDesktopLog(`Logto token refresh failed: category=${detail.category || 'unknown'} oauthError=${detail.oauthError || 'none'} status=${Number(detail.status || 0)} requiresReauth=${detail.requiresReauth === true}`);
+  }
+}
+
+const authSessionRefreshCoordinator = createAuthSessionRefreshCoordinator({
+  getSnapshot: () => ({ session: authSession, generation: authGeneration }),
+  requestRefresh: requestLogtoTokenRefresh,
+  onRefreshed: (nextSession) => {
+    authSession = nextSession;
+    authError = '';
+    if (!saveAuthSession()) writeDesktopLog('Logto token refresh succeeded in memory but the encrypted session could not be saved.');
+    broadcastAuthState();
+  },
+  onPermanentFailure: (message) => {
+    authError = message;
+    clearAuthSession();
+  },
+  onTransientFailure: (message) => {
+    authError = message;
+    broadcastAuthState();
+  },
+  onDiagnostic: writeAuthRefreshDiagnostic,
+});
+
+async function refreshAuthSession() {
+  await authSessionRefreshCoordinator.refreshIfNeeded();
+  return authPublicState();
+}
+
+async function cloudAccessToken() {
+  await refreshAuthSession();
+  if (authSwitching) return '';
+  return String(authSession?.accessToken || '');
+}
+
+const cloudClient = createCloudClient({ baseUrl: CLOUD_BASE_URL, getAccessToken: cloudAccessToken, getIdentityToken: async () => String(authSession?.idToken || '') });
+const publicCloudClient = createPublicCloudClient({ baseUrl: CLOUD_BASE_URL });
+
+async function writeCloudSession() {
+  fs.mkdirSync(path.dirname(CLOUD_SESSION_PATH), { recursive: true });
+  let officialModels = [];
+  if (authSession?.user?.sub && cloudProxyInfo) {
+    officialModels = await cloudClient.json('/v1/models').catch((error) => {
+      writeDesktopLog(`Frakio Cloud model catalog failed: ${error?.message || error}`);
+      const status = Number(error?.status || 0);
+      if (status === 401 || status === 403) {
+        authError = status === 403 ? 'Frakio Cloud 权限不足，请检查账号角色。' : 'Frakio Cloud 暂时无法验证登录状态。';
+        broadcastAuthState();
+      }
+      return [];
+    });
+  }
+  const descriptor = authSession?.user?.sub && cloudProxyInfo
+    ? { authenticated: true, baseUrl: cloudProxyInfo.baseUrl, userSub: authSession.user.sub, models: officialModels, updatedAt: new Date().toISOString() }
+    : { authenticated: false, baseUrl: cloudProxyInfo?.baseUrl || '', updatedAt: new Date().toISOString() };
+  fs.writeFileSync(CLOUD_SESSION_PATH, JSON.stringify(descriptor));
+}
+
+async function startCloudProxy() {
+  if (cloudProxyInfo) return cloudProxyInfo;
+  cloudProxy = createCloudProxy({ client: cloudClient });
+  cloudProxyInfo = await cloudProxy.start();
+  await writeCloudSession();
+  return cloudProxyInfo;
+}
+
+function decodeJwtPayload(token) {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const encoded = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = encoded.padEnd(Math.ceil(encoded.length / 4) * 4, '=');
+    const payload = JSON.parse(Buffer.from(padded, 'base64').toString('utf8'));
+    return payload && typeof payload === 'object' ? payload : null;
+  } catch { return null; }
+}
+
+function authExpiryLabel(value) {
+  const timestamp = Number(value || 0);
+  return Number.isFinite(timestamp) && timestamp > 0 ? new Date(timestamp).toISOString() : 'unknown';
+}
+
+function writeAuthSessionDiagnostic(label, session) {
+  const scope = String(decodeJwtPayload(session?.accessToken)?.scope || '').trim();
+  writeDesktopLog(`${label}: hasRefreshToken=${Boolean(session?.refreshToken)} accessExpiresAt=${authExpiryLabel(session?.expiresAt)} scopes=${scope || 'none'}`);
+}
+
+async function fetchAuthUser(accessToken, idToken = '') {
+  const idClaims = decodeJwtPayload(idToken);
+  if (idClaims?.sub) {
+    return { sub: String(idClaims.sub), username: idClaims.username || idClaims.preferred_username || '', name: idClaims.name || idClaims.username || idClaims.preferred_username || '', email: idClaims.email || '', avatar: idClaims.picture || idClaims.avatar || '' };
+  }
+  const response = await fetch(new URL('/oidc/me', `${AUTH_ENDPOINT}/`), { headers: { Authorization: `Bearer ${accessToken}` } });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(payload.error || '无法读取 Logto 用户资料。');
+  return { sub: String(payload.sub || ''), username: payload.username || payload.preferred_username || '', name: payload.name || payload.username || payload.preferred_username || '', email: payload.email || '', avatar: payload.picture || payload.avatar || '' };
+}
+
+async function revokeAuthTokens(session) {
+  const { token, tokenTypeHint } = authRevocationTarget(session);
+  if (!token) return;
+  try {
+    await fetch(new URL('/oidc/token/revocation', `${AUTH_ENDPOINT}/`), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ token, token_type_hint: tokenTypeHint, client_id: AUTH_CLIENT_ID }),
+    });
+  } catch (error) {
+    writeDesktopLog(`Logto token revocation failed: ${error?.message || error}`);
+  }
+}
+
+async function completeAuthCallback(callbackUrl) {
+  loadPendingAuth();
+  if (!authPending) throw new Error('登录请求已失效，请重新登录。');
+  const redirectUri = authPending.redirectUri || AUTH_LEGACY_REDIRECT_URI;
+  const { code } = parseAuthCallback(callbackUrl, authPending.state, redirectUri);
+  const pending = authPending;
+  clearPendingAuth();
+  const tokens = await exchangeAuthCode(code, pending.verifier, redirectUri);
+  const user = await fetchAuthUser(tokens.access_token, tokens.id_token);
+  if (!user.sub) throw new Error('Logto 未返回用户身份。');
+  const previousSession = authSwitching ? authSession : null;
+  clearAuthLogoutTimer();
+  authSession = { accessToken: tokens.access_token, refreshToken: tokens.refresh_token || '', idToken: tokens.id_token || '', expiresAt: Date.now() + Number(tokens.expires_in || 3600) * 1000, user };
+  authSwitching = false;
+  authGeneration += 1;
+  writeAuthSessionDiagnostic('Received Logto session', authSession);
+  if (!saveAuthSession()) throw new Error('系统安全存储不可用，无法保存登录状态。');
+  authError = '';
+  if (previousSession) await revokeAuthTokens(previousSession);
+  await writeCloudSession();
+  broadcastAuthState();
+}
+
+async function handleAuthCallback(callbackUrl) {
+  pendingAuthCallback = String(callbackUrl || '');
+  const key = callbackKey(pendingAuthCallback);
+  if (key && key === activeAuthCallbackKey && activeAuthCallbackPromise) return activeAuthCallbackPromise;
+  if (key && key === completedAuthCallbackKey) return { ok: true, duplicate: true };
+  loadPendingAuth();
+  const incomingState = callbackState(pendingAuthCallback);
+  if (authPending?.state && incomingState && incomingState !== authPending.state) {
+    writeDesktopLog('Ignored stale Logto auth callback for a different authorization transaction.');
+    throw new Error('Logto 登录状态校验失败。');
+  }
+  if (!authPending && authSession?.user?.sub) {
+    writeDesktopLog('Ignored stale Logto auth callback after successful login.');
+    return { ok: true, duplicate: true };
+  }
+  activeAuthCallbackKey = key;
+  const operation = (async () => {
+    try {
+      await completeAuthCallback(pendingAuthCallback);
+      completedAuthCallbackKey = key;
+      pendingAuthCallback = '';
+      return { ok: true };
+    } catch (error) {
+      authSwitching = false;
+      if (error?.authCallbackTerminal) clearPendingAuth();
+      if (authSession?.user?.sub) {
+        const message = String(error?.message || '切换账号失败。');
+        writeDesktopLog(`Logto account switch failed; retained the current session: ${message}`);
+        pendingAuthCallback = '';
+        authError = `切换账号失败，已保留当前账号：${message}`;
+        broadcastAuthState();
+        throw error;
+      }
+      writeDesktopLog(`Logto auth callback failed: ${error?.message || error}`);
+      authError = String(error?.message || '登录失败，请重试。');
+      broadcastAuthState();
+      throw error;
+    } finally {
+      if (activeAuthCallbackKey === key) {
+        activeAuthCallbackKey = '';
+        activeAuthCallbackPromise = null;
+      }
+    }
+  })();
+  activeAuthCallbackPromise = operation;
+  return operation;
+}
+
+function handleLogoutCallback(callbackUrl) {
+  const key = String(callbackUrl || '');
+  if (!authSwitching || !key || key === completedLogoutCallbackKey) return;
+  completedLogoutCallbackKey = key;
+  try {
+    parseLogoutCallback(callbackUrl);
+  } catch (error) {
+    clearAuthLogoutTimer();
+    authSwitching = false;
+    authError = `账号切换未完成，已保留当前账号：${String(error?.message || '登出失败。')}`;
+    broadcastAuthState();
+    return;
+  }
+  clearAuthLogoutTimer();
+  void startPkceLogin('switch').catch((error) => {
+    authSwitching = false;
+    authError = `账号切换未完成，已保留当前账号：${String(error?.message || '无法重新登录。')}`;
+    broadcastAuthState();
+  });
+}
+
+function handleProtocolCallback(callbackUrl) {
+  if (isLogoutCallback(callbackUrl)) handleLogoutCallback(callbackUrl);
+  else void handleAuthCallback(callbackUrl).catch(() => {});
+}
+
+async function revokeAndClearAuthSession() {
+  const previousSession = authSession;
+  clearPendingAuth();
+  clearAuthLogoutTimer();
+  authError = '';
+  authSwitching = false;
+  authGeneration += 1;
+  clearAuthSession();
+  await writeCloudSession();
+  await revokeAuthTokens(previousSession);
+  return { ok: true };
 }
 
 // Electron inherits the launcher's stdout/stderr. Those pipes can disappear
@@ -296,6 +788,7 @@ async function startApi() {
       FRAKIO_WORK_ARCH: process.arch,
       FRAKIO_WORK_BUILD_CHANNEL: app.isPackaged ? 'production' : 'development',
       FRAKIO_WORK_HOME: userHome,
+      FRAKIO_CLOUD_SESSION_PATH: CLOUD_SESSION_PATH,
       FRAKIO_WORK_APP_ROOT: root,
       FRAKIO_WORK_WEB_DIST: resourcePath('dist'),
       PATH: runtimePath(),
@@ -389,7 +882,9 @@ function createWindow() {
     show: false,
     backgroundColor: process.platform === 'darwin' ? '#00000000' : '#f7faf8',
     titleBarStyle: 'hidden',
-    trafficLightPosition: { x: 18, y: 18 },
+    // Keep the native traffic lights aligned with the 38px Frakio titlebar.
+    // LobeHub uses a 12px horizontal inset; center the controls vertically.
+    trafficLightPosition: { x: 12, y: 13 },
     acceptFirstMouse: true,
     ...(process.platform === 'darwin' ? {
       vibrancy: 'sidebar',
@@ -661,6 +1156,30 @@ ipcMain.handle('frakio:open-external', async (_event, targetUrl) => {
   return { ok: true };
 });
 
+ipcMain.handle('frakio:auth-state', () => refreshAuthSession());
+ipcMain.handle('frakio:auth-login', (_event, mode) => startAuthLogin(mode === 'switch' ? 'switch' : 'login'));
+ipcMain.handle('frakio:auth-logout', () => revokeAndClearAuthSession());
+ipcMain.handle('frakio:cloud-account', async () => {
+  if (authSwitching || !authSession?.user?.sub) return { authenticated: false, wallet: null, profile: null, userSub: null };
+  const [profile, wallet] = await Promise.all([cloudClient.json('/v1/me'), cloudClient.json('/v1/wallet')]);
+  return { authenticated: true, profile, wallet, userSub: authSession.user.sub };
+});
+ipcMain.handle('frakio:cloud-usage', async (_event, input) => {
+  if (authSwitching || !authSession?.user?.sub) return { items: [], nextCursor: null, userSub: null };
+  const options = typeof input === 'number' ? { limit: input } : (input || {});
+  const params = new URLSearchParams({ limit: String(Math.max(1, Math.min(200, Number(options.limit) || 50))) });
+  for (const key of ['cursor', 'from', 'to']) if (options[key]) params.set(key, String(options[key]));
+  const result = await cloudClient.json(`/v1/usage?${params.toString()}`);
+  return { ...result, userSub: authSession?.user?.sub || null };
+});
+ipcMain.handle('frakio:cloud-models', async () => {
+  return publicCloudClient.models();
+});
+ipcMain.handle('frakio:cloud-voucher-redeem', async (_event, code) => {
+  if (!authSession?.user?.sub) throw Object.assign(new Error('请先登录 Frakio 账号。'), { status: 401 });
+  return cloudClient.json('/v1/vouchers/redeem', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: String(code || '') }) });
+});
+
 ipcMain.handle('frakio:get-update-state', () => desktopUpdateService?.getState() || {
   supported: false,
   packaged: app.isPackaged,
@@ -678,12 +1197,15 @@ ipcMain.handle('frakio:download-update', () => desktopUpdateService?.downloadUpd
 ipcMain.handle('frakio:cancel-update-download', () => desktopUpdateService?.cancelDownload());
 ipcMain.handle('frakio:open-downloaded-update', () => desktopUpdateService?.openDownloadedInstaller());
 
-app.on('second-instance', () => {
+app.on('second-instance', (_event, commandLine) => {
+  const callback = findAuthCallback(commandLine);
+  if (callback) handleProtocolCallback(callback);
   showOrLoadMainWindow();
 });
 
 app.on('before-quit', () => {
   quitting = true;
+  void closeAuthLoopbackServer();
 });
 
 app.on('window-all-closed', () => {
@@ -699,7 +1221,11 @@ function showOrLoadMainWindow() {
 }
 
 app.whenReady().then(async () => {
+  loadAuthSession();
+  loadPendingAuth();
+  if (pendingAuthCallback) handleProtocolCallback(pendingAuthCallback);
   ensureLogsDir();
+  await startCloudProxy();
   nativeTheme.themeSource = 'system';
   nativeTheme.on('updated', () => {
     const state = appearanceState(nativeTheme);
@@ -733,4 +1259,5 @@ app.on('will-quit', async (event) => {
     await stopApi();
     app.exit(0);
   }
+  if (cloudProxy) await cloudProxy.close().catch(() => {});
 });

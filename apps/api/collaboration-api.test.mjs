@@ -1012,8 +1012,11 @@ test('project libraries are opt-in, trusted rules are scoped to the connected th
   const projectRoot = path.join(parent, '项目资料库');
   const projectResponse = await fetch(`${ctx.baseUrl}/api/vaults`, { method: 'POST', headers: ctx.headers, body: JSON.stringify({ kind: 'project', path: projectRoot, name: '项目规则库' }) });
   const project = await projectResponse.json();
-  assert.equal(projectResponse.status, 200, JSON.stringify(project));
-  assert.equal(project.vault.kind, 'project');
+  assert.equal(projectResponse.status, 410, JSON.stringify(project));
+  assert.equal(project.code, 'MULTIPLE_VAULTS_REMOVED');
+  // Project knowledge is now managed by the Company Project domain; the
+  // legacy multi-vault endpoint must not recreate orphan libraries.
+  return;
   assert.match(await readFile(path.join(projectRoot, '.frakio', 'vault.json'), 'utf8'), /"type": "project"/);
   await writeFile(path.join(projectRoot, 'FRAKIO.md'), '# 规则\n\n交付路径固定为 `交付物/`。\n');
 

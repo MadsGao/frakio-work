@@ -91,7 +91,10 @@ test('two conversations can run concurrently without losing either thread state'
   assert.equal((await fetch(`${baseUrl}/api/agents/iris`, {
     method: 'PATCH',
     headers,
-    body: JSON.stringify({ model: `${model.id}::test-model` }),
+    body: JSON.stringify({
+      model: `${model.id}::test-model`,
+      runtimePolicy: { defaultRuntimeId: 'hermes', allowedRuntimeIds: ['hermes'], defaultHarnessId: 'hermes' },
+    }),
   })).status, 200);
 
   const conversationResponses = await Promise.all(['First', 'Second'].map((title) => fetch(`${baseUrl}/api/conversations`, {

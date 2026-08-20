@@ -95,7 +95,7 @@
 }
 
 .mac-desktop-shell.workspace-surface-mode .workspace-surface-content {
-  padding-top: calc(var(--scroll-boundary-fade-size) + 50px);
+  padding-top: calc(var(--scroll-boundary-fade-size) + var(--ui-workspace-content-top));
 }
 
 .workspace-surface-content > :first-child {
@@ -222,13 +222,14 @@
 
 @media (prefers-reduced-motion: no-preference) and (min-width: 761px) {
   .mac-desktop-shell.shell-surface-transitioning {
-    transition:
-      grid-template-columns .36s cubic-bezier(.2, .8, .2, 1),
-      padding-top .36s cubic-bezier(.2, .8, .2, 1);
+    transition: grid-template-columns .36s cubic-bezier(.2, .8, .2, 1);
   }
 
-  .mac-desktop-shell.shell-surface-transitioning > .main {
-    transition: height .36s cubic-bezier(.2, .8, .2, 1);
+  .mac-desktop-shell.shell-surface-transitioning > .main,
+  .mac-desktop-shell.shell-surface-transitioning > .context {
+    transition:
+      margin-top .36s cubic-bezier(.2, .8, .2, 1),
+      height .36s cubic-bezier(.2, .8, .2, 1);
   }
 }
 
@@ -274,7 +275,7 @@
 /* The Electron window chrome lives above the page, so settings controls begin
    below its fixed drag band instead of competing with it while scrolling. */
 .mac-desktop-shell.settings-mode .settings-content {
-  padding-top: calc(var(--scroll-boundary-fade-size) + 50px);
+  padding-top: var(--ui-settings-content-top, 24px);
 }
 
 .app.settings-mode .settings-content > *,
@@ -3590,5 +3591,65 @@
 
   .vault-row-actions {
     justify-self: start;
+  }
+}
+
+/* Workspace surfaces use the same temporary primary-rail drawer as a
+   conversation when the desktop viewport is narrowed below the mobile
+   breakpoint. This final rule intentionally overrides the legacy hide rule. */
+@media (max-width: 760px) {
+  .app.workspace-surface-mode.sidebar-auto-collapsed.mac-sidebar-overlay-visible > .persistent-primary-rail {
+    position: fixed;
+    top: var(--ui-primary-rail-top);
+    bottom: var(--ui-primary-rail-bottom);
+    left: var(--ui-window-inset);
+    z-index: 300;
+    display: flex;
+    width: var(--sidebar-width);
+    height: auto;
+    margin: 0;
+    padding: 0 12px;
+    filter: none;
+    pointer-events: auto;
+    color: var(--space-rail-text, var(--space-text));
+    background: var(--mac-drawer-surface);
+    border: 1px solid var(--mac-border);
+    border-radius: 12px;
+    box-shadow: 0 24px 58px var(--mac-shadow), inset 0 1px 0 rgb(255 255 255 / 10%);
+    opacity: 0;
+    transform: translateX(-14px);
+    backdrop-filter: blur(18px) saturate(1.08);
+    -webkit-backdrop-filter: blur(18px) saturate(1.08);
+    transition: opacity .2s ease-out, transform .22s cubic-bezier(.2, .8, .2, 1);
+    -webkit-app-region: no-drag;
+  }
+
+  .app.workspace-surface-mode.sidebar-auto-collapsed.mac-sidebar-overlay-open > .persistent-primary-rail {
+    opacity: 1;
+    transform: translateX(0);
+  }
+
+  .app.workspace-surface-mode.sidebar-auto-collapsed.mac-sidebar-overlay-closing > .persistent-primary-rail {
+    opacity: 0;
+    transform: translateX(-14px);
+    pointer-events: none;
+  }
+
+  .app.workspace-surface-mode > .persistent-primary-rail .sidebar-scroll {
+    gap: 12px;
+    padding: var(--scroll-boundary-fade-size) 0;
+  }
+
+  .app.workspace-surface-mode > .persistent-primary-rail .rail-section {
+    gap: 4px;
+  }
+
+  .app.workspace-surface-mode > .persistent-primary-rail .rail-list {
+    gap: 2px;
+  }
+
+  .app.workspace-surface-mode > .persistent-primary-rail :is(.rail-main, .rail-subitem .rail-main) {
+    padding-inline: 7px;
+    border-radius: 7px;
   }
 }

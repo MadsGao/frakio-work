@@ -252,7 +252,70 @@ const toolSchemas = {
     kind: Type.Optional(Type.Union([Type.Literal('personal_fact'), Type.Literal('preference'), Type.Literal('agent_experience'), Type.Literal('project_fact'), Type.Literal('project_decision'), Type.Literal('project_rule')])),
     confidence: Type.Optional(Type.Number()),
   }),
-  frakio_agent_handoff: Type.Object({ targetAgentId: Type.String(), reason: Type.String() }),
+  frakio_agent_handoff: Type.Object({ targetAgentId: Type.String(), objective: Type.String(), reason: Type.String() }),
+  frakio_agent_create: Type.Object({
+    name: Type.String(), role: Type.String(), scope: Type.Optional(Type.String()), soul: Type.Optional(Type.String()),
+    notes: Type.Optional(Type.String()), model: Type.Optional(Type.String()), defaultRuntimeId: Type.Optional(Type.String()),
+    defaultHarnessId: Type.Optional(Type.String()), projectId: Type.Optional(Type.String()), idempotencyKey: Type.String(),
+  }),
+  frakio_agent_notify_user: Type.Object({ exchangeId: Type.String() }),
+  frakio_goal_draft_create: Type.Object({
+    title: Type.String(),
+    description: Type.Optional(Type.String()),
+    desiredOutcome: Type.Optional(Type.String()),
+    priority: Type.Optional(Type.Union([Type.Literal('low'), Type.Literal('normal'), Type.Literal('high'), Type.Literal('critical')])),
+    dueAt: Type.Optional(Type.String()),
+    parentGoalId: Type.Optional(Type.String()),
+    metrics: Type.Optional(Type.Array(Type.Object({
+      id: Type.Optional(Type.String()),
+      name: Type.String(),
+      current: Type.Optional(Type.Number()),
+      target: Type.Number(),
+      unit: Type.Optional(Type.String()),
+      weight: Type.Optional(Type.Number()),
+    }))),
+    idempotencyKey: Type.String(),
+  }),
+  frakio_goal_status_update: Type.Object({
+    goalId: Type.String(),
+    action: Type.Union([Type.Literal('pause'), Type.Literal('resume'), Type.Literal('risk'), Type.Literal('clear-risk'), Type.Literal('achieve')]),
+    expectedRevision: Type.Number(),
+    idempotencyKey: Type.String(),
+    note: Type.Optional(Type.String()),
+  }),
+  frakio_project_proposal_create: Type.Object({
+    title: Type.String(), description: Type.Optional(Type.String()), desiredOutcome: Type.Optional(Type.String()),
+    idempotencyKey: Type.String(),
+  }),
+  frakio_project_status_update: Type.Object({
+    projectId: Type.String(), action: Type.Union([
+      Type.Literal('submit'), Type.Literal('pause'), Type.Literal('resume'), Type.Literal('block'), Type.Literal('unblock'),
+      Type.Literal('lead-review'), Type.Literal('max-review'), Type.Literal('revise'), Type.Literal('publish'), Type.Literal('fail'),
+      Type.Literal('archive'), Type.Literal('cancel'),
+    ]),
+    expectedRevision: Type.Number(), idempotencyKey: Type.String(), note: Type.Optional(Type.String()),
+  }),
+  frakio_employee_experience_submit: Type.Object({
+    employeeId: Type.String(), projectId: Type.String(), taskId: Type.Optional(Type.String()), deliverableId: Type.Optional(Type.String()), title: Type.String(), summary: Type.String(), claimedOutcome: Type.Optional(Type.String()),
+    evidence: Type.Array(Type.Object({ type: Type.Optional(Type.String()), id: Type.Optional(Type.String()), note: Type.Optional(Type.String()) })), idempotencyKey: Type.String(),
+  }),
+  frakio_employee_experience_verify: Type.Object({ employeeId: Type.String(), experienceId: Type.String(), decision: Type.Union([Type.Literal('verify'), Type.Literal('dispute'), Type.Literal('reject')]), note: Type.Optional(Type.String()), idempotencyKey: Type.String() }),
+  frakio_employee_experience_arbitrate: Type.Object({ employeeId: Type.String(), experienceId: Type.String(), decision: Type.Union([Type.Literal('accept'), Type.Literal('reject')]), note: Type.Optional(Type.String()), idempotencyKey: Type.String() }),
+  frakio_employee_experience_publish: Type.Object({ employeeId: Type.String(), experienceId: Type.String(), idempotencyKey: Type.String() }),
+  frakio_discussion_create: Type.Object({
+    title: Type.String(), body: Type.Optional(Type.String()), summary: Type.Optional(Type.String()),
+    scope: Type.Optional(Type.Union([Type.Literal('company'), Type.Literal('project'), Type.Literal('goal')])),
+    scopeId: Type.Optional(Type.String()),
+    type: Type.Optional(Type.Union([Type.Literal('discussion'), Type.Literal('meeting'), Type.Literal('blocker'), Type.Literal('decision')])),
+    participantEmployeeIds: Type.Optional(Type.Array(Type.String())), idempotencyKey: Type.String(),
+  }),
+  frakio_discussion_post: Type.Object({
+    discussionId: Type.String(), body: Type.String(), parentId: Type.Optional(Type.String()),
+    kind: Type.Optional(Type.Union([Type.Literal('comment'), Type.Literal('question'), Type.Literal('proposal'), Type.Literal('blocker'), Type.Literal('status')])),
+    idempotencyKey: Type.String(),
+  }),
+  frakio_discussion_escalate: Type.Object({ discussionId: Type.String(), reason: Type.String(), idempotencyKey: Type.String() }),
+  frakio_discussion_resolve: Type.Object({ discussionId: Type.String(), resolution: Type.String(), idempotencyKey: Type.String() }),
   frakio_knowledge_search: Type.Object({ query: Type.String(), limit: Type.Optional(Type.Number()) }),
   frakio_knowledge_read: Type.Object({ path: Type.String() }),
   frakio_knowledge_status: Type.Object({}),
@@ -268,12 +331,17 @@ const toolSchemas = {
   frakio_task_complete: Type.Object({ taskId: Type.String(), summary: Type.String() }),
 };
 
+const toolDescriptions = {
+  frakio_agent_create: 'Only Max may use this. Create one new Agent when the confirmed project has a capability gap, then optionally add that Agent to the current project. Reuse an existing Agent whenever possible.',
+  frakio_project_proposal_create: 'Create a minimal project card for user confirmation as Iris or Max. Include only title, task description, and desired outcome. Leave the project lead unassigned; Max assigns an existing Agent after confirmation.',
+};
+
 function customTools(context) {
   return Object.entries(toolSchemas).map(([name, parameters]) => ({
     name,
     label: name.replace(/^frakio_/, '').replaceAll('_', ' '),
-    description: `Use Frakio Work's canonical ${name.replace(/^frakio_/, '').replaceAll('_', ' ')} service.`,
-    promptSnippet: `${name}: access Frakio Work state instead of creating a private copy.`,
+    description: toolDescriptions[name] || `Use Frakio Work's canonical ${name.replace(/^frakio_/, '').replaceAll('_', ' ')} service.`,
+    promptSnippet: toolDescriptions[name] || `${name}: access Frakio Work state instead of creating a private copy.`,
     parameters,
     executionMode: name.includes('search') || name.includes('read') || name.includes('get') ? 'parallel' : 'sequential',
     async execute(_toolCallId, params) {
@@ -301,7 +369,7 @@ function systemPrompt(snapshot, contextPacket) {
   const personalKnowledge = (contextPacket?.personalKnowledge || []).map((entry) => `- ${entry.relativePath}: ${entry.summary || ''}`).join('\n') || '- None';
   const projectRules = (contextPacket?.projectRules || []).map((entry) => `### ${entry.relativePath}\n${entry.content}`).join('\n\n') || '- No project library is connected.';
   const projectKnowledge = (contextPacket?.projectKnowledge || contextPacket?.knowledge || []).map((entry) => `- ${entry.relativePath}: ${entry.summary || ''}`).join('\n') || '- None';
-  const delivery = contextPacket?.delivery ? `\nProject delivery contract:\nWorkspace root: ${contextPacket.delivery.workspaceRoot}\nWrite this task's user-facing files to: ${contextPacket.delivery.deliveryPath}\n` : '';
+  const delivery = contextPacket?.delivery ? `\nProject delivery contract:\nWorkspace root: ${contextPacket.delivery.workspaceRoot}\nWrite this task's user-facing files to: ${contextPacket.delivery.deliveryPath}\nOnly publish artifacts from inside the workspace root. If the user also requested a copy outside the workspace, keep the workspace copy as the published artifact and record the external path only as delivery evidence.\n` : '';
   const contextV2 = renderContextPacketV2(contextPacket);
   return `You are ${snapshot.name}, a Frakio Work Agent.
 

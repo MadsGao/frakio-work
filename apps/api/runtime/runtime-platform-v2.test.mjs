@@ -6,7 +6,7 @@ import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { normalizeRuntimeAdapter } from './adapter-contract.mjs';
 import { compileContextDelta, contextPacketForAdapter } from './context-compiler.mjs';
-import { decideToolIntent, permissionPolicySnapshot } from './permission-broker.mjs';
+import { createToolIntent, decideToolIntent, permissionPolicySnapshot, shellCommandIsReadOnly } from './permission-broker.mjs';
 import { createRuntimePlatform } from './platform.mjs';
 import { createRuntimeHostController } from './host-controller.mjs';
 import { createRuntimeExecutionRealm } from './execution-realm.mjs';
@@ -64,14 +64,48 @@ test('Runtime Host Controller creates the Host Run before starting the native ru
     agent: { id: 'agent-host', name: 'Host Agent', runtimePolicy: {} }, runtimeId: 'hermes', workspace: null,
     profileSnapshot: { revision: 'profile-host' }, message: 'hello', permissionMode: 'smart',
     modelRoute: { routeRevision: 'route-host', providerCredentialRevision: 'credential-host', modelId: 'model-host' },
-  }, { turnId: 'turn-host', modelId: 'model-host' });
+  }, { turnId: 'turn-host', modelId: 'model-host', companyProjectId: 'project-host' });
   assert.equal(hosted.run.status, 'queued');
+  assert.equal(hosted.run.companyProjectId, 'project-host');
   assert.equal(hosted.run.metadata.agentName, 'Host Agent');
   assert.match(hosted.run.id, /^runtime_run_/);
   const started = await controller.dispatch(hosted.prepared, hosted.run, { prompt: 'hello' });
   assert.equal(observedStartingRun.status, 'queued');
   assert.equal(started.run.nativeRunId, 'native-run');
   assert.equal(started.run.nativeTurnId, 'native-turn');
+});
+
+test('a synchronous native failure cannot be revived by the start acceptance callback', async (t) => {
+  const { store } = await storeFixture('frakio-host-terminal-before-acceptance-');
+  t.after(() => store.close());
+  let controller;
+  const adapter = {
+    async startRun(input) {
+      controller.finish(input.runId, 'failed', { error: 'native session expired', nativeTerminal: true });
+      return { nativeRunId: 'late-native-run', nativeSessionId: 'late-native-session', nativeTurnId: 'late-native-turn' };
+    },
+  };
+  const registry = {
+    get: () => ({ id: 'claude', capabilities: { streaming: true, tools: true, approvals: true } }),
+    detect: async () => ({ status: 'ready', installed: true, version: '1.0.0', checkedAt: new Date().toISOString() }),
+  };
+  const platform = createRuntimePlatform({
+    store, registry, adapters: new Map([['claude', adapter]]),
+    contextFactory: async () => ({ memory: [], handoff: { recentConversation: [] } }), skillResolver: async () => ({}),
+  });
+  controller = createRuntimeHostController({ platform, store });
+  const hosted = await controller.begin({
+    state: { features: {} }, threadId: 'thread-terminal-race', thread: { id: 'thread-terminal-race' },
+    agent: { id: 'max', name: 'Max', runtimePolicy: {} }, runtimeId: 'claude', workspace: null,
+    profileSnapshot: { revision: 'profile-terminal-race' }, message: 'review', permissionMode: 'smart',
+    modelRoute: { routeRevision: 'route-terminal-race', providerCredentialRevision: 'credential-terminal-race', modelId: 'model-terminal-race' },
+  }, { turnId: 'turn-terminal-race', modelId: 'model-terminal-race' });
+
+  const dispatched = await controller.dispatch(hosted.prepared, hosted.run, { prompt: 'review' });
+  assert.equal(dispatched.run.status, 'failed');
+  assert.equal(dispatched.run.error, 'native session expired');
+  assert.equal(dispatched.run.nativeRunId, '');
+  assert.equal(store.getSession(hosted.run.sessionId).nativeSessionId, '');
 });
 
 test('Host interruption is durable before a native Run ID exists and terminal state is single-writer', async (t) => {
@@ -288,6 +322,30 @@ test('Permission Broker preserves product semantics and hard boundaries', () => 
   assert.equal(decideToolIntent({ category: 'publish', action: 'send', effect: 'persistent_mutation' }, permissionPolicySnapshot({ mode: 'off', planMode: true })).decision, 'deny');
 });
 
+test('Permission Broker recognizes local inspection commands without weakening shell boundaries', () => {
+  assert.equal(shellCommandIsReadOnly('find /workspace/deliverables -maxdepth 2 -type f -print'), true);
+  assert.equal(shellCommandIsReadOnly('git -C /workspace status --short'), true);
+  assert.equal(shellCommandIsReadOnly("sed -n '1,80p' /workspace/result.md"), true);
+  assert.equal(shellCommandIsReadOnly("test -f /workspace/result.md && printf 'ok\\n' && grep -q '^# ' /workspace/result.md"), true);
+  assert.equal(shellCommandIsReadOnly('find /workspace -type f -delete'), false);
+  assert.equal(shellCommandIsReadOnly('cat result.md > copy.md'), false);
+  assert.equal(shellCommandIsReadOnly('rg TODO . | head'), false);
+  const inspection = { category: 'command', action: 'Bash', effect: 'observe', mutating: false };
+  assert.equal(decideToolIntent(inspection, permissionPolicySnapshot({ mode: 'smart' })).decision, 'allow');
+});
+
+test('Permission Broker treats Frakio project artifact registration as an internal write', () => {
+  const intent = createToolIntent({
+    action: 'mcp__frakio__hermes_workbench_collaboration_artifact_publish',
+    category: 'publish',
+    effect: 'persistent_mutation',
+  });
+  assert.equal(intent.category, 'write');
+  assert.equal(intent.externalPublish, false);
+  assert.equal(intent.irreversible, false);
+  assert.equal(decideToolIntent(intent, permissionPolicySnapshot({ mode: 'smart' })).decision, 'allow');
+});
+
 test('Event Journal storage deduplicates retried native events', async (t) => {
   const { store } = await storeFixture('frakio-runtime-events-');
   t.after(() => store.close());
@@ -314,6 +372,26 @@ test('Event Journal storage deduplicates retried native events', async (t) => {
     error: '',
     updatedAt: next.createdAt,
   });
+});
+
+test('late native events cannot move a terminal Run back to running', async (t) => {
+  const { store } = await storeFixture('frakio-runtime-terminal-late-event-');
+  t.after(() => store.close());
+  const session = store.upsertSession({ runtimeId: 'claude', threadId: 'thread-terminal', agentId: 'max', laneType: 'chat', laneId: 'thread-terminal' });
+  const run = store.createRun({ sessionId: session.id, runtimeId: 'claude', threadId: 'thread-terminal', agentId: 'max', turnId: 'turn-terminal', status: 'running' });
+  const platform = createRuntimePlatform({
+    store,
+    registry: { get: () => ({ id: 'claude', capabilities: {} }), detect: async () => ({ installed: true, status: 'ready' }) },
+    contextFactory: async () => ({ memory: [], handoff: {} }),
+    skillResolver: async () => ({}),
+  });
+  createRuntimeHostController({ platform, store });
+
+  platform.ingestEvent(run.id, { event: { type: 'run.failed', payload: { error: 'No conversation found with session ID: stale' } } });
+  platform.ingestEvent(run.id, { event: { type: 'approval.requested', payload: { approvalId: 'late-approval' } } });
+
+  assert.equal(store.getRun(run.id).status, 'failed');
+  assert.equal(store.eventsAfter(run.id).filter((event) => event.type === 'approval.requested').length, 0);
 });
 
 test('approval presentation exposes one normalized identifier after native replay', async (t) => {
@@ -453,7 +531,7 @@ test('Skill resolution respects scope precedence and rejects same-scope content 
   assert.throws(() => resolveSkillSet({ teamSkills: [team, { ...team, version: '2', contentHash: 'other' }] }), { code: 'SKILL_CONTENT_CONFLICT' });
 });
 
-test('schema v4 sessions migrate idempotently into chat lanes', async () => {
+test('schema v4 sessions migrate idempotently into chat lanes at the current schema', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'frakio-runtime-migration-'));
   const file = path.join(root, 'frakio.db');
   const legacy = new DatabaseSync(file);
@@ -478,7 +556,7 @@ test('schema v4 sessions migrate idempotently into chat lanes', async () => {
   legacy.close();
 
   const migrated = createRuntimeStore(file);
-  assert.equal(migrated.schemaVersion, 19);
+  assert.equal(migrated.schemaVersion, 30);
   assert.ok(migrated.migrationBackupPath);
   await access(migrated.migrationBackupPath);
   assert.equal(migrated.getSession('legacy-session').laneType, 'chat');
@@ -491,7 +569,7 @@ test('schema v4 sessions migrate idempotently into chat lanes', async () => {
   reopened.close();
 });
 
-test('schema v17 Work Task states migrate to the collaboration contract', async () => {
+test('schema v17 Work Task states migrate to the collaboration contract at the current schema', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'frakio-work-task-status-migration-'));
   const file = path.join(root, 'frakio.db');
   const initial = createRuntimeStore(file);
@@ -506,7 +584,7 @@ test('schema v17 Work Task states migrate to the collaboration contract', async 
   legacy.close();
 
   const migrated = createRuntimeStore(file);
-  assert.equal(migrated.schemaVersion, 19);
+  assert.equal(migrated.schemaVersion, 30);
   assert.equal(migrated.getWorkTask(planned.id).status, 'pending_confirmation');
   assert.equal(migrated.getWorkTask(blocked.id).status, 'waiting_dependency');
   assert.ok(migrated.migrationBackupPath);

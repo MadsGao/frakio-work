@@ -19,17 +19,25 @@ export function classifyMemoryCandidate(input = {}) {
   const suppliedConfidence = Math.max(0, Math.min(1, Number(input.confidence ?? 0.5)));
   const projectSignal = Boolean(input.vaultId && PROJECT_SIGNAL_RE.test(fact));
 
-  if (requested && ['user', 'agent', 'vault', 'thread'].includes(requested)) {
+  if (requested && ['user', 'agent', 'company', 'project', 'vault', 'thread'].includes(requested)) {
     if (requested === 'user' && !userGrounded) return { scope: 'thread', kind: 'fact', confidence: Math.min(0.49, Number(input.confidence ?? 0.4)), requiresReview: true };
     if (requested === 'vault' && !input.vaultId) return { scope: 'thread', kind: 'fact', confidence: Math.min(0.49, Number(input.confidence ?? 0.4)), requiresReview: true };
+    if (requested === 'company' && !input.companyId) return { scope: 'thread', kind: 'fact', confidence: Math.min(0.49, Number(input.confidence ?? 0.4)), requiresReview: true };
+    if (requested === 'project' && !input.projectId) return { scope: 'thread', kind: 'fact', confidence: Math.min(0.49, Number(input.confidence ?? 0.4)), requiresReview: true };
     const trusted = requested === 'thread' || userGrounded || (requested === 'agent' && verifiedTask);
-    return { scope: requested, kind: input.kind || (requested === 'agent' ? 'agent_experience' : requested === 'vault' ? 'project_fact' : requested === 'user' ? 'personal_fact' : 'fact'), confidence: suppliedConfidence || 0.7, requiresReview: !trusted || suppliedConfidence < 0.85 };
+    const defaultKind = requested === 'agent' ? 'agent_experience' : requested === 'company' ? 'company_fact' : requested === 'project' || requested === 'vault' ? 'project_fact' : requested === 'user' ? 'personal_fact' : 'fact';
+    return { scope: requested, kind: input.kind || defaultKind, confidence: suppliedConfidence || 0.7, requiresReview: !trusted || suppliedConfidence < 0.85 };
   }
 
-  if (projectSignal) {
+  if (input.companyId && /公司|组织|全局|company|organization|policy|治理/iu.test(fact) && !input.projectId) {
+    const kind = /规则|流程|分工|角色|policy|governance|rule/iu.test(fact) ? 'company_rule' : /决定|确认|采用|decision|approved/iu.test(fact) ? 'company_decision' : 'company_fact';
+    const confidence = Number(input.confidence ?? (userGrounded ? 0.88 : 0.7));
+    return { scope: 'company', kind, confidence, requiresReview: !userGrounded || confidence < 0.85 };
+  }
+  if (input.projectId || projectSignal) {
     const kind = /规则|流程|分工|角色|sop|workflow|role/iu.test(fact) ? 'project_rule' : /决定|确认|采用|decision|approved/iu.test(fact) ? 'project_decision' : 'project_fact';
     const confidence = Number(input.confidence ?? (userGrounded ? 0.88 : 0.7));
-    return { scope: 'vault', kind, confidence, requiresReview: !userGrounded || confidence < 0.85 };
+    return { scope: input.projectId ? 'project' : 'vault', kind, confidence, requiresReview: !userGrounded || confidence < 0.85 };
   }
   if (origin === 'agent' && AGENT_EXPERIENCE_RE.test(fact)) {
     const confidence = Number(input.confidence ?? (verifiedTask ? 0.88 : 0.68));
@@ -43,6 +51,8 @@ export function routeMemoryCandidate(ledger, input = {}) {
   const classification = classifyMemoryCandidate(input);
   const subjectId = classification.scope === 'user' ? String(input.userId || 'default')
     : classification.scope === 'agent' ? String(input.sourceAgentId || input.agentId || '')
+      : classification.scope === 'company' ? String(input.companyId || '')
+        : classification.scope === 'project' ? String(input.projectId || '')
       : classification.scope === 'vault' ? String(input.vaultId || '')
         : String(input.threadId || '');
   if (!subjectId) throw new Error('The selected memory scope is not available in this conversation.');
@@ -55,6 +65,10 @@ export function routeMemoryCandidate(ledger, input = {}) {
     sourceAgentId: input.sourceAgentId || input.agentId || '',
     threadId: input.threadId || '',
     vaultId: input.vaultId || '',
+    companyId: input.companyId || '',
+    projectId: input.projectId || '',
+    authority: input.authority || (input.origin === 'user' ? 'user_confirmed' : input.verifiedTask ? 'project_verified' : 'agent_proposed'),
+    conflictIds: input.conflictIds || [],
     sourceHash: input.sourceHash || memorySourceHash(input),
     reason: input.reason || '',
     statusReason: input.statusReason || '',

@@ -9,7 +9,7 @@ function systemPrompt(snapshot, contextPacket) {
   const personalKnowledge = (contextPacket?.personalKnowledge || []).map((entry) => `- ${entry.relativePath}: ${entry.summary || ''}`).join('\n') || '- None';
   const projectRules = (contextPacket?.projectRules || []).map((entry) => `### ${entry.relativePath}\n${entry.content}`).join('\n\n') || '- No project library is connected.';
   const projectKnowledge = (contextPacket?.projectKnowledge || contextPacket?.knowledge || []).map((entry) => `- ${entry.relativePath}: ${entry.summary || ''}`).join('\n') || '- None';
-  const delivery = contextPacket?.delivery ? `\nProject delivery contract:\n- Workspace root: ${contextPacket.delivery.workspaceRoot}\n- Write this task's user-facing files only to: ${contextPacket.delivery.deliveryPath}\n- Before reporting completion, publish or clearly describe the durable result.\n` : '';
+  const delivery = contextPacket?.delivery ? `\nProject delivery contract:\n- Workspace root: ${contextPacket.delivery.workspaceRoot}\n- Write this task's user-facing files only to: ${contextPacket.delivery.deliveryPath}\n- Only publish artifacts from inside the workspace root. If the user also requested a copy outside the workspace, keep the workspace copy as the published artifact and record the external path only as delivery evidence.\n- Before reporting completion, publish or clearly describe the durable result.\n` : '';
   const contextV2 = renderContextPacketV2(contextPacket);
   return `You are ${snapshot.name}, a Frakio Work Agent.
 
@@ -168,6 +168,12 @@ export function createClaudeAgentSdkBridge({ runtimeHomeRoot, queryFactory = que
           const output = typeof message.result === 'string' ? message.result : holder.output;
           if (!holder.output && output) emit(holder, 'message.delta', { delta: output });
           const failed = message.subtype !== 'success' || message.is_error;
+          // Claude can report a stale resume as a result before it emits init.
+          // Treat that as a rejected start so Runtime Platform can reopen the
+          // same Host Run with a fresh native session.
+          if (failed && !accepted.settled) {
+            throw new Error((message.errors || []).join('\n') || output || 'Claude Agent SDK run failed before session initialization.');
+          }
           emit(holder, failed ? 'run.failed' : 'run.completed', {
             output: output || holder.output,
             error: failed ? (message.errors || []).join('\n') || output || holder.output || 'Claude Agent SDK run failed.' : '',
@@ -185,8 +191,18 @@ export function createClaudeAgentSdkBridge({ runtimeHomeRoot, queryFactory = que
       }
       if (!holder.nativeSessionId) accepted.reject(new Error('Claude Agent SDK did not return a session id.'));
     } catch (error) {
-      accepted.reject(error);
-      emit(holder, abortController.signal.aborted ? 'run.cancelled' : 'run.failed', { output: holder.output, error: error.message || String(error) });
+      const runWasAccepted = accepted.settled === true;
+      const rawError = error.message || String(error);
+      const launchError = /Claude Code (?:native binary|executable).*failed to launch/i.test(rawError)
+        ? `${rawError}\nWorking directory: ${input.cwd}`
+        : rawError;
+      const reportedError = launchError === rawError
+        ? error
+        : Object.assign(new Error(launchError), { code: error.code || 'CLAUDE_NATIVE_LAUNCH_FAILED', cause: error });
+      accepted.reject(reportedError);
+      // A rejected start can still be retried by Runtime Platform with a fresh
+      // native session. Only emit a terminal event after this run was accepted.
+      if (runWasAccepted) emit(holder, abortController.signal.aborted ? 'run.cancelled' : 'run.failed', { output: holder.output, error: launchError });
     } finally {
       holder.query = null;
       holder.abortController = null;
@@ -207,19 +223,40 @@ export function createClaudeAgentSdkBridge({ runtimeHomeRoot, queryFactory = que
       const realmRevision = String(input.executionRealm?.revision || '');
       if (!realmRevision) throw new Error('Claude Execution Realm is missing.');
       const runtimeHome = path.join(runtimeHomeRoot, realmRevision);
+      const workingDirectory = path.resolve(String(input.cwd || ''));
+      if (!input.cwd) throw new Error('Claude working directory is missing.');
       await mkdir(runtimeHome, { recursive: true });
+      await mkdir(workingDirectory, { recursive: true });
       let holder = sessions.get(input.sessionId);
+      let nativeSessionId = input.nativeSessionId || '';
+      if (holder && holder.realmRevision !== realmRevision) {
+        if (holder.query) throw new Error('Claude Session cannot change Execution Realms during an active run.');
+        sessions.delete(input.sessionId);
+        holder = null;
+        nativeSessionId = '';
+      }
       if (!holder) {
-        holder = { sessionId: input.sessionId, nativeSessionId: input.nativeSessionId || '', realmRevision, runId: '', output: '', query: null, abortController: null };
+        holder = { sessionId: input.sessionId, nativeSessionId, realmRevision, runId: '', output: '', query: null, abortController: null };
         sessions.set(input.sessionId, holder);
       }
-      if (holder.realmRevision !== realmRevision) throw new Error('Claude Session cannot resume across Execution Realms.');
       if (holder.query) throw new Error('Claude session already has an active run.');
       holder.runId = input.runId;
       holder.output = '';
       const accepted = {};
-      const promise = new Promise((resolve, reject) => Object.assign(accepted, { resolve, reject }));
-      void run({ ...input, nativeSessionId: holder.nativeSessionId || input.nativeSessionId }, holder, executable, runtimeHome, accepted);
+      const promise = new Promise((resolve, reject) => Object.assign(accepted, {
+        settled: false,
+        resolve(value) {
+          if (accepted.settled) return;
+          accepted.settled = true;
+          resolve(value);
+        },
+        reject(error) {
+          if (accepted.settled) return;
+          accepted.settled = true;
+          reject(error);
+        },
+      }));
+      void run({ ...input, cwd: workingDirectory, nativeSessionId: holder.nativeSessionId }, holder, executable, runtimeHome, accepted);
       return promise;
     },
     async steer() {

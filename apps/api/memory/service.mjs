@@ -96,6 +96,10 @@ export function createMemoryService({ ledger, store }) {
         origin: 'user',
         sourceHash: stableKey(['update', id, input.fact]),
         confidence: Number(input.confidence ?? current.confidence),
+        companyId: input.companyId === undefined ? current.companyId : input.companyId,
+        projectId: input.projectId === undefined ? current.projectId : input.projectId,
+        authority: input.authority === undefined ? current.authority : input.authority,
+        conflictIds: input.conflictIds === undefined ? current.conflictIds : input.conflictIds,
         supersedesId: id,
       });
       const accepted = ledger.accept(replacement.id, { confidence: Number(input.confidence ?? current.confidence), supersedesId: id });

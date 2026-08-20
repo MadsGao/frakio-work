@@ -154,3 +154,7 @@ npm run dev
 ## 结尾
 
 以上是 Frakio Work 当前的主要功能和优化方向。遇到问题可添加作者微信 `MadsGao`，一起讨论后续改进。
+
+## 许可证
+
+Frakio Work 自 1.4.0 起采用 [Frakio Work Community License](./LICENSE)。未修改源码的官方版本可直接商用；基于源码修改后进行分发、销售或托管服务，需要先取得商业许可。未修改版本可保留 Frakio Work 名称和 Logo；改造版不得改用或冒充官方品牌。商业授权请联系 `madsgaocc@gmail.com`。

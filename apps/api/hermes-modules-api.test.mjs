@@ -18,6 +18,15 @@ async function startModuleApp(t) {
     await writeFile(path.join(profileDir, 'config.yaml'), '{}\n');
     await writeFile(path.join(profileDir, 'profile.yaml'), `name: ${profileName === 'iris' ? 'Iris' : 'Kai'}\n`);
   }
+  // Modules are scoped by Frakio Agent identity. Seed the two Hermes-backed
+  // Agents explicitly; orphan Hermes directories must not become owners.
+  await writeFile(path.join(home, 'data', 'workbench-state.json'), JSON.stringify({
+    agents: ['iris', 'kai'].map((id) => ({
+      id, name: id === 'iris' ? 'Iris' : 'Kai', role: '测试 Agent', model: '',
+      profileName: id, source: 'frakio-agent', runtimePolicy: { defaultRuntimeId: 'hermes', allowedRuntimeIds: ['hermes'], defaultHarnessId: 'hermes', permissionProfileId: 'default' },
+    })),
+    models: [], threads: [], spaces: [], workspaces: [], vaults: [], integrations: {}, ui: {},
+  }, null, 2));
   process.env.FRAKIO_WORK_HOME = home;
   process.env.HERMES_HOME = hermesHome;
   process.env.FRAKIO_WORK_DISABLE_AUTOSTART = '1';
@@ -94,7 +103,7 @@ test('identical Agent skills promote to one global source and demote to the reco
 
   for (const profileDir of [ctx.hermesHome, irisDir, kaiDir]) {
     const config = YAML.parse(await readFile(path.join(profileDir, 'config.yaml'), 'utf8'));
-    assert.ok(config.skills.external_dirs.includes(path.join(ctx.home, 'shared', 'skills')));
+    assert.ok((config.skills?.external_dirs || []).includes(path.join(ctx.home, 'shared', 'skills')));
     assert.equal(config.skills.disabled.includes('shared-skill'), false);
   }
   const provenance = JSON.parse(await readFile(path.join(ctx.home, 'module-provenance.json'), 'utf8'));

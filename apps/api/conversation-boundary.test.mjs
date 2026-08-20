@@ -5,9 +5,14 @@ import test from 'node:test';
 const mainSource = await readFile(new URL('../web/src/main.tsx', import.meta.url), 'utf8');
 const stylesSource = await readFile(new URL('../web/src/styles.css', import.meta.url), 'utf8');
 const settingsSource = await readFile(new URL('../web/src/settings.css', import.meta.url), 'utf8');
+const uiTokensSource = await readFile(new URL('../web/src/ui-tokens.css', import.meta.url), 'utf8');
+
+function macGlobalToolbarSource() {
+  return mainSource.match(/<header\s+className=\{`mac-window-toolbar mac-global-window-toolbar[\s\S]*?<\/header>/)?.[0] || '';
+}
 
 test('macOS conversation title lives in a fixed panel header below the window toolbar', () => {
-  const toolbar = mainSource.match(/<header[\s\S]*?mac-global-window-toolbar[\s\S]*?<\/header>/)?.[0] || '';
+  const toolbar = macGlobalToolbarSource();
   assert.match(mainSource, /\{isMacDesktop && \(/);
   assert.match(toolbar, /mac-window-drag-region/);
   assert.doesNotMatch(toolbar, /activeThread\.title|ThreadActionsMenu|MoreHorizontal/);
@@ -33,25 +38,26 @@ test('macOS window chrome remains available above launch and settings content', 
   assert.match(stylesSource, /\.mac-global-window-toolbar\.is-launching\s*\{[\s\S]*?z-index:\s*140;/);
   assert.match(stylesSource, /\.mac-global-window-toolbar\.is-settings\s*\{[\s\S]*?--mac-window-chrome-left-safe-area:\s*230px;/);
   assert.doesNotMatch(stylesSource, /\.desktop-shell\.new-chat-mode:not\(\.settings-mode\)::before/);
-  assert.match(settingsSource, /\.mac-desktop-shell\.settings-mode \.settings-content\s*\{[\s\S]*?padding-top:\s*calc\(var\(--scroll-boundary-fade-size\) \+ 50px\);/);
+  assert.match(settingsSource, /\.mac-desktop-shell\.settings-mode \.settings-content\s*\{[\s\S]*?padding-top:\s*var\(--ui-settings-content-top, 24px\);/);
+  assert.match(uiTokensSource, /--ui-settings-content-top:\s*22px;/);
 });
 
 test('Web workbench keeps navigation controls without rendering native window chrome', () => {
-  assert.match(mainSource, /const workbenchLeftActions = \([\s\S]*?aria-label="新对话"/);
+  assert.match(mainSource, /const workbenchLeftActions = \([\s\S]*?aria-label=\{uiSettings\.navigationMode === 'colleagues' \? '选择 Agent' : '新对话'\}/);
   assert.match(mainSource, /\{!isDesktopShell && !isSettingsNav && workbenchLeftActions\}/);
   assert.match(mainSource, /\{!isDesktopShell && rightRailKind && \(/);
-  assert.match(stylesSource, /\.managed-web-shell \.workbench-window-controls\s*\{[\s\S]*?top:\s*11px;[\s\S]*?left:\s*16px;/);
+  assert.match(stylesSource, /\.managed-web-shell \.workbench-window-controls\s*\{[\s\S]*?top:\s*11px;[\s\S]*?left:\s*12px;/);
   assert.match(stylesSource, /\.managed-web-shell \.mac-window-toolbar,[\s\S]*?display:\s*none !important;/);
 });
 
 test('conversation context controls are external and the Banner owns the only right rail toggle', () => {
   assert.match(mainSource, /function ConversationExternalControls\([\s\S]*?aria-label="会话摘要"[\s\S]*?aria-label="资料库上下文"/);
   assert.doesNotMatch(mainSource, /function ConversationExternalControls[\s\S]*?aria-label=\{rightRailOpen/);
-  const toolbar = mainSource.match(/<header[\s\S]*?mac-global-window-toolbar[\s\S]*?<\/header>/)?.[0] || '';
+  const toolbar = macGlobalToolbarSource();
   assert.doesNotMatch(toolbar, /ariaLabel="会话摘要"/);
   assert.match(toolbar, /ariaLabel=\{rightRailOpen \? '收起右侧栏' : '展开右侧栏'\}/);
   assert.doesNotMatch(stylesSource.match(/\.conversation-external-controls\s*\{[\s\S]*?\}/)?.[0] || '', /border|box-shadow|border-radius|background/);
-  assert.match(stylesSource, /\.mac-window-toolbar\s*\{[\s\S]*?--banner-control-size:\s*28px;[\s\S]*?--conversation-control-gap:\s*4px;[\s\S]*?--conversation-controls-closed-right:\s*44px;/);
+  assert.match(stylesSource, /\.mac-window-toolbar\s*\{[\s\S]*?--banner-control-size:\s*24px;[\s\S]*?--conversation-control-gap:\s*4px;[\s\S]*?--conversation-controls-closed-right:\s*44px;/);
   assert.match(stylesSource, /\.mac-global-window-toolbar \.conversation-external-controls\s*\{[\s\S]*?top:\s*var\(--banner-control-top\);[\s\S]*?right:\s*var\(--conversation-controls-closed-right\);[\s\S]*?gap:\s*var\(--conversation-control-gap\);[\s\S]*?transition:\s*right \.36s cubic-bezier\(\.2, \.8, \.2, 1\);/);
   assert.match(stylesSource, /\.mac-global-window-toolbar:has\(\+ \.app\.right-rail-open\) \.conversation-external-controls\s*\{\s*right:\s*calc\(var\(--context-width\) \+ 12px\);\s*\}/);
   assert.match(stylesSource, /@media \(prefers-reduced-motion: reduce\)[\s\S]*?\.mac-global-window-toolbar \.conversation-external-controls\s*\{\s*transition:\s*none;/);

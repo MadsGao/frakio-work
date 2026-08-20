@@ -92,7 +92,15 @@ export function createRuntimePlatform({ store, registry, packageManager = null, 
     });
     let runtimeBinding = null;
     if (packageManager) {
-      const pinnedBuildId = lane.type === 'work_task' ? existing?.runtimeBuildId || '' : '';
+      // A failed work-task session must not pin the next retry to the build
+      // that just failed. Re-resolve the active verified runtime so recovery
+      // can move off a broken bundled/managed package without manual cleanup.
+      const pinnedBuildId = lane.type === 'work_task'
+        && existing?.runtimeBuildId
+        && existing?.lifecycleState !== 'failed'
+        && existing?.status !== 'failed'
+        ? existing.runtimeBuildId
+        : '';
       runtimeBinding = await packageManager.resolveBinding(input.runtimeId, { buildId: pinnedBuildId });
       if (!runtimeBinding && existing?.runtimeBuildId) {
         sessions.markStale(existing, `Runtime build is unavailable: ${existing.runtimeBuildId}`);
@@ -337,6 +345,7 @@ export function createRuntimePlatform({ store, registry, packageManager = null, 
       activationRevision: prepared.runtimeBinding?.activationRevision || prepared.session.activationRevision || '',
       executionRealmRevision: prepared.executionRealm?.revision || prepared.session.executionRealmRevision || '',
       modelRouteRevision: String(prepared.modelRoute?.routeRevision || prepared.session.modelRouteRevision || ''),
+      companyProjectId: String(input.companyProjectId || ''),
       metadata: {
         agentName: prepared.agent.name || prepared.agent.id,
         ...(input.metadata || {}),
@@ -373,6 +382,12 @@ export function createRuntimePlatform({ store, registry, packageManager = null, 
   }
 
   function markStarted(prepared, run, accepted = {}) {
+    const currentRun = store.getRun(run.id);
+    // Some native bridges can emit a terminal event before startRun returns.
+    // Do not let the later acceptance callback revive that finished Host Run.
+    if (!currentRun || ['completed', 'failed', 'cancelled'].includes(currentRun.status)) {
+      return currentRun?.sessionId ? store.getSession(currentRun.sessionId) : prepared.session;
+    }
     const strategy = accepted.resumeStrategy || (prepared.resumeCandidate
       ? accepted.nativeSessionId ? 'native_resumed' : 'handoff_resumed'
       : prepared.handoffCandidate ? 'handoff_resumed' : 'new_session');
@@ -392,7 +407,6 @@ export function createRuntimePlatform({ store, registry, packageManager = null, 
         contextMemoryExclusions: Array.isArray(prepared.originalContextPacket.memorySelection?.excluded) ? prepared.originalContextPacket.memorySelection.excluded : [],
       },
     });
-    const currentRun = store.getRun(run.id);
     store.updateRun(run.id, {
       status: currentRun?.stopRequestedAt ? 'interrupting' : 'running',
       phase: currentRun?.phase === 'compaction' ? 'compaction' : 'model',
@@ -563,6 +577,12 @@ export function createRuntimePlatform({ store, registry, packageManager = null, 
     const run = store.getRun(runId);
     if (!run) return null;
     const event = envelope.event || envelope;
+    const runIsTerminal = ['completed', 'failed', 'cancelled'].includes(run.status);
+    const eventIsTerminal = ['run.completed', 'run.failed', 'run.cancelled'].includes(event.type);
+    // Native bridges can flush an approval or tool event after their terminal
+    // event. A terminal Run is immutable; accepting that late event would move
+    // it back to `running` and leave the owning workflow permanently stuck.
+    if (runIsTerminal && !eventIsTerminal) return null;
     const nativeSequence = Math.max(0, Number(envelope.nativeSequence || event.nativeSequence || 0));
     if (nativeSequence && nativeSequence <= run.lastNativeEventSequence) {
       return events.eventsAfter(runId, 0, 2000).find((item) => item.nativeEventKey === String(envelope.nativeEventKey || '')) || null;

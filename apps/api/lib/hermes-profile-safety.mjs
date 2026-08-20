@@ -1,7 +1,9 @@
 import path from 'node:path';
 
+const SYSTEM_PROFILE_NAMES = new Set(['default', 'worker-terminal', 'iris-recovery', 'iris-terminal']);
+
 export function isSystemHermesProfile(profileName, agentId = '') {
-  return String(profileName || '').trim().toLowerCase() === 'default'
+  return SYSTEM_PROFILE_NAMES.has(String(profileName || '').trim().toLowerCase())
     || String(agentId || '').trim().toLowerCase() === 'hermes-default';
 }
 

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { reduceRunPresentation } from './presentation.mjs';
 
-const SCHEMA_VERSION = 19;
+const SCHEMA_VERSION = 30;
 const MAX_RUNTIME_EVENT_BYTES = 256 * 1024;
 const WORK_TASK_STATUSES = new Set([
   'pending_confirmation', 'ready', 'waiting_dependency', 'running', 'waiting_input',
@@ -85,6 +85,468 @@ export function createRuntimeStore(filePath) {
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS company_events (
+      id TEXT PRIMARY KEY,
+      cursor INTEGER NOT NULL UNIQUE,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      type TEXT NOT NULL,
+      aggregate_type TEXT NOT NULL DEFAULT '',
+      aggregate_id TEXT NOT NULL DEFAULT '',
+      actor_type TEXT NOT NULL DEFAULT 'system',
+      actor_id TEXT NOT NULL DEFAULT '',
+      payload_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS company_events_aggregate_idx ON company_events(aggregate_type, aggregate_id, cursor);
+    CREATE TABLE IF NOT EXISTS outbox_events (
+      id TEXT PRIMARY KEY,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      topic TEXT NOT NULL,
+      aggregate_type TEXT NOT NULL DEFAULT '',
+      aggregate_id TEXT NOT NULL DEFAULT '',
+      payload_json TEXT NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL DEFAULT 'queued',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      available_at TEXT NOT NULL,
+      claimed_at TEXT,
+      processed_at TEXT,
+      last_error TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS outbox_events_queue_idx ON outbox_events(status, available_at, created_at);
+    CREATE TABLE IF NOT EXISTS companies (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'setup_required',
+      base_currency TEXT NOT NULL DEFAULT 'CNY',
+      timezone TEXT NOT NULL DEFAULT '',
+      policy_json TEXT NOT NULL DEFAULT '{}',
+      revision INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS company_roles (
+      id TEXT PRIMARY KEY,
+      slug TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      required INTEGER NOT NULL DEFAULT 1,
+      employee_id TEXT,
+      revision INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS employees (
+      id TEXT PRIMARY KEY,
+      agent_id TEXT,
+      source_agent_id TEXT NOT NULL DEFAULT '',
+      name TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT '',
+      employment_status TEXT NOT NULL DEFAULT 'active',
+      profile_json TEXT NOT NULL DEFAULT '{}',
+      revision INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS employees_agent_idx ON employees(agent_id) WHERE agent_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS employee_identity_revisions (
+      id TEXT PRIMARY KEY,
+      employee_id TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      snapshot_json TEXT NOT NULL DEFAULT '{}',
+      reason TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      UNIQUE(employee_id, revision)
+    );
+    CREATE TABLE IF NOT EXISTS employee_experiences (
+      id TEXT PRIMARY KEY,
+      employee_id TEXT NOT NULL,
+      company_id TEXT NOT NULL DEFAULT 'company_default',
+      project_id TEXT NOT NULL DEFAULT '',
+      task_id TEXT NOT NULL DEFAULT '',
+      deliverable_id TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'draft',
+      title TEXT NOT NULL,
+      summary TEXT NOT NULL DEFAULT '',
+      claimed_outcome TEXT NOT NULL DEFAULT '',
+      evidence_json TEXT NOT NULL DEFAULT '[]',
+      verifier_employee_id TEXT NOT NULL DEFAULT '',
+      verifier_note TEXT NOT NULL DEFAULT '',
+      arbitration_note TEXT NOT NULL DEFAULT '',
+      cv_version INTEGER NOT NULL DEFAULT 0,
+      memory_id TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      verified_at TEXT,
+      published_at TEXT,
+      FOREIGN KEY(employee_id) REFERENCES employees(id),
+      FOREIGN KEY(company_id) REFERENCES companies(id)
+    );
+    CREATE INDEX IF NOT EXISTS employee_experiences_employee_idx ON employee_experiences(employee_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS employee_experiences_project_idx ON employee_experiences(project_id, status, updated_at DESC);
+    CREATE TABLE IF NOT EXISTS company_goals (
+      id TEXT PRIMARY KEY,
+      company_id TEXT NOT NULL DEFAULT 'company_default',
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      desired_outcome TEXT NOT NULL DEFAULT '',
+      source TEXT NOT NULL DEFAULT 'manual',
+      source_thread_id TEXT NOT NULL DEFAULT '',
+      parent_goal_id TEXT,
+      owner_employee_id TEXT,
+      status TEXT NOT NULL DEFAULT 'draft',
+      priority TEXT NOT NULL DEFAULT 'normal',
+      due_at TEXT,
+      metrics_json TEXT NOT NULL DEFAULT '[]',
+      revision INTEGER NOT NULL DEFAULT 0,
+      confirmed_at TEXT,
+      achieved_at TEXT,
+      cancelled_at TEXT,
+      created_by_actor_type TEXT NOT NULL DEFAULT 'user',
+      created_by_actor_id TEXT NOT NULL DEFAULT 'default',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY(company_id) REFERENCES companies(id),
+      FOREIGN KEY(parent_goal_id) REFERENCES company_goals(id),
+      FOREIGN KEY(owner_employee_id) REFERENCES employees(id)
+    );
+    CREATE INDEX IF NOT EXISTS company_goals_company_status_idx ON company_goals(company_id, status, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS company_goals_parent_idx ON company_goals(parent_goal_id, created_at);
+    CREATE INDEX IF NOT EXISTS company_goals_owner_idx ON company_goals(owner_employee_id, status);
+    CREATE TABLE IF NOT EXISTS company_goal_revisions (
+      id TEXT PRIMARY KEY,
+      goal_id TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      snapshot_json TEXT NOT NULL DEFAULT '{}',
+      reason TEXT NOT NULL DEFAULT '',
+      actor_type TEXT NOT NULL DEFAULT 'user',
+      actor_id TEXT NOT NULL DEFAULT 'default',
+      created_at TEXT NOT NULL,
+      UNIQUE(goal_id, revision),
+      FOREIGN KEY(goal_id) REFERENCES company_goals(id)
+    );
+    CREATE INDEX IF NOT EXISTS company_goal_revisions_goal_idx ON company_goal_revisions(goal_id, revision DESC);
+    CREATE TABLE IF NOT EXISTS company_goal_project_links (
+      id TEXT PRIMARY KEY,
+      goal_id TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      weight REAL NOT NULL DEFAULT 1,
+      progress REAL NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(goal_id, project_id),
+      FOREIGN KEY(goal_id) REFERENCES company_goals(id)
+    );
+    CREATE INDEX IF NOT EXISTS company_goal_project_links_goal_idx ON company_goal_project_links(goal_id, created_at);
+    CREATE TABLE IF NOT EXISTS company_projects (
+      id TEXT PRIMARY KEY,
+      company_id TEXT NOT NULL DEFAULT 'company_default',
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      desired_outcome TEXT NOT NULL DEFAULT '',
+      source TEXT NOT NULL DEFAULT 'manual',
+      source_thread_id TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'proposal',
+      lifecycle_version INTEGER NOT NULL DEFAULT 1,
+      assignment_mode TEXT NOT NULL DEFAULT 'auto',
+      thread_id TEXT NOT NULL DEFAULT '',
+      workspace_id TEXT NOT NULL DEFAULT '',
+      workflow_id TEXT NOT NULL DEFAULT '',
+      size TEXT NOT NULL DEFAULT 'normal',
+      capacity_points INTEGER NOT NULL DEFAULT 35,
+      priority TEXT NOT NULL DEFAULT 'normal',
+      due_at TEXT,
+      lead_employee_id TEXT,
+      workspace_ids_json TEXT NOT NULL DEFAULT '[]',
+      milestones_json TEXT NOT NULL DEFAULT '[]',
+      deliverables_json TEXT NOT NULL DEFAULT '[]',
+      revision INTEGER NOT NULL DEFAULT 0,
+      proposed_at TEXT,
+      confirmed_at TEXT,
+      started_at TEXT,
+      lead_reviewed_at TEXT,
+      max_reviewed_at TEXT,
+      published_at TEXT,
+      completed_at TEXT,
+      failed_at TEXT,
+      cancelled_at TEXT,
+      created_by_actor_type TEXT NOT NULL DEFAULT 'user',
+      created_by_actor_id TEXT NOT NULL DEFAULT 'default',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY(company_id) REFERENCES companies(id),
+      FOREIGN KEY(lead_employee_id) REFERENCES employees(id)
+    );
+    CREATE INDEX IF NOT EXISTS company_projects_company_status_idx ON company_projects(company_id, status, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS company_projects_lead_idx ON company_projects(lead_employee_id, status);
+    CREATE TABLE IF NOT EXISTS project_launch_operations (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL UNIQUE,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      status TEXT NOT NULL DEFAULT 'pending',
+      phase TEXT NOT NULL DEFAULT 'project_confirmed',
+      thread_id TEXT NOT NULL DEFAULT '',
+      workspace_id TEXT NOT NULL DEFAULT '',
+      workflow_id TEXT NOT NULL DEFAULT '',
+      attempt INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT NOT NULL DEFAULT '',
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      completed_at TEXT,
+      FOREIGN KEY(project_id) REFERENCES company_projects(id)
+    );
+    CREATE INDEX IF NOT EXISTS project_launch_operations_status_idx ON project_launch_operations(status, updated_at);
+    CREATE TABLE IF NOT EXISTS company_project_revisions (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      snapshot_json TEXT NOT NULL DEFAULT '{}',
+      reason TEXT NOT NULL DEFAULT '',
+      actor_type TEXT NOT NULL DEFAULT 'user',
+      actor_id TEXT NOT NULL DEFAULT 'default',
+      created_at TEXT NOT NULL,
+      UNIQUE(project_id, revision),
+      FOREIGN KEY(project_id) REFERENCES company_projects(id)
+    );
+    CREATE INDEX IF NOT EXISTS company_project_revisions_project_idx ON company_project_revisions(project_id, revision DESC);
+    CREATE TABLE IF NOT EXISTS project_memberships (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL,
+      employee_id TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'member',
+      allocation_points INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'proposed',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(project_id, employee_id),
+      FOREIGN KEY(project_id) REFERENCES company_projects(id),
+      FOREIGN KEY(employee_id) REFERENCES employees(id)
+    );
+    CREATE INDEX IF NOT EXISTS project_memberships_project_idx ON project_memberships(project_id, status, role);
+    CREATE INDEX IF NOT EXISTS project_memberships_employee_idx ON project_memberships(employee_id, status);
+    CREATE TABLE IF NOT EXISTS project_change_requests (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending_confirmation',
+      title TEXT NOT NULL,
+      reason TEXT NOT NULL DEFAULT '',
+      patch_json TEXT NOT NULL DEFAULT '{}',
+      requested_by_actor_type TEXT NOT NULL DEFAULT 'user',
+      requested_by_actor_id TEXT NOT NULL DEFAULT 'default',
+      decided_by_actor_type TEXT NOT NULL DEFAULT '',
+      decided_by_actor_id TEXT NOT NULL DEFAULT '',
+      revision INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY(project_id) REFERENCES company_projects(id)
+    );
+    CREATE INDEX IF NOT EXISTS project_change_requests_project_idx ON project_change_requests(project_id, status, updated_at DESC);
+    CREATE TABLE IF NOT EXISTS recruitment_requests (
+      id TEXT PRIMARY KEY,
+      company_id TEXT NOT NULL DEFAULT 'company_default',
+      project_id TEXT NOT NULL DEFAULT '',
+      title TEXT NOT NULL,
+      role TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      headcount INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'pending_approval',
+      requirements_json TEXT NOT NULL DEFAULT '[]',
+      selected_candidate_id TEXT NOT NULL DEFAULT '',
+      onboarding_config_json TEXT NOT NULL DEFAULT '{}',
+      requested_by_actor_type TEXT NOT NULL DEFAULT 'user',
+      requested_by_actor_id TEXT NOT NULL DEFAULT 'default',
+      idempotency_key TEXT NOT NULL UNIQUE,
+      error TEXT NOT NULL DEFAULT '',
+      revision INTEGER NOT NULL DEFAULT 0,
+      approved_at TEXT,
+      completed_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY(company_id) REFERENCES companies(id)
+    );
+    CREATE INDEX IF NOT EXISTS recruitment_requests_status_idx ON recruitment_requests(status, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS recruitment_requests_project_idx ON recruitment_requests(project_id, status, updated_at DESC);
+    CREATE TABLE IF NOT EXISTS recruitment_candidates (
+      id TEXT PRIMARY KEY,
+      request_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      role TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'proposed',
+      seed TEXT NOT NULL,
+      profile_json TEXT NOT NULL DEFAULT '{}',
+      cv_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(request_id, seed),
+      FOREIGN KEY(request_id) REFERENCES recruitment_requests(id)
+    );
+    CREATE INDEX IF NOT EXISTS recruitment_candidates_request_idx ON recruitment_candidates(request_id, status, created_at);
+    CREATE TABLE IF NOT EXISTS onboarding_attempts (
+      id TEXT PRIMARY KEY,
+      request_id TEXT NOT NULL,
+      candidate_id TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      status TEXT NOT NULL DEFAULT 'pending',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      agent_id TEXT NOT NULL DEFAULT '',
+      employee_id TEXT NOT NULL DEFAULT '',
+      project_membership_id TEXT NOT NULL DEFAULT '',
+      input_json TEXT NOT NULL DEFAULT '{}',
+      output_json TEXT NOT NULL DEFAULT '{}',
+      error TEXT NOT NULL DEFAULT '',
+      started_at TEXT,
+      completed_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY(request_id) REFERENCES recruitment_requests(id),
+      FOREIGN KEY(candidate_id) REFERENCES recruitment_candidates(id)
+    );
+    CREATE INDEX IF NOT EXISTS onboarding_attempts_request_idx ON onboarding_attempts(request_id, updated_at DESC);
+    CREATE TABLE IF NOT EXISTS company_discussions (
+      id TEXT PRIMARY KEY,
+      company_id TEXT NOT NULL DEFAULT 'company_default',
+      scope TEXT NOT NULL DEFAULT 'company',
+      scope_id TEXT NOT NULL DEFAULT 'company_default',
+      project_id TEXT NOT NULL DEFAULT '',
+      goal_id TEXT NOT NULL DEFAULT '',
+      type TEXT NOT NULL DEFAULT 'discussion',
+      status TEXT NOT NULL DEFAULT 'open',
+      title TEXT NOT NULL,
+      summary TEXT NOT NULL DEFAULT '',
+      decision_authority TEXT NOT NULL DEFAULT 'max',
+      escalation_level INTEGER NOT NULL DEFAULT 0,
+      current_round INTEGER NOT NULL DEFAULT 0,
+      max_rounds INTEGER NOT NULL DEFAULT 12,
+      opened_by_actor_type TEXT NOT NULL DEFAULT 'user',
+      opened_by_actor_id TEXT NOT NULL DEFAULT 'default',
+      resolved_by_actor_type TEXT NOT NULL DEFAULT '',
+      resolved_by_actor_id TEXT NOT NULL DEFAULT '',
+      resolution TEXT NOT NULL DEFAULT '',
+      idempotency_key TEXT NOT NULL UNIQUE,
+      revision INTEGER NOT NULL DEFAULT 0,
+      resolved_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY(company_id) REFERENCES companies(id)
+    );
+    CREATE INDEX IF NOT EXISTS company_discussions_scope_idx ON company_discussions(scope, scope_id, status, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS company_discussions_project_idx ON company_discussions(project_id, status, updated_at DESC);
+    CREATE TABLE IF NOT EXISTS discussion_participants (
+      id TEXT PRIMARY KEY,
+      discussion_id TEXT NOT NULL,
+      employee_id TEXT NOT NULL DEFAULT '',
+      actor_type TEXT NOT NULL DEFAULT 'agent',
+      actor_id TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'participant',
+      status TEXT NOT NULL DEFAULT 'active',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(discussion_id, actor_type, actor_id),
+      FOREIGN KEY(discussion_id) REFERENCES company_discussions(id)
+    );
+    CREATE INDEX IF NOT EXISTS discussion_participants_thread_idx ON discussion_participants(discussion_id, status, created_at);
+    CREATE TABLE IF NOT EXISTS discussion_messages (
+      id TEXT PRIMARY KEY,
+      discussion_id TEXT NOT NULL,
+      parent_id TEXT NOT NULL DEFAULT '',
+      actor_type TEXT NOT NULL DEFAULT 'user',
+      actor_id TEXT NOT NULL DEFAULT 'default',
+      employee_id TEXT NOT NULL DEFAULT '',
+      kind TEXT NOT NULL DEFAULT 'comment',
+      body TEXT NOT NULL,
+      round INTEGER NOT NULL DEFAULT 0,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      FOREIGN KEY(discussion_id) REFERENCES company_discussions(id)
+    );
+    CREATE INDEX IF NOT EXISTS discussion_messages_thread_idx ON discussion_messages(discussion_id, created_at, id);
+    CREATE TABLE IF NOT EXISTS company_knowledge_bindings (
+      id TEXT PRIMARY KEY,
+      company_id TEXT NOT NULL UNIQUE,
+      vault_id TEXT NOT NULL UNIQUE,
+      status TEXT NOT NULL DEFAULT 'ready',
+      revision INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY(company_id) REFERENCES companies(id)
+    );
+    CREATE TABLE IF NOT EXISTS company_knowledge_sources (
+      id TEXT PRIMARY KEY,
+      company_id TEXT NOT NULL DEFAULT 'company_default',
+      vault_id TEXT NOT NULL,
+      scope TEXT NOT NULL DEFAULT 'company',
+      project_id TEXT NOT NULL DEFAULT '',
+      mode TEXT NOT NULL DEFAULT 'read_only',
+      status TEXT NOT NULL DEFAULT 'connected',
+      idempotency_key TEXT NOT NULL UNIQUE,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(company_id, vault_id, scope, project_id),
+      FOREIGN KEY(company_id) REFERENCES companies(id)
+    );
+    CREATE INDEX IF NOT EXISTS company_knowledge_sources_scope_idx ON company_knowledge_sources(company_id, scope, project_id, status, updated_at DESC);
+    CREATE TABLE IF NOT EXISTS billing_usage_entries (
+      id TEXT PRIMARY KEY,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      company_id TEXT NOT NULL DEFAULT 'company_default',
+      run_id TEXT NOT NULL DEFAULT '',
+      thread_id TEXT NOT NULL DEFAULT '',
+      workflow_id TEXT NOT NULL DEFAULT '',
+      task_id TEXT NOT NULL DEFAULT '',
+      agent_id TEXT NOT NULL DEFAULT '',
+      employee_id TEXT NOT NULL DEFAULT '',
+      project_id TEXT NOT NULL DEFAULT '',
+      goal_allocations_json TEXT NOT NULL DEFAULT '[]',
+      provider_id TEXT NOT NULL DEFAULT '',
+      model_profile_id TEXT NOT NULL DEFAULT '',
+      model_id TEXT NOT NULL DEFAULT '',
+      currency TEXT NOT NULL DEFAULT 'USD',
+      pricing_status TEXT NOT NULL DEFAULT 'unknown',
+      pricing_json TEXT NOT NULL DEFAULT '{}',
+      input_tokens INTEGER NOT NULL DEFAULT 0,
+      output_tokens INTEGER NOT NULL DEFAULT 0,
+      cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+      cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+      total_tokens INTEGER NOT NULL DEFAULT 0,
+      cost_total REAL,
+      estimated INTEGER NOT NULL DEFAULT 0,
+      source TEXT NOT NULL DEFAULT 'runtime',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY(company_id) REFERENCES companies(id)
+    );
+    CREATE INDEX IF NOT EXISTS billing_usage_company_idx ON billing_usage_entries(company_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS billing_usage_project_idx ON billing_usage_entries(project_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS billing_usage_employee_idx ON billing_usage_entries(employee_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS billing_usage_run_idx ON billing_usage_entries(run_id, updated_at DESC);
+    CREATE TABLE IF NOT EXISTS billing_budgets (
+      id TEXT PRIMARY KEY,
+      company_id TEXT NOT NULL DEFAULT 'company_default',
+      scope_type TEXT NOT NULL,
+      scope_id TEXT NOT NULL DEFAULT '',
+      period TEXT NOT NULL DEFAULT 'lifetime',
+      currency TEXT NOT NULL DEFAULT 'USD',
+      soft_limit REAL,
+      hard_limit REAL,
+      hard_enabled INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'active',
+      revision INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(company_id, scope_type, scope_id, period),
+      FOREIGN KEY(company_id) REFERENCES companies(id)
+    );
+    CREATE INDEX IF NOT EXISTS billing_budgets_scope_idx ON billing_budgets(company_id, scope_type, scope_id, status);
+    CREATE TABLE IF NOT EXISTS company_migration_markers (
+      key TEXT PRIMARY KEY,
+      value_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS company_roles_employee_idx ON company_roles(employee_id);
+    CREATE INDEX IF NOT EXISTS employee_identity_revisions_employee_idx ON employee_identity_revisions(employee_id, revision DESC);
     CREATE TABLE IF NOT EXISTS runtime_sessions (
       id TEXT PRIMARY KEY,
       runtime_id TEXT NOT NULL,
@@ -120,6 +582,7 @@ export function createRuntimeStore(filePath) {
       thread_id TEXT NOT NULL,
       agent_id TEXT NOT NULL,
       turn_id TEXT NOT NULL,
+      company_project_id TEXT NOT NULL DEFAULT '',
       native_run_id TEXT NOT NULL DEFAULT '',
       native_turn_id TEXT NOT NULL DEFAULT '',
       last_native_event_sequence INTEGER NOT NULL DEFAULT 0,
@@ -444,6 +907,7 @@ export function createRuntimeStore(filePath) {
     CREATE TABLE IF NOT EXISTS work_tasks (
       id TEXT PRIMARY KEY,
       workflow_id TEXT NOT NULL,
+      company_project_id TEXT NOT NULL DEFAULT '',
       title TEXT NOT NULL,
       description TEXT NOT NULL DEFAULT '',
       assignee_agent_id TEXT,
@@ -468,6 +932,7 @@ export function createRuntimeStore(filePath) {
       conversation_id TEXT NOT NULL,
       coordinator_agent_id TEXT NOT NULL DEFAULT '',
       project_id TEXT,
+      company_project_id TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL DEFAULT 'draft',
       active_plan_revision_id TEXT,
       revision INTEGER NOT NULL DEFAULT 0,
@@ -534,6 +999,7 @@ export function createRuntimeStore(filePath) {
       id TEXT PRIMARY KEY,
       workflow_id TEXT NOT NULL,
       task_id TEXT,
+      company_project_id TEXT NOT NULL DEFAULT '',
       path TEXT NOT NULL,
       content_hash TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL DEFAULT 'draft',
@@ -683,11 +1149,35 @@ export function createRuntimeStore(filePath) {
     CREATE INDEX IF NOT EXISTS knowledge_issues_vault_idx ON knowledge_issues(vault_id, status, severity, updated_at DESC);
   `);
   const vaultDocumentColumns = new Set(db.prepare('PRAGMA table_info(vault_documents)').all().map((column) => column.name));
+  const companyProjectColumns = new Set(db.prepare('PRAGMA table_info(company_projects)').all().map((column) => column.name));
   const workTaskColumns = new Set(db.prepare('PRAGMA table_info(work_tasks)').all().map((column) => column.name));
+  const collaborationWorkflowColumns = new Set(db.prepare('PRAGMA table_info(collaboration_workflows)').all().map((column) => column.name));
+  const collaborationArtifactColumns = new Set(db.prepare('PRAGMA table_info(collaboration_artifacts)').all().map((column) => column.name));
   const workflowProposalColumns = new Set(db.prepare('PRAGMA table_info(workflow_proposals)').all().map((column) => column.name));
+  for (const [column, definition] of [
+    ['lifecycle_version', 'INTEGER NOT NULL DEFAULT 1'],
+    ['assignment_mode', "TEXT NOT NULL DEFAULT 'auto'"],
+    ['thread_id', "TEXT NOT NULL DEFAULT ''"],
+    ['workspace_id', "TEXT NOT NULL DEFAULT ''"],
+    ['workflow_id', "TEXT NOT NULL DEFAULT ''"],
+    ['lead_reviewed_at', 'TEXT'],
+    ['max_reviewed_at', 'TEXT'],
+    ['published_at', 'TEXT'],
+    ['failed_at', 'TEXT'],
+  ]) {
+    if (!companyProjectColumns.has(column)) db.exec(`ALTER TABLE company_projects ADD COLUMN ${column} ${definition}`);
+  }
+  db.exec("CREATE UNIQUE INDEX IF NOT EXISTS company_projects_thread_idx ON company_projects(thread_id) WHERE thread_id != '';");
+  db.exec("CREATE UNIQUE INDEX IF NOT EXISTS company_projects_workflow_idx ON company_projects(workflow_id) WHERE workflow_id != '';");
   if (!workflowProposalColumns.has('proposal_message_id')) db.exec("ALTER TABLE workflow_proposals ADD COLUMN proposal_message_id TEXT");
   if (!workTaskColumns.has('acceptance_state')) db.exec("ALTER TABLE work_tasks ADD COLUMN acceptance_state TEXT NOT NULL DEFAULT 'pending'");
   if (!workTaskColumns.has('lease_token')) db.exec("ALTER TABLE work_tasks ADD COLUMN lease_token TEXT NOT NULL DEFAULT ''");
+  if (!workTaskColumns.has('company_project_id')) db.exec("ALTER TABLE work_tasks ADD COLUMN company_project_id TEXT NOT NULL DEFAULT ''");
+  if (!collaborationWorkflowColumns.has('company_project_id')) db.exec("ALTER TABLE collaboration_workflows ADD COLUMN company_project_id TEXT NOT NULL DEFAULT ''");
+  if (!collaborationArtifactColumns.has('company_project_id')) db.exec("ALTER TABLE collaboration_artifacts ADD COLUMN company_project_id TEXT NOT NULL DEFAULT ''");
+  db.exec("CREATE INDEX IF NOT EXISTS work_tasks_company_project_idx ON work_tasks(company_project_id, status, updated_at);");
+  db.exec("CREATE INDEX IF NOT EXISTS collaboration_workflows_company_project_idx ON collaboration_workflows(company_project_id, updated_at DESC);");
+  db.exec("CREATE INDEX IF NOT EXISTS collaboration_artifacts_company_project_idx ON collaboration_artifacts(company_project_id, created_at);");
   for (const [column, definition] of Object.entries({
     title: "TEXT NOT NULL DEFAULT ''",
     document_type: "TEXT NOT NULL DEFAULT ''",
@@ -754,6 +1244,7 @@ export function createRuntimeStore(filePath) {
   }
   const runColumns = new Set(db.prepare('PRAGMA table_info(runtime_runs)').all().map((column) => column.name));
   const runColumnMigrations = [
+    ['company_project_id', "TEXT NOT NULL DEFAULT ''"],
     ['context_watermark_from', "TEXT NOT NULL DEFAULT ''"],
     ['context_watermark_to', "TEXT NOT NULL DEFAULT ''"],
     ['skill_set_revision', "TEXT NOT NULL DEFAULT ''"],
@@ -779,6 +1270,7 @@ export function createRuntimeStore(filePath) {
   for (const [column, definition] of runColumnMigrations) {
     if (!runColumns.has(column)) db.exec(`ALTER TABLE runtime_runs ADD COLUMN ${column} ${definition}`);
   }
+  db.exec("CREATE INDEX IF NOT EXISTS runtime_runs_company_project_idx ON runtime_runs(company_project_id, started_at DESC);");
   const sessionVersionColumns = new Set(db.prepare('PRAGMA table_info(runtime_sessions)').all().map((column) => column.name));
   for (const [column, definition] of [
     ['runtime_version', "TEXT NOT NULL DEFAULT ''"],
@@ -880,6 +1372,10 @@ export function createRuntimeStore(filePath) {
     ['recall_count', 'INTEGER NOT NULL DEFAULT 0'],
     ['deleted_at', 'TEXT'],
     ['deletion_reason', "TEXT NOT NULL DEFAULT ''"],
+    ['company_id', "TEXT NOT NULL DEFAULT ''"],
+    ['project_id', "TEXT NOT NULL DEFAULT ''"],
+    ['authority', "TEXT NOT NULL DEFAULT 'inferred'"],
+    ['conflicts_json', "TEXT NOT NULL DEFAULT '[]'"],
   ];
   for (const [column, definition] of memoryColumnMigrations) {
     if (!memoryColumns.has(column)) db.exec(`ALTER TABLE memory_entries ADD COLUMN ${column} ${definition}`);
@@ -919,6 +1415,8 @@ export function createRuntimeStore(filePath) {
       UPDATE work_tasks SET status='completed' WHERE status='done';
     `);
   }
+  const employeeColumns = new Set(db.prepare('PRAGMA table_info(employees)').all().map((column) => column.name));
+  if (!employeeColumns.has('revision')) db.exec('ALTER TABLE employees ADD COLUMN revision INTEGER NOT NULL DEFAULT 0');
   db.prepare('INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, ?)').run('schema_version', String(SCHEMA_VERSION));
 
   const mapSession = (row) => row && ({
@@ -961,6 +1459,7 @@ export function createRuntimeStore(filePath) {
     threadId: row.thread_id,
     agentId: row.agent_id,
     turnId: row.turn_id,
+    companyProjectId: row.company_project_id || '',
     nativeRunId: row.native_run_id || '',
     nativeTurnId: row.native_turn_id || '',
     lastNativeEventSequence: Number(row.last_native_event_sequence || 0),
@@ -1028,6 +1527,10 @@ export function createRuntimeStore(filePath) {
     sourceAgentId: row.source_agent_id || '',
     threadId: row.thread_id || '',
     vaultId: row.vault_id || '',
+    companyId: row.company_id || '',
+    projectId: row.project_id || '',
+    authority: row.authority || 'inferred',
+    conflictIds: json(row.conflicts_json, []),
     sourceHash: row.source_hash || '',
     sourceRuntimeId: row.source_runtime_id || '',
     sourceSessionId: row.source_session_id || '',
@@ -1243,10 +1746,165 @@ export function createRuntimeStore(filePath) {
     updatedAt: row.updated_at,
   });
 
+  const mapCompanyGoal = (row) => row && ({
+    id: row.id,
+    companyId: row.company_id,
+    title: row.title,
+    description: row.description || '',
+    desiredOutcome: row.desired_outcome || '',
+    source: row.source || 'manual',
+    sourceThreadId: row.source_thread_id || '',
+    parentGoalId: row.parent_goal_id || '',
+    ownerEmployeeId: row.owner_employee_id || '',
+    status: row.status || 'draft',
+    priority: row.priority || 'normal',
+    dueAt: row.due_at || null,
+    metrics: json(row.metrics_json, []),
+    revision: Number(row.revision || 0),
+    confirmedAt: row.confirmed_at || null,
+    achievedAt: row.achieved_at || null,
+    cancelledAt: row.cancelled_at || null,
+    createdByActorType: row.created_by_actor_type || 'user',
+    createdByActorId: row.created_by_actor_id || 'default',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  });
+
+  const mapGoalProjectLink = (row) => row && ({
+    id: row.id,
+    goalId: row.goal_id,
+    projectId: row.project_id,
+    weight: Number(row.weight || 0),
+    progress: Number(row.progress || 0),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  });
+
+  const mapCompanyProject = (row) => row && ({
+    id: row.id,
+    companyId: row.company_id,
+    title: row.title,
+    description: row.description || '',
+    desiredOutcome: row.desired_outcome || '',
+    source: row.source || 'manual',
+    sourceThreadId: row.source_thread_id || '',
+    status: row.status || 'proposal',
+    lifecycleVersion: Number(row.lifecycle_version || 1),
+    assignmentMode: row.assignment_mode === 'manual' ? 'manual' : 'auto',
+    threadId: row.thread_id || '',
+    workspaceId: row.workspace_id || '',
+    workflowId: row.workflow_id || '',
+    size: row.size || 'normal',
+    capacityPoints: Number(row.capacity_points || 0),
+    priority: row.priority || 'normal',
+    dueAt: row.due_at || null,
+    leadEmployeeId: row.lead_employee_id || '',
+    workspaceIds: json(row.workspace_ids_json, []),
+    milestones: json(row.milestones_json, []),
+    deliverables: json(row.deliverables_json, []),
+    revision: Number(row.revision || 0),
+    proposedAt: row.proposed_at || null,
+    confirmedAt: row.confirmed_at || null,
+    startedAt: row.started_at || null,
+    leadReviewedAt: row.lead_reviewed_at || null,
+    maxReviewedAt: row.max_reviewed_at || null,
+    publishedAt: row.published_at || null,
+    completedAt: row.completed_at || null,
+    failedAt: row.failed_at || null,
+    cancelledAt: row.cancelled_at || null,
+    createdByActorType: row.created_by_actor_type || 'user',
+    createdByActorId: row.created_by_actor_id || 'default',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  });
+
+  const mapProjectLaunchOperation = (row) => row && ({
+    id: row.id,
+    projectId: row.project_id,
+    idempotencyKey: row.idempotency_key,
+    status: row.status || 'pending',
+    phase: row.phase || 'project_confirmed',
+    threadId: row.thread_id || '',
+    workspaceId: row.workspace_id || '',
+    workflowId: row.workflow_id || '',
+    attempt: Number(row.attempt || 0),
+    lastError: row.last_error || '',
+    metadata: json(row.metadata_json),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    completedAt: row.completed_at || null,
+  });
+
+  const mapProjectMembership = (row) => row && ({
+    id: row.id,
+    projectId: row.project_id,
+    employeeId: row.employee_id,
+    role: row.role || 'member',
+    allocationPoints: Number(row.allocation_points || 0),
+    status: row.status || 'proposed',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  });
+
+  const mapProjectChangeRequest = (row) => row && ({
+    id: row.id,
+    projectId: row.project_id,
+    status: row.status || 'pending_confirmation',
+    title: row.title,
+    reason: row.reason || '',
+    patch: json(row.patch_json),
+    requestedByActorType: row.requested_by_actor_type || 'user',
+    requestedByActorId: row.requested_by_actor_id || 'default',
+    decidedByActorType: row.decided_by_actor_type || '',
+    decidedByActorId: row.decided_by_actor_id || '',
+    revision: Number(row.revision || 0),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  });
+
+  const mapDiscussion = (row) => row && ({
+    id: row.id, companyId: row.company_id, scope: row.scope, scopeId: row.scope_id, projectId: row.project_id || '', goalId: row.goal_id || '',
+    type: row.type, status: row.status, title: row.title, summary: row.summary || '', decisionAuthority: row.decision_authority || 'max',
+    escalationLevel: Number(row.escalation_level || 0), currentRound: Number(row.current_round || 0), maxRounds: Number(row.max_rounds || 12),
+    openedBy: { type: row.opened_by_actor_type, id: row.opened_by_actor_id }, resolvedBy: { type: row.resolved_by_actor_type || '', id: row.resolved_by_actor_id || '' },
+    resolution: row.resolution || '', idempotencyKey: row.idempotency_key, revision: Number(row.revision || 0), resolvedAt: row.resolved_at || null, createdAt: row.created_at, updatedAt: row.updated_at,
+  });
+
+  const mapDiscussionParticipant = (row) => row && ({
+    id: row.id, discussionId: row.discussion_id, employeeId: row.employee_id || '', actorType: row.actor_type, actorId: row.actor_id, role: row.role, status: row.status, createdAt: row.created_at, updatedAt: row.updated_at,
+  });
+
+  const mapDiscussionMessage = (row) => row && ({
+    id: row.id, discussionId: row.discussion_id, parentId: row.parent_id || '', actorType: row.actor_type, actorId: row.actor_id, employeeId: row.employee_id || '', kind: row.kind, body: row.body, round: Number(row.round || 0), idempotencyKey: row.idempotency_key, metadata: json(row.metadata_json), createdAt: row.created_at,
+  });
+
+  const mapBillingUsage = (row) => row && ({
+    id: row.id, idempotencyKey: row.idempotency_key, companyId: row.company_id, runId: row.run_id || '', threadId: row.thread_id || '',
+    workflowId: row.workflow_id || '', taskId: row.task_id || '', agentId: row.agent_id || '', employeeId: row.employee_id || '', projectId: row.project_id || '',
+    goalAllocations: json(row.goal_allocations_json, []), providerId: row.provider_id || '', modelProfileId: row.model_profile_id || '', modelId: row.model_id || '',
+    currency: row.currency || 'USD', pricingStatus: row.pricing_status || 'unknown', pricing: json(row.pricing_json),
+    inputTokens: Number(row.input_tokens || 0), outputTokens: Number(row.output_tokens || 0), cacheReadTokens: Number(row.cache_read_tokens || 0), cacheWriteTokens: Number(row.cache_write_tokens || 0),
+    totalTokens: Number(row.total_tokens || 0), costTotal: row.cost_total === null ? null : Number(row.cost_total), estimated: Boolean(row.estimated), source: row.source || 'runtime',
+    createdAt: row.created_at, updatedAt: row.updated_at,
+  });
+
+  const mapBillingBudget = (row) => row && ({
+    id: row.id, companyId: row.company_id, scopeType: row.scope_type, scopeId: row.scope_id || '', period: row.period || 'lifetime', currency: row.currency || 'USD',
+    softLimit: row.soft_limit === null ? null : Number(row.soft_limit), hardLimit: row.hard_limit === null ? null : Number(row.hard_limit), hardEnabled: Boolean(row.hard_enabled),
+    status: row.status || 'active', revision: Number(row.revision || 0), createdAt: row.created_at, updatedAt: row.updated_at,
+  });
+
   const api = {
     filePath,
     migrationBackupPath,
     schemaVersion: SCHEMA_VERSION,
+    exportDatabase(targetPath) {
+      const resolved = path.resolve(String(targetPath || ''));
+      if (!resolved || resolved === path.resolve(filePath)) throw new Error('A distinct database backup path is required.');
+      mkdirSync(path.dirname(resolved), { recursive: true });
+      db.exec(`VACUUM INTO '${resolved.replaceAll("'", "''")}'`);
+      return resolved;
+    },
     close() {
       db.close();
     },
@@ -1260,6 +1918,902 @@ export function createRuntimeStore(filePath) {
         db.exec('ROLLBACK');
         throw error;
       }
+    },
+    appendCompanyEvent(input = {}) {
+      const idempotencyKey = String(input.idempotencyKey || '').trim();
+      if (!idempotencyKey) throw new Error('Company event idempotencyKey is required.');
+      const existing = db.prepare('SELECT * FROM company_events WHERE idempotency_key=?').get(idempotencyKey);
+      if (existing) {
+        const event = {
+          id: existing.id, cursor: Number(existing.cursor), idempotencyKey: existing.idempotency_key,
+          type: existing.type, aggregateType: existing.aggregate_type, aggregateId: existing.aggregate_id,
+          actorType: existing.actor_type, actorId: existing.actor_id, payload: json(existing.payload_json), createdAt: existing.created_at,
+        };
+        api.enqueueOutboxEvent({
+          idempotencyKey: `company-event:${event.id}`,
+          topic: event.type,
+          aggregateType: event.aggregateType,
+          aggregateId: event.aggregateId,
+          payload: { eventId: event.id, eventCursor: event.cursor, eventIdempotencyKey: event.idempotencyKey, actorType: event.actorType, actorId: event.actorId, ...event.payload },
+          createdAt: event.createdAt,
+        });
+        return event;
+      }
+      const cursor = Number(db.prepare('SELECT COALESCE(MAX(cursor), 0) + 1 AS cursor FROM company_events').get()?.cursor || 1);
+      const id = String(input.id || `company_event_${randomUUID()}`);
+      const createdAt = input.createdAt || timestamp();
+      db.prepare(`INSERT INTO company_events(
+        id, cursor, idempotency_key, type, aggregate_type, aggregate_id, actor_type, actor_id, payload_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+        id, cursor, idempotencyKey, String(input.type || 'company.changed'), String(input.aggregateType || ''),
+        String(input.aggregateId || ''), String(input.actorType || 'system'), String(input.actorId || ''), encode(input.payload || {}), createdAt,
+      );
+      const event = { id, cursor, idempotencyKey, type: String(input.type || 'company.changed'), aggregateType: String(input.aggregateType || ''), aggregateId: String(input.aggregateId || ''), actorType: String(input.actorType || 'system'), actorId: String(input.actorId || ''), payload: input.payload || {}, createdAt };
+      api.enqueueOutboxEvent({
+        idempotencyKey: `company-event:${event.id}`,
+        topic: event.type,
+        aggregateType: event.aggregateType,
+        aggregateId: event.aggregateId,
+        payload: { eventId: event.id, eventCursor: event.cursor, eventIdempotencyKey: event.idempotencyKey, actorType: event.actorType, actorId: event.actorId, ...event.payload },
+        createdAt: event.createdAt,
+      });
+      return event;
+    },
+    getCompanyEventByIdempotencyKey(idempotencyKey) {
+      const row = db.prepare('SELECT * FROM company_events WHERE idempotency_key=?').get(String(idempotencyKey || ''));
+      return row && ({
+        id: row.id, cursor: Number(row.cursor), idempotencyKey: row.idempotency_key, type: row.type,
+        aggregateType: row.aggregate_type, aggregateId: row.aggregate_id, actorType: row.actor_type,
+        actorId: row.actor_id, payload: json(row.payload_json), createdAt: row.created_at,
+      });
+    },
+    companyEventsAfter(cursor = 0, { aggregateType = '', aggregateId = '', limit = 500 } = {}) {
+      const clauses = ['cursor>?'];
+      const args = [Math.max(0, Number(cursor || 0))];
+      if (aggregateType) { clauses.push('aggregate_type=?'); args.push(String(aggregateType)); }
+      if (aggregateId) { clauses.push('aggregate_id=?'); args.push(String(aggregateId)); }
+      args.push(Math.max(1, Math.min(1000, Number(limit || 500))));
+      return db.prepare(`SELECT * FROM company_events WHERE ${clauses.join(' AND ')} ORDER BY cursor LIMIT ?`).all(...args).map((row) => ({
+        id: row.id, cursor: Number(row.cursor), idempotencyKey: row.idempotency_key, type: row.type,
+        aggregateType: row.aggregate_type, aggregateId: row.aggregate_id, actorType: row.actor_type,
+        actorId: row.actor_id, payload: json(row.payload_json), createdAt: row.created_at,
+      }));
+    },
+    enqueueOutboxEvent(input = {}) {
+      const idempotencyKey = String(input.idempotencyKey || '').trim();
+      if (!idempotencyKey) throw new Error('Outbox event idempotencyKey is required.');
+      const current = timestamp();
+      const id = String(input.id || `outbox_${randomUUID()}`);
+      db.prepare(`INSERT INTO outbox_events(
+        id, idempotency_key, topic, aggregate_type, aggregate_id, payload_json, status, attempts,
+        available_at, claimed_at, processed_at, last_error, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'queued', 0, ?, NULL, NULL, '', ?, ?)
+      ON CONFLICT(idempotency_key) DO NOTHING`).run(
+        id, idempotencyKey, String(input.topic || ''), String(input.aggregateType || ''), String(input.aggregateId || ''),
+        encode(input.payload || {}), input.availableAt || current, input.createdAt || current, current,
+      );
+      const row = db.prepare('SELECT * FROM outbox_events WHERE idempotency_key=?').get(idempotencyKey);
+      return row && ({
+        id: row.id, idempotencyKey: row.idempotency_key, topic: row.topic, aggregateType: row.aggregate_type,
+        aggregateId: row.aggregate_id, payload: json(row.payload_json), status: row.status, attempts: Number(row.attempts || 0),
+        availableAt: row.available_at, claimedAt: row.claimed_at, processedAt: row.processed_at,
+        lastError: row.last_error, createdAt: row.created_at, updatedAt: row.updated_at,
+      });
+    },
+    getOutboxEvent(id) {
+      const row = db.prepare('SELECT * FROM outbox_events WHERE id=?').get(String(id || ''));
+      return row && ({
+        id: row.id, idempotencyKey: row.idempotency_key, topic: row.topic, aggregateType: row.aggregate_type,
+        aggregateId: row.aggregate_id, payload: json(row.payload_json), status: row.status, attempts: Number(row.attempts || 0),
+        availableAt: row.available_at, claimedAt: row.claimed_at, processedAt: row.processed_at,
+        lastError: row.last_error, createdAt: row.created_at, updatedAt: row.updated_at,
+      });
+    },
+    listOutboxEvents({ status = '', topic = '', limit = 500 } = {}) {
+      const clauses = [];
+      const args = [];
+      if (status) { clauses.push('status=?'); args.push(String(status)); }
+      if (topic) { clauses.push('topic=?'); args.push(String(topic)); }
+      args.push(Math.max(1, Math.min(2000, Number(limit || 500))));
+      return db.prepare(`SELECT * FROM outbox_events${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY created_at LIMIT ?`).all(...args).map((row) => ({
+        id: row.id, idempotencyKey: row.idempotency_key, topic: row.topic, aggregateType: row.aggregate_type,
+        aggregateId: row.aggregate_id, payload: json(row.payload_json), status: row.status, attempts: Number(row.attempts || 0),
+        availableAt: row.available_at, claimedAt: row.claimed_at, processedAt: row.processed_at,
+        lastError: row.last_error, createdAt: row.created_at, updatedAt: row.updated_at,
+      }));
+    },
+    backfillCompanyOutboxEvents({ processed = false } = {}) {
+      let created = 0;
+      for (const row of db.prepare('SELECT * FROM company_events ORDER BY cursor').all()) {
+        const outboxKey = `company-event:${row.id}`;
+        const before = db.prepare('SELECT id FROM outbox_events WHERE idempotency_key=?').get(outboxKey);
+        api.enqueueOutboxEvent({
+          idempotencyKey: outboxKey,
+          topic: row.type,
+          aggregateType: row.aggregate_type,
+          aggregateId: row.aggregate_id,
+          payload: { eventId: row.id, eventCursor: Number(row.cursor), eventIdempotencyKey: row.idempotency_key, actorType: row.actor_type, actorId: row.actor_id, ...json(row.payload_json) },
+          createdAt: row.created_at,
+        });
+        if (!before) {
+          created += 1;
+          if (processed) {
+            const current = timestamp();
+            db.prepare("UPDATE outbox_events SET status='processed', processed_at=?, updated_at=? WHERE idempotency_key=?").run(current, current, outboxKey);
+          }
+        }
+      }
+      return created;
+    },
+    claimOutboxEvents({ limit = 50, now = timestamp(), staleBefore = new Date(Date.now() - 5 * 60 * 1000).toISOString() } = {}) {
+      db.prepare("UPDATE outbox_events SET status='queued', claimed_at=NULL, updated_at=? WHERE status='processing' AND claimed_at<?").run(now, staleBefore);
+      const rows = db.prepare("SELECT id FROM outbox_events WHERE status='queued' AND available_at<=? ORDER BY created_at LIMIT ?")
+        .all(now, Math.max(1, Math.min(200, Number(limit || 50))));
+      if (!rows.length) return [];
+      const ids = rows.map((row) => row.id);
+      db.prepare(`UPDATE outbox_events SET status='processing', attempts=attempts+1, claimed_at=?, updated_at=? WHERE id IN (${placeholders(ids)})`).run(now, now, ...ids);
+      return ids.map((id) => db.prepare('SELECT * FROM outbox_events WHERE id=?').get(id)).filter(Boolean).map((row) => ({
+        id: row.id, idempotencyKey: row.idempotency_key, topic: row.topic, aggregateType: row.aggregate_type,
+        aggregateId: row.aggregate_id, payload: json(row.payload_json), status: row.status, attempts: Number(row.attempts || 0),
+        availableAt: row.available_at, claimedAt: row.claimed_at, processedAt: row.processed_at,
+        lastError: row.last_error, createdAt: row.created_at, updatedAt: row.updated_at,
+      }));
+    },
+    completeOutboxEvent(id) {
+      const current = timestamp();
+      const result = db.prepare("UPDATE outbox_events SET status='processed', processed_at=?, claimed_at=NULL, last_error='', updated_at=? WHERE id=?").run(current, current, String(id || ''));
+      return Number(result.changes || 0) > 0;
+    },
+    failOutboxEvent(id, error, { retryAt = timestamp() } = {}) {
+      const current = timestamp();
+      const result = db.prepare("UPDATE outbox_events SET status='queued', available_at=?, claimed_at=NULL, last_error=?, updated_at=? WHERE id=?")
+        .run(retryAt, String(error || '').slice(0, 4000), current, String(id || ''));
+      return Number(result.changes || 0) > 0;
+    },
+    getCompany(id = 'company_default') {
+      const row = db.prepare('SELECT * FROM companies WHERE id=?').get(String(id));
+      return row && ({ id: row.id, name: row.name, status: row.status, baseCurrency: row.base_currency, timezone: row.timezone, policy: json(row.policy_json), revision: Number(row.revision || 0), createdAt: row.created_at, updatedAt: row.updated_at });
+    },
+    ensureCompany(input = {}) {
+      const id = String(input.id || 'company_default');
+      const existing = api.getCompany(id);
+      if (existing) return existing;
+      const current = timestamp();
+      db.prepare('INSERT INTO companies(id,name,status,base_currency,timezone,policy_json,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)')
+        .run(id, String(input.name || 'Frakio Company'), String(input.status || 'setup_required'), String(input.baseCurrency || 'CNY'), String(input.timezone || ''), encode(input.policy || {}), 0, input.createdAt || current, current);
+      return api.getCompany(id);
+    },
+    updateCompany(id = 'company_default', patch = {}, { expectedRevision } = {}) {
+      const current = api.getCompany(id);
+      if (!current) return null;
+      if (expectedRevision !== undefined && Number(expectedRevision) !== current.revision) return { conflict: true, current };
+      const nextRevision = current.revision + 1;
+      const next = {
+        name: patch.name === undefined ? current.name : String(patch.name || current.name),
+        status: patch.status === undefined ? current.status : String(patch.status || current.status),
+        baseCurrency: patch.baseCurrency === undefined ? current.baseCurrency : String(patch.baseCurrency || current.baseCurrency),
+        timezone: patch.timezone === undefined ? current.timezone : String(patch.timezone || current.timezone),
+        policy: patch.policy === undefined ? current.policy : (patch.policy || {}),
+      };
+      const updatedAt = timestamp();
+      db.prepare('UPDATE companies SET name=?,status=?,base_currency=?,timezone=?,policy_json=?,revision=?,updated_at=? WHERE id=?')
+        .run(next.name, next.status, next.baseCurrency, next.timezone, encode(next.policy), nextRevision, updatedAt, String(id));
+      return api.getCompany(id);
+    },
+    getEmployee(id) {
+      const row = db.prepare('SELECT * FROM employees WHERE id=?').get(String(id || ''));
+      return row && ({ id: row.id, agentId: row.agent_id || '', sourceAgentId: row.source_agent_id || '', name: row.name, role: row.role, employmentStatus: row.employment_status, profile: json(row.profile_json), revision: Number(row.revision || 0), createdAt: row.created_at, updatedAt: row.updated_at });
+    },
+    getEmployeeByAgentId(agentId) {
+      const row = db.prepare('SELECT * FROM employees WHERE agent_id=?').get(String(agentId || ''));
+      return row ? api.getEmployee(row.id) : null;
+    },
+    listEmployees({ includeArchived = true } = {}) {
+      const rows = db.prepare(`SELECT * FROM employees${includeArchived ? '' : " WHERE employment_status='active'"} ORDER BY created_at, id`).all();
+      return rows.map((row) => ({ id: row.id, agentId: row.agent_id || '', sourceAgentId: row.source_agent_id || '', name: row.name, role: row.role, employmentStatus: row.employment_status, profile: json(row.profile_json), revision: Number(row.revision || 0), createdAt: row.created_at, updatedAt: row.updated_at }));
+    },
+    upsertEmployee(input = {}) {
+      const agentId = String(input.agentId || '').trim() || null;
+      const existing = agentId ? api.getEmployeeByAgentId(agentId) : (input.id ? api.getEmployee(input.id) : null);
+      const current = timestamp();
+      const id = existing?.id || String(input.id || `employee_${randomUUID()}`);
+      const createdAt = existing?.createdAt || input.createdAt || current;
+      const next = {
+        agentId,
+        sourceAgentId: String(input.sourceAgentId || existing?.sourceAgentId || agentId || '').trim(),
+        name: String(input.name || existing?.name || '未命名员工').slice(0, 80),
+        role: String(input.role || existing?.role || '').slice(0, 120),
+        employmentStatus: String(input.employmentStatus || existing?.employmentStatus || 'active'),
+        profile: input.profile === undefined ? (existing?.profile || {}) : { ...(existing?.profile || {}), ...(input.profile || {}) },
+      };
+      db.prepare(`INSERT INTO employees(id,agent_id,source_agent_id,name,role,employment_status,profile_json,revision,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET agent_id=excluded.agent_id, source_agent_id=excluded.source_agent_id, name=excluded.name,
+          role=excluded.role, employment_status=excluded.employment_status, profile_json=excluded.profile_json, updated_at=excluded.updated_at`).run(
+        id, next.agentId, next.sourceAgentId, next.name, next.role, next.employmentStatus, encode(next.profile), existing?.revision || 0, createdAt, current,
+      );
+      return api.getEmployee(id);
+    },
+    updateEmployee(id, patch = {}, { expectedRevision } = {}) {
+      const employee = api.getEmployee(id);
+      if (!employee) return null;
+      if (expectedRevision !== undefined && Number(expectedRevision) !== employee.revision) return { conflict: true, current: employee };
+      const next = {
+        name: patch.name === undefined ? employee.name : String(patch.name || employee.name).slice(0, 80),
+        role: patch.role === undefined ? employee.role : String(patch.role || '').slice(0, 120),
+        employmentStatus: patch.employmentStatus === undefined ? employee.employmentStatus : String(patch.employmentStatus || employee.employmentStatus),
+        profile: patch.profile === undefined ? employee.profile : { ...employee.profile, ...(patch.profile || {}) },
+      };
+      const revision = employee.revision + 1;
+      const updatedAt = timestamp();
+      db.prepare('UPDATE employees SET name=?,role=?,employment_status=?,profile_json=?,revision=?,updated_at=? WHERE id=?')
+        .run(next.name, next.role, next.employmentStatus, encode(next.profile), revision, updatedAt, employee.id);
+      const updated = api.getEmployee(employee.id);
+      db.prepare('INSERT INTO employee_identity_revisions(id,employee_id,revision,snapshot_json,reason,created_at) VALUES(?,?,?,?,?,?)')
+        .run(`employee_identity_${randomUUID()}`, employee.id, revision, encode(updated), String(patch.reason || 'profile_updated').slice(0, 200), updatedAt);
+      return updated;
+    },
+    listEmployeeIdentityRevisions(employeeId, { limit = 100 } = {}) {
+      return db.prepare('SELECT * FROM employee_identity_revisions WHERE employee_id=? ORDER BY revision DESC LIMIT ?')
+        .all(String(employeeId || ''), Math.max(1, Math.min(500, Number(limit) || 100)))
+        .map((row) => ({ id: row.id, employeeId: row.employee_id, revision: Number(row.revision), snapshot: json(row.snapshot_json), reason: row.reason, createdAt: row.created_at }));
+    },
+    getEmployeeExperience(id) {
+      const row = db.prepare('SELECT * FROM employee_experiences WHERE id=?').get(String(id || ''));
+      return row && {
+        id: row.id, employeeId: row.employee_id, companyId: row.company_id, projectId: row.project_id || '', taskId: row.task_id || '', deliverableId: row.deliverable_id || '',
+        status: row.status, title: row.title, summary: row.summary, claimedOutcome: row.claimed_outcome, evidence: json(row.evidence_json, []),
+        verifierEmployeeId: row.verifier_employee_id || '', verifierNote: row.verifier_note || '', arbitrationNote: row.arbitration_note || '', cvVersion: Number(row.cv_version || 0), memoryId: row.memory_id || '',
+        createdAt: row.created_at, updatedAt: row.updated_at, verifiedAt: row.verified_at || null, publishedAt: row.published_at || null,
+      };
+    },
+    getEmployeeExperienceByKey(employeeId, idempotencyKey) {
+      const row = db.prepare('SELECT id FROM employee_experiences WHERE employee_id=? AND json_extract(evidence_json, \'$.idempotencyKey\')=?').get(String(employeeId || ''), String(idempotencyKey || ''));
+      return row ? api.getEmployeeExperience(row.id) : null;
+    },
+    listEmployeeExperiences(employeeId, { statuses = [], limit = 100 } = {}) {
+      const values = [String(employeeId || '')];
+      const where = ['employee_id=?'];
+      if (Array.isArray(statuses) && statuses.length) { where.push(`status IN (${placeholders(statuses)})`); values.push(...statuses.map((item) => String(item))); }
+      values.push(Math.max(1, Math.min(500, Number(limit) || 100)));
+      return db.prepare(`SELECT * FROM employee_experiences WHERE ${where.join(' AND ')} ORDER BY updated_at DESC, created_at DESC LIMIT ?`).all(...values).map((row) => api.getEmployeeExperience(row.id));
+    },
+    createEmployeeExperience(input = {}) {
+      const id = String(input.id || `experience_${randomUUID()}`);
+      const existing = api.getEmployeeExperience(id);
+      if (existing) return existing;
+      const current = input.createdAt || timestamp();
+      db.prepare(`INSERT INTO employee_experiences(id,employee_id,company_id,project_id,task_id,deliverable_id,status,title,summary,claimed_outcome,evidence_json,verifier_employee_id,verifier_note,arbitration_note,cv_version,memory_id,created_at,updated_at,verified_at,published_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        id, String(input.employeeId || ''), String(input.companyId || 'company_default'), String(input.projectId || ''), String(input.taskId || ''), String(input.deliverableId || ''), String(input.status || 'draft'), String(input.title || '').slice(0, 180), String(input.summary || '').slice(0, 8000), String(input.claimedOutcome || '').slice(0, 8000), encode(Array.isArray(input.evidence) ? input.evidence : []), String(input.verifierEmployeeId || ''), String(input.verifierNote || '').slice(0, 4000), String(input.arbitrationNote || '').slice(0, 4000), Number(input.cvVersion || 0), String(input.memoryId || ''), current, input.updatedAt || current, input.verifiedAt || null, input.publishedAt || null,
+      );
+      return api.getEmployeeExperience(id);
+    },
+    updateEmployeeExperience(id, patch = {}) {
+      const current = api.getEmployeeExperience(id);
+      if (!current) return null;
+      const next = { ...current, ...patch };
+      db.prepare(`UPDATE employee_experiences SET status=?,title=?,summary=?,claimed_outcome=?,evidence_json=?,verifier_employee_id=?,verifier_note=?,arbitration_note=?,cv_version=?,memory_id=?,updated_at=?,verified_at=?,published_at=? WHERE id=?`).run(
+        String(next.status || current.status), String(next.title || current.title).slice(0, 180), String(next.summary || '').slice(0, 8000), String(next.claimedOutcome || '').slice(0, 8000), encode(Array.isArray(next.evidence) ? next.evidence : []), String(next.verifierEmployeeId || ''), String(next.verifierNote || '').slice(0, 4000), String(next.arbitrationNote || '').slice(0, 4000), Number(next.cvVersion || 0), String(next.memoryId || ''), next.updatedAt || timestamp(), next.verifiedAt || null, next.publishedAt || null, current.id,
+      );
+      return api.getEmployeeExperience(id);
+    },
+    archiveEmployeeByAgentId(agentId, snapshot = {}) {
+      const employee = api.getEmployeeByAgentId(agentId);
+      if (!employee) return null;
+      const current = timestamp();
+      const revision = employee.revision + 1;
+      const profile = { ...employee.profile, archivedAgent: { id: employee.agentId, name: employee.name, role: employee.role } };
+      db.prepare("UPDATE employees SET agent_id=NULL, employment_status='archived', profile_json=?, revision=?, updated_at=? WHERE id=?").run(encode(profile), revision, current, employee.id);
+      db.prepare('UPDATE company_roles SET employee_id=NULL, revision=revision+1, updated_at=? WHERE employee_id=?').run(current, employee.id);
+      const archived = api.getEmployee(employee.id);
+      db.prepare('INSERT INTO employee_identity_revisions(id,employee_id,revision,snapshot_json,reason,created_at) VALUES(?,?,?,?,?,?)')
+        .run(`employee_identity_${randomUUID()}`, employee.id, revision, encode({ ...archived, ...snapshot }), 'agent_archived', current);
+      return archived;
+    },
+    purgeEmployeeByAgentId(agentId) {
+      const employee = api.getEmployeeByAgentId(agentId);
+      if (!employee) return null;
+      api.transaction(() => {
+        db.prepare('UPDATE company_roles SET employee_id=NULL, revision=revision+1, updated_at=? WHERE employee_id=?').run(timestamp(), employee.id);
+        db.prepare('UPDATE company_goals SET owner_employee_id=NULL WHERE owner_employee_id=?').run(employee.id);
+        db.prepare('UPDATE company_projects SET lead_employee_id=NULL WHERE lead_employee_id=?').run(employee.id);
+        db.prepare('DELETE FROM project_memberships WHERE employee_id=?').run(employee.id);
+        db.prepare('DELETE FROM employee_experiences WHERE employee_id=?').run(employee.id);
+        db.prepare('DELETE FROM employee_identity_revisions WHERE employee_id=?').run(employee.id);
+        db.prepare("UPDATE billing_usage_entries SET employee_id='' WHERE employee_id=?").run(employee.id);
+        db.prepare("UPDATE discussion_participants SET employee_id='' WHERE employee_id=?").run(employee.id);
+        db.prepare("UPDATE discussion_messages SET employee_id='' WHERE employee_id=?").run(employee.id);
+        db.prepare("UPDATE onboarding_attempts SET employee_id='' WHERE employee_id=?").run(employee.id);
+        db.prepare('DELETE FROM employees WHERE id=?').run(employee.id);
+      });
+      return employee;
+    },
+    getRecruitmentRequest(id) {
+      const row = db.prepare('SELECT * FROM recruitment_requests WHERE id=?').get(String(id || ''));
+      return row && ({ id: row.id, companyId: row.company_id, projectId: row.project_id, title: row.title, role: row.role, description: row.description, headcount: Number(row.headcount || 1), status: row.status, requirements: json(row.requirements_json, []), selectedCandidateId: row.selected_candidate_id || '', onboardingConfig: json(row.onboarding_config_json), requestedBy: { type: row.requested_by_actor_type, id: row.requested_by_actor_id }, idempotencyKey: row.idempotency_key, error: row.error || '', revision: Number(row.revision || 0), approvedAt: row.approved_at, completedAt: row.completed_at, createdAt: row.created_at, updatedAt: row.updated_at });
+    },
+    getRecruitmentRequestByIdempotencyKey(key) {
+      const row = db.prepare('SELECT id FROM recruitment_requests WHERE idempotency_key=?').get(String(key || ''));
+      return row ? api.getRecruitmentRequest(row.id) : null;
+    },
+    listRecruitmentRequests({ status = '', projectId = '', limit = 100 } = {}) {
+      const clauses = []; const values = [];
+      if (status) { clauses.push('status=?'); values.push(String(status)); }
+      if (projectId) { clauses.push('project_id=?'); values.push(String(projectId)); }
+      const rows = db.prepare(`SELECT * FROM recruitment_requests${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY created_at DESC LIMIT ?`).all(...values, Math.max(1, Math.min(500, Number(limit) || 100)));
+      return rows.map((row) => api.getRecruitmentRequest(row.id));
+    },
+    createRecruitmentRequest(input = {}) {
+      const existing = api.getRecruitmentRequestByIdempotencyKey(input.idempotencyKey);
+      if (existing) return existing;
+      const current = timestamp();
+      const id = String(input.id || `recruitment_${randomUUID()}`);
+      db.prepare(`INSERT INTO recruitment_requests(id,company_id,project_id,title,role,description,headcount,status,requirements_json,selected_candidate_id,onboarding_config_json,requested_by_actor_type,requested_by_actor_id,idempotency_key,error,revision,approved_at,completed_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        id, String(input.companyId || 'company_default'), String(input.projectId || ''), String(input.title || '未命名招聘').slice(0, 180), String(input.role || '新员工').slice(0, 120), String(input.description || '').slice(0, 4000), Math.max(1, Math.min(20, Number(input.headcount) || 1)), String(input.status || 'pending_approval'), encode(Array.isArray(input.requirements) ? input.requirements : []), String(input.selectedCandidateId || ''), encode(input.onboardingConfig || {}), String(input.requestedBy?.type || input.requestedByActorType || 'user'), String(input.requestedBy?.id || input.requestedByActorId || 'default'), String(input.idempotencyKey || id), String(input.error || ''), Number(input.revision || 0), input.approvedAt || null, input.completedAt || null, input.createdAt || current, current,
+      );
+      return api.getRecruitmentRequest(id);
+    },
+    updateRecruitmentRequest(id, patch = {}, { expectedRevision } = {}) {
+      const current = api.getRecruitmentRequest(id);
+      if (!current) return null;
+      if (expectedRevision !== undefined && Number(expectedRevision) !== current.revision) return { conflict: true, current };
+      const next = { ...current, ...patch, revision: current.revision + 1 };
+      const updatedAt = timestamp();
+      db.prepare(`UPDATE recruitment_requests SET project_id=?,title=?,role=?,description=?,headcount=?,status=?,requirements_json=?,selected_candidate_id=?,onboarding_config_json=?,error=?,revision=?,approved_at=?,completed_at=?,updated_at=? WHERE id=?`).run(
+        String(next.projectId || ''), String(next.title || current.title).slice(0, 180), String(next.role || current.role).slice(0, 120), String(next.description || '').slice(0, 4000), Math.max(1, Math.min(20, Number(next.headcount) || 1)), String(next.status || current.status), encode(Array.isArray(next.requirements) ? next.requirements : current.requirements), String(next.selectedCandidateId || ''), encode(next.onboardingConfig || current.onboardingConfig || {}), String(next.error || ''), next.revision, next.approvedAt || null, next.completedAt || null, updatedAt, current.id,
+      );
+      return api.getRecruitmentRequest(id);
+    },
+    getRecruitmentCandidate(id) {
+      const row = db.prepare('SELECT * FROM recruitment_candidates WHERE id=?').get(String(id || ''));
+      return row && ({ id: row.id, requestId: row.request_id, name: row.name, role: row.role, status: row.status, seed: row.seed, profile: json(row.profile_json), cv: json(row.cv_json), createdAt: row.created_at, updatedAt: row.updated_at });
+    },
+    listRecruitmentCandidates(requestId, { limit = 100 } = {}) {
+      return db.prepare('SELECT id FROM recruitment_candidates WHERE request_id=? ORDER BY created_at, id LIMIT ?').all(String(requestId || ''), Math.max(1, Math.min(500, Number(limit) || 100))).map((row) => api.getRecruitmentCandidate(row.id));
+    },
+    upsertRecruitmentCandidate(input = {}) {
+      const existing = db.prepare('SELECT id FROM recruitment_candidates WHERE request_id=? AND seed=?').get(String(input.requestId), String(input.seed));
+      const current = timestamp();
+      const id = existing?.id || String(input.id || `candidate_${randomUUID()}`);
+      db.prepare(`INSERT INTO recruitment_candidates(id,request_id,name,role,status,seed,profile_json,cv_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,role=excluded.role,status=excluded.status,profile_json=excluded.profile_json,cv_json=excluded.cv_json,updated_at=excluded.updated_at`).run(
+        id, String(input.requestId), String(input.name || '候选员工').slice(0, 80), String(input.role || '新员工').slice(0, 120), String(input.status || 'proposed'), String(input.seed), encode(input.profile || {}), encode(input.cv || {}), input.createdAt || current, current,
+      );
+      return api.getRecruitmentCandidate(id);
+    },
+    getOnboardingAttempt(id) {
+      const row = db.prepare('SELECT * FROM onboarding_attempts WHERE id=?').get(String(id || ''));
+      return row && ({ id: row.id, requestId: row.request_id, candidateId: row.candidate_id, idempotencyKey: row.idempotency_key, status: row.status, attempts: Number(row.attempts || 0), agentId: row.agent_id || '', employeeId: row.employee_id || '', projectMembershipId: row.project_membership_id || '', input: json(row.input_json), output: json(row.output_json), error: row.error || '', startedAt: row.started_at, completedAt: row.completed_at, createdAt: row.created_at, updatedAt: row.updated_at });
+    },
+    getOnboardingAttemptByKey(key) {
+      const row = db.prepare('SELECT id FROM onboarding_attempts WHERE idempotency_key=?').get(String(key || ''));
+      return row ? api.getOnboardingAttempt(row.id) : null;
+    },
+    listOnboardingAttempts(requestId, { limit = 100 } = {}) {
+      return db.prepare('SELECT id FROM onboarding_attempts WHERE request_id=? ORDER BY created_at DESC LIMIT ?').all(String(requestId || ''), Math.max(1, Math.min(500, Number(limit) || 100))).map((row) => api.getOnboardingAttempt(row.id));
+    },
+    upsertOnboardingAttempt(input = {}) {
+      const existing = api.getOnboardingAttemptByKey(input.idempotencyKey);
+      const current = timestamp();
+      const id = existing?.id || String(input.id || `onboarding_${randomUUID()}`);
+      const next = { ...(existing || {}), ...input };
+      db.prepare(`INSERT INTO onboarding_attempts(id,request_id,candidate_id,idempotency_key,status,attempts,agent_id,employee_id,project_membership_id,input_json,output_json,error,started_at,completed_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,attempts=excluded.attempts,agent_id=excluded.agent_id,employee_id=excluded.employee_id,project_membership_id=excluded.project_membership_id,input_json=excluded.input_json,output_json=excluded.output_json,error=excluded.error,started_at=excluded.started_at,completed_at=excluded.completed_at,updated_at=excluded.updated_at`).run(
+        id, String(next.requestId), String(next.candidateId), String(next.idempotencyKey), String(next.status || 'pending'), Number(next.attempts || 0), String(next.agentId || ''), String(next.employeeId || ''), String(next.projectMembershipId || ''), encode(next.input || {}), encode(next.output || {}), String(next.error || ''), next.startedAt || null, next.completedAt || null, next.createdAt || current, current,
+      );
+      return api.getOnboardingAttempt(id);
+    },
+    getDiscussion(id) {
+      return mapDiscussion(db.prepare('SELECT * FROM company_discussions WHERE id=?').get(String(id || '')));
+    },
+    getDiscussionByIdempotencyKey(key) {
+      const row = db.prepare('SELECT id FROM company_discussions WHERE idempotency_key=?').get(String(key || ''));
+      return row ? api.getDiscussion(row.id) : null;
+    },
+    listDiscussions({ scope = '', scopeId = '', projectId = '', status = '', limit = 200 } = {}) {
+      const clauses = []; const args = [];
+      if (scope) { clauses.push('scope=?'); args.push(String(scope)); }
+      if (scopeId) { clauses.push('scope_id=?'); args.push(String(scopeId)); }
+      if (projectId) { clauses.push('project_id=?'); args.push(String(projectId)); }
+      if (status) { clauses.push('status=?'); args.push(String(status)); }
+      args.push(Math.max(1, Math.min(500, Number(limit) || 200)));
+      return db.prepare(`SELECT * FROM company_discussions${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY updated_at DESC, id DESC LIMIT ?`).all(...args).map(mapDiscussion);
+    },
+    createDiscussion(input = {}) {
+      const existing = api.getDiscussionByIdempotencyKey(input.idempotencyKey);
+      if (existing) return existing;
+      const current = timestamp();
+      const id = String(input.id || `discussion_${randomUUID()}`);
+      db.prepare(`INSERT INTO company_discussions(id,company_id,scope,scope_id,project_id,goal_id,type,status,title,summary,decision_authority,escalation_level,current_round,max_rounds,opened_by_actor_type,opened_by_actor_id,resolved_by_actor_type,resolved_by_actor_id,resolution,idempotency_key,revision,resolved_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        id, String(input.companyId || 'company_default'), String(input.scope || 'company'), String(input.scopeId || input.projectId || input.goalId || 'company_default'), String(input.projectId || ''), String(input.goalId || ''), String(input.type || 'discussion'), String(input.status || 'open'), String(input.title || '未命名讨论').slice(0, 180), String(input.summary || '').slice(0, 8000), String(input.decisionAuthority || 'max'), Math.max(0, Number(input.escalationLevel || 0)), Math.max(0, Number(input.currentRound || 0)), Math.max(1, Math.min(50, Number(input.maxRounds) || 12)), String(input.openedBy?.type || input.openedByActorType || 'user'), String(input.openedBy?.id || input.openedByActorId || 'default'), '', '', '', String(input.idempotencyKey || id), 0, null, input.createdAt || current, current,
+      );
+      return api.getDiscussion(id);
+    },
+    updateDiscussion(id, patch = {}, { expectedRevision } = {}) {
+      const current = api.getDiscussion(id);
+      if (!current) return null;
+      if (expectedRevision !== undefined && Number(expectedRevision) !== current.revision) return { conflict: true, current };
+      const next = { ...current, ...patch, revision: current.revision + 1 };
+      const updatedAt = timestamp();
+      db.prepare(`UPDATE company_discussions SET status=?,summary=?,decision_authority=?,escalation_level=?,current_round=?,max_rounds=?,resolved_by_actor_type=?,resolved_by_actor_id=?,resolution=?,revision=?,resolved_at=?,updated_at=? WHERE id=?`).run(
+        String(next.status || current.status), String(next.summary || '').slice(0, 8000), String(next.decisionAuthority || current.decisionAuthority), Math.max(0, Number(next.escalationLevel ?? current.escalationLevel)), Math.max(0, Number(next.currentRound ?? current.currentRound)), Math.max(1, Math.min(50, Number(next.maxRounds || current.maxRounds))), String(next.resolvedBy?.type || next.resolvedByActorType || current.resolvedBy.type || ''), String(next.resolvedBy?.id || next.resolvedByActorId || current.resolvedBy.id || ''), String(next.resolution || '').slice(0, 8000), next.revision, next.resolvedAt || null, updatedAt, current.id,
+      );
+      return api.getDiscussion(id);
+    },
+    listDiscussionParticipants(discussionId) {
+      return db.prepare('SELECT * FROM discussion_participants WHERE discussion_id=? ORDER BY created_at, id').all(String(discussionId || '')).map(mapDiscussionParticipant);
+    },
+    upsertDiscussionParticipant(input = {}) {
+      const current = timestamp();
+      const existing = db.prepare('SELECT * FROM discussion_participants WHERE discussion_id=? AND actor_type=? AND actor_id=?').get(String(input.discussionId), String(input.actorType || 'agent'), String(input.actorId));
+      const id = existing?.id || String(input.id || `discussion_participant_${randomUUID()}`);
+      db.prepare(`INSERT INTO discussion_participants(id,discussion_id,employee_id,actor_type,actor_id,role,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(discussion_id,actor_type,actor_id) DO UPDATE SET employee_id=excluded.employee_id,role=excluded.role,status=excluded.status,updated_at=excluded.updated_at`).run(
+        id, String(input.discussionId), String(input.employeeId || ''), String(input.actorType || 'agent'), String(input.actorId), String(input.role || 'participant'), String(input.status || 'active'), existing?.created_at || input.createdAt || current, current,
+      );
+      return mapDiscussionParticipant(db.prepare('SELECT * FROM discussion_participants WHERE discussion_id=? AND actor_type=? AND actor_id=?').get(String(input.discussionId), String(input.actorType || 'agent'), String(input.actorId)));
+    },
+    getDiscussionMessageByIdempotencyKey(key) {
+      const row = db.prepare('SELECT id FROM discussion_messages WHERE idempotency_key=?').get(String(key || ''));
+      return row ? api.getDiscussionMessage(row.id) : null;
+    },
+    getDiscussionMessage(id) {
+      return mapDiscussionMessage(db.prepare('SELECT * FROM discussion_messages WHERE id=?').get(String(id || '')));
+    },
+    listDiscussionMessages(discussionId, { limit = 500 } = {}) {
+      return db.prepare('SELECT * FROM discussion_messages WHERE discussion_id=? ORDER BY created_at, id LIMIT ?').all(String(discussionId || ''), Math.max(1, Math.min(1000, Number(limit) || 500))).map(mapDiscussionMessage);
+    },
+    createDiscussionMessage(input = {}) {
+      const existing = api.getDiscussionMessageByIdempotencyKey(input.idempotencyKey);
+      if (existing) return existing;
+      const current = timestamp();
+      const id = String(input.id || `discussion_message_${randomUUID()}`);
+      db.prepare(`INSERT INTO discussion_messages(id,discussion_id,parent_id,actor_type,actor_id,employee_id,kind,body,round,idempotency_key,metadata_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        id, String(input.discussionId), String(input.parentId || ''), String(input.actorType || 'user'), String(input.actorId || 'default'), String(input.employeeId || ''), String(input.kind || 'comment'), String(input.body || '').slice(0, 20000), Math.max(0, Number(input.round || 0)), String(input.idempotencyKey || id), encode(input.metadata || {}), input.createdAt || current,
+      );
+      return api.getDiscussionMessage(id);
+    },
+    listCompanyRoles() {
+      return db.prepare('SELECT * FROM company_roles ORDER BY id').all().map((row) => ({ id: row.id, slug: row.slug, name: row.name, required: Boolean(row.required), employeeId: row.employee_id || '', revision: Number(row.revision || 0), createdAt: row.created_at, updatedAt: row.updated_at }));
+    },
+    getCompanyRole(slug) {
+      const row = db.prepare('SELECT * FROM company_roles WHERE slug=?').get(String(slug || ''));
+      return row && ({ id: row.id, slug: row.slug, name: row.name, required: Boolean(row.required), employeeId: row.employee_id || '', revision: Number(row.revision || 0), createdAt: row.created_at, updatedAt: row.updated_at });
+    },
+    ensureCompanyRole(input = {}) {
+      const existing = api.getCompanyRole(input.slug);
+      const current = timestamp();
+      const required = input.required === false ? 0 : 1;
+      if (existing) {
+        const name = String(input.name || existing.name || input.slug);
+        if (existing.name !== name || Number(existing.required) !== required) {
+          db.prepare('UPDATE company_roles SET name=?,required=?,revision=revision+1,updated_at=? WHERE slug=?')
+            .run(name, required, current, existing.slug);
+        }
+        return api.getCompanyRole(input.slug);
+      }
+      const id = String(input.id || `company_role_${input.slug}`);
+      db.prepare('INSERT INTO company_roles(id,slug,name,required,employee_id,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)')
+        .run(id, String(input.slug), String(input.name || input.slug), required, input.employeeId || null, 0, input.createdAt || current, current);
+      return api.getCompanyRole(input.slug);
+    },
+    bindCompanyRole(slug, employeeId, { expectedRevision } = {}) {
+      const role = api.getCompanyRole(slug);
+      if (!role) return { error: 'ROLE_NOT_FOUND' };
+      if (expectedRevision !== undefined && Number(expectedRevision) !== role.revision) return { conflict: true, current: role };
+      if (role.employeeId === String(employeeId || '')) return role;
+      if (employeeId) {
+        const employee = api.getEmployee(employeeId);
+        if (!employee || employee.employmentStatus !== 'active') return { error: 'EMPLOYEE_NOT_ACTIVE' };
+        const occupied = db.prepare('SELECT slug FROM company_roles WHERE employee_id=? AND slug<>?').get(employee.id, role.slug);
+        if (occupied) return { error: 'EMPLOYEE_ALREADY_ASSIGNED', occupiedRole: occupied.slug };
+      }
+      const current = timestamp();
+      db.prepare('UPDATE company_roles SET employee_id=?, revision=revision+1, updated_at=? WHERE slug=?').run(employeeId || null, current, role.slug);
+      return api.getCompanyRole(role.slug);
+    },
+    getCompanyMigrationMarker(key) {
+      const row = db.prepare('SELECT * FROM company_migration_markers WHERE key=?').get(String(key || ''));
+      return row && { key: row.key, value: json(row.value_json), createdAt: row.created_at, updatedAt: row.updated_at };
+    },
+    setCompanyMigrationMarker(key, value = {}) {
+      const current = timestamp();
+      db.prepare(`INSERT INTO company_migration_markers(key,value_json,created_at,updated_at) VALUES(?,?,?,?)
+        ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at`).run(String(key), encode(value), current, current);
+      return api.getCompanyMigrationMarker(key);
+    },
+    getCompanyKnowledgeBinding(companyId = 'company_default') {
+      const row = db.prepare('SELECT * FROM company_knowledge_bindings WHERE company_id=?').get(String(companyId || 'company_default'));
+      return row && {
+        id: row.id, companyId: row.company_id, vaultId: row.vault_id, status: row.status,
+        revision: Number(row.revision || 0), createdAt: row.created_at, updatedAt: row.updated_at,
+      };
+    },
+    upsertCompanyKnowledgeBinding(input = {}) {
+      const companyId = String(input.companyId || 'company_default');
+      const vaultId = String(input.vaultId || '').trim();
+      if (!vaultId) throw new Error('Company knowledge vault is required.');
+      const existing = api.getCompanyKnowledgeBinding(companyId);
+      const nextStatus = String(input.status || existing?.status || 'ready');
+      if (existing?.vaultId === vaultId && existing.status === nextStatus) return existing;
+      const current = timestamp();
+      const id = existing?.id || String(input.id || `company_knowledge_${companyId}`);
+      const revision = existing ? existing.revision + 1 : Number(input.revision || 0);
+      db.prepare(`INSERT INTO company_knowledge_bindings(id,company_id,vault_id,status,revision,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?)
+        ON CONFLICT(company_id) DO UPDATE SET vault_id=excluded.vault_id,status=excluded.status,revision=excluded.revision,updated_at=excluded.updated_at`).run(
+        id, companyId, vaultId, nextStatus, revision, existing?.createdAt || input.createdAt || current, current,
+      );
+      return api.getCompanyKnowledgeBinding(companyId);
+    },
+    listCompanyKnowledgeSources({ companyId = 'company_default', scope = '', projectId = '', status = '' } = {}) {
+      const clauses = ['company_id=?']; const args = [String(companyId || 'company_default')];
+      if (scope) { clauses.push('scope=?'); args.push(String(scope)); }
+      if (projectId) { clauses.push('project_id=?'); args.push(String(projectId)); }
+      if (status) { clauses.push('status=?'); args.push(String(status)); }
+      return db.prepare(`SELECT * FROM company_knowledge_sources WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC, id DESC`).all(...args).map((row) => ({
+        id: row.id, companyId: row.company_id, vaultId: row.vault_id, scope: row.scope, projectId: row.project_id || '',
+        mode: row.mode, status: row.status, idempotencyKey: row.idempotency_key, createdAt: row.created_at, updatedAt: row.updated_at,
+      }));
+    },
+    getCompanyKnowledgeSourceByKey(key) {
+      const row = db.prepare('SELECT * FROM company_knowledge_sources WHERE idempotency_key=?').get(String(key || ''));
+      return row && api.listCompanyKnowledgeSources({ companyId: row.company_id }).find((source) => source.id === row.id);
+    },
+    upsertCompanyKnowledgeSource(input = {}) {
+      const key = String(input.idempotencyKey || '').trim();
+      if (!key) throw new Error('Company knowledge source idempotencyKey is required.');
+      const existing = api.getCompanyKnowledgeSourceByKey(key);
+      if (existing) return existing;
+      const current = timestamp();
+      const id = String(input.id || `company_knowledge_source_${randomUUID()}`);
+      db.prepare(`INSERT INTO company_knowledge_sources(id,company_id,vault_id,scope,project_id,mode,status,idempotency_key,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?)`).run(
+        id, String(input.companyId || 'company_default'), String(input.vaultId || ''), String(input.scope || 'company'), String(input.projectId || ''),
+        'read_only', String(input.status || 'connected'), key, input.createdAt || current, current,
+      );
+      return api.listCompanyKnowledgeSources({ companyId: input.companyId || 'company_default' }).find((source) => source.id === id);
+    },
+    updateCompanyKnowledgeSource(id, patch = {}) {
+      const row = db.prepare('SELECT * FROM company_knowledge_sources WHERE id=?').get(String(id || ''));
+      if (!row) return null;
+      const status = ['connected', 'disconnected'].includes(patch.status) ? patch.status : row.status;
+      db.prepare('UPDATE company_knowledge_sources SET status=?,updated_at=? WHERE id=?').run(status, timestamp(), row.id);
+      return api.listCompanyKnowledgeSources({ companyId: row.company_id }).find((source) => source.id === row.id);
+    },
+    getBillingUsageByKey(key) {
+      return mapBillingUsage(db.prepare('SELECT * FROM billing_usage_entries WHERE idempotency_key=?').get(String(key || '')));
+    },
+    upsertBillingUsage(input = {}) {
+      const key = String(input.idempotencyKey || '').trim();
+      if (!key) throw new Error('Billing usage idempotencyKey is required.');
+      const existing = api.getBillingUsageByKey(key);
+      const current = timestamp();
+      const id = existing?.id || String(input.id || `billing_usage_${randomUUID()}`);
+      const pricing = existing?.pricing && Object.keys(existing.pricing).length ? existing.pricing : input.pricing || {};
+      const pricingStatus = existing?.pricingStatus && existing.pricingStatus !== 'unknown' ? existing.pricingStatus : String(input.pricingStatus || 'unknown');
+      db.prepare(`INSERT INTO billing_usage_entries(
+        id,idempotency_key,company_id,run_id,thread_id,workflow_id,task_id,agent_id,employee_id,project_id,goal_allocations_json,
+        provider_id,model_profile_id,model_id,currency,pricing_status,pricing_json,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,total_tokens,cost_total,estimated,source,created_at,updated_at
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(idempotency_key) DO UPDATE SET
+        run_id=excluded.run_id,thread_id=excluded.thread_id,workflow_id=excluded.workflow_id,task_id=excluded.task_id,agent_id=excluded.agent_id,employee_id=excluded.employee_id,
+        project_id=excluded.project_id,goal_allocations_json=excluded.goal_allocations_json,provider_id=excluded.provider_id,model_profile_id=excluded.model_profile_id,model_id=excluded.model_id,
+        currency=excluded.currency,pricing_status=excluded.pricing_status,pricing_json=excluded.pricing_json,input_tokens=excluded.input_tokens,output_tokens=excluded.output_tokens,
+        cache_read_tokens=excluded.cache_read_tokens,cache_write_tokens=excluded.cache_write_tokens,total_tokens=excluded.total_tokens,cost_total=excluded.cost_total,estimated=excluded.estimated,source=excluded.source,updated_at=excluded.updated_at`).run(
+        id, key, String(input.companyId || 'company_default'), String(input.runId || ''), String(input.threadId || ''), String(input.workflowId || ''), String(input.taskId || ''),
+        String(input.agentId || ''), String(input.employeeId || ''), String(input.projectId || ''), encode(Array.isArray(input.goalAllocations) ? input.goalAllocations : []),
+        String(input.providerId || ''), String(input.modelProfileId || ''), String(input.modelId || ''), String(input.currency || existing?.currency || 'USD'), pricingStatus, encode(pricing),
+        Math.max(0, Number(input.inputTokens || 0)), Math.max(0, Number(input.outputTokens || 0)), Math.max(0, Number(input.cacheReadTokens || 0)), Math.max(0, Number(input.cacheWriteTokens || 0)),
+        Math.max(0, Number(input.totalTokens || 0)), input.costTotal === null || input.costTotal === undefined ? null : Math.max(0, Number(input.costTotal || 0)), input.estimated ? 1 : 0,
+        String(input.source || 'runtime'), existing?.createdAt || input.createdAt || current, current,
+      );
+      return api.getBillingUsageByKey(key);
+    },
+    listBillingUsage({ companyId = 'company_default', projectId = '', employeeId = '', agentId = '', runId = '', limit = 1000 } = {}) {
+      const clauses = ['company_id=?']; const args = [String(companyId || 'company_default')];
+      if (projectId) { clauses.push('project_id=?'); args.push(String(projectId)); }
+      if (employeeId) { clauses.push('employee_id=?'); args.push(String(employeeId)); }
+      if (agentId) { clauses.push('agent_id=?'); args.push(String(agentId)); }
+      if (runId) { clauses.push('run_id=?'); args.push(String(runId)); }
+      args.push(Math.max(1, Math.min(5000, Number(limit) || 1000)));
+      return db.prepare(`SELECT * FROM billing_usage_entries WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT ?`).all(...args).map(mapBillingUsage);
+    },
+    getBillingBudget(scopeType, scopeId = '', period = 'lifetime', companyId = 'company_default') {
+      return mapBillingBudget(db.prepare('SELECT * FROM billing_budgets WHERE company_id=? AND scope_type=? AND scope_id=? AND period=?').get(String(companyId), String(scopeType), String(scopeId || ''), String(period)));
+    },
+    listBillingBudgets({ companyId = 'company_default', status = '' } = {}) {
+      const rows = status
+        ? db.prepare('SELECT * FROM billing_budgets WHERE company_id=? AND status=? ORDER BY updated_at DESC').all(String(companyId), String(status))
+        : db.prepare('SELECT * FROM billing_budgets WHERE company_id=? ORDER BY updated_at DESC').all(String(companyId));
+      return rows.map(mapBillingBudget);
+    },
+    upsertBillingBudget(input = {}, { expectedRevision } = {}) {
+      const companyId = String(input.companyId || 'company_default');
+      const scopeType = String(input.scopeType || 'company');
+      const scopeId = scopeType === 'company' ? '' : String(input.scopeId || '');
+      const period = String(input.period || 'lifetime');
+      const existing = api.getBillingBudget(scopeType, scopeId, period, companyId);
+      if (expectedRevision !== undefined && Number(expectedRevision) !== Number(existing?.revision || 0)) return { conflict: true, current: existing };
+      const current = timestamp();
+      const id = existing?.id || String(input.id || `billing_budget_${randomUUID()}`);
+      const nullableAmount = (value, fallback) => value === undefined ? fallback : value === null || value === '' ? null : Math.max(0, Number(value));
+      db.prepare(`INSERT INTO billing_budgets(id,company_id,scope_type,scope_id,period,currency,soft_limit,hard_limit,hard_enabled,status,revision,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(company_id,scope_type,scope_id,period) DO UPDATE SET currency=excluded.currency,soft_limit=excluded.soft_limit,hard_limit=excluded.hard_limit,hard_enabled=excluded.hard_enabled,status=excluded.status,revision=excluded.revision,updated_at=excluded.updated_at`).run(
+        id, companyId, scopeType, scopeId, period, String(input.currency || existing?.currency || 'USD'), nullableAmount(input.softLimit, existing?.softLimit ?? null), nullableAmount(input.hardLimit, existing?.hardLimit ?? null),
+        input.hardEnabled === undefined ? (existing?.hardEnabled ? 1 : 0) : input.hardEnabled ? 1 : 0, String(input.status || existing?.status || 'active'), Number(existing?.revision || 0) + 1, existing?.createdAt || current, current,
+      );
+      return api.getBillingBudget(scopeType, scopeId, period, companyId);
+    },
+    getCompanyGoal(id) {
+      return mapCompanyGoal(db.prepare('SELECT * FROM company_goals WHERE id=?').get(String(id || '')));
+    },
+    listCompanyGoals({ companyId = 'company_default', status = '', ownerEmployeeId = '', parentGoalId, limit = 500 } = {}) {
+      const clauses = ['company_id=?'];
+      const args = [String(companyId || 'company_default')];
+      if (status) { clauses.push('status=?'); args.push(String(status)); }
+      if (ownerEmployeeId) { clauses.push('owner_employee_id=?'); args.push(String(ownerEmployeeId)); }
+      if (parentGoalId !== undefined) {
+        if (parentGoalId) { clauses.push('parent_goal_id=?'); args.push(String(parentGoalId)); }
+        else clauses.push('parent_goal_id IS NULL');
+      }
+      args.push(Math.max(1, Math.min(1000, Number(limit) || 500)));
+      return db.prepare(`SELECT * FROM company_goals WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC, created_at DESC LIMIT ?`)
+        .all(...args).map(mapCompanyGoal);
+    },
+    createCompanyGoal(input = {}) {
+      const id = String(input.id || `goal_${randomUUID()}`);
+      if (api.getCompanyGoal(id)) return api.getCompanyGoal(id);
+      const current = input.createdAt || timestamp();
+      db.prepare(`INSERT INTO company_goals(
+        id,company_id,title,description,desired_outcome,source,source_thread_id,parent_goal_id,owner_employee_id,
+        status,priority,due_at,metrics_json,revision,confirmed_at,achieved_at,cancelled_at,
+        created_by_actor_type,created_by_actor_id,created_at,updated_at
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        id, String(input.companyId || 'company_default'), String(input.title || ''), String(input.description || ''),
+        String(input.desiredOutcome || ''), String(input.source || 'manual'), String(input.sourceThreadId || ''),
+        input.parentGoalId ? String(input.parentGoalId) : null, input.ownerEmployeeId ? String(input.ownerEmployeeId) : null,
+        String(input.status || 'draft'), String(input.priority || 'normal'), input.dueAt || null,
+        encode(Array.isArray(input.metrics) ? input.metrics : []), Number(input.revision || 0), input.confirmedAt || null,
+        input.achievedAt || null, input.cancelledAt || null, String(input.createdByActorType || 'user'),
+        String(input.createdByActorId || 'default'), current, input.updatedAt || current,
+      );
+      return api.getCompanyGoal(id);
+    },
+    updateCompanyGoal(id, patch = {}, { expectedRevision } = {}) {
+      const goal = api.getCompanyGoal(id);
+      if (!goal) return null;
+      if (expectedRevision !== undefined && Number(expectedRevision) !== goal.revision) return { conflict: true, current: goal };
+      const next = {
+        title: patch.title === undefined ? goal.title : String(patch.title || ''),
+        description: patch.description === undefined ? goal.description : String(patch.description || ''),
+        desiredOutcome: patch.desiredOutcome === undefined ? goal.desiredOutcome : String(patch.desiredOutcome || ''),
+        sourceThreadId: patch.sourceThreadId === undefined ? goal.sourceThreadId : String(patch.sourceThreadId || ''),
+        parentGoalId: patch.parentGoalId === undefined ? goal.parentGoalId : String(patch.parentGoalId || ''),
+        ownerEmployeeId: patch.ownerEmployeeId === undefined ? goal.ownerEmployeeId : String(patch.ownerEmployeeId || ''),
+        status: patch.status === undefined ? goal.status : String(patch.status || goal.status),
+        priority: patch.priority === undefined ? goal.priority : String(patch.priority || goal.priority),
+        dueAt: patch.dueAt === undefined ? goal.dueAt : (patch.dueAt || null),
+        metrics: patch.metrics === undefined ? goal.metrics : (Array.isArray(patch.metrics) ? patch.metrics : []),
+        confirmedAt: patch.confirmedAt === undefined ? goal.confirmedAt : (patch.confirmedAt || null),
+        achievedAt: patch.achievedAt === undefined ? goal.achievedAt : (patch.achievedAt || null),
+        cancelledAt: patch.cancelledAt === undefined ? goal.cancelledAt : (patch.cancelledAt || null),
+      };
+      const updatedAt = patch.updatedAt || timestamp();
+      db.prepare(`UPDATE company_goals SET
+        title=?,description=?,desired_outcome=?,source_thread_id=?,parent_goal_id=?,owner_employee_id=?,status=?,priority=?,
+        due_at=?,metrics_json=?,revision=?,confirmed_at=?,achieved_at=?,cancelled_at=?,updated_at=? WHERE id=?`).run(
+        next.title, next.description, next.desiredOutcome, next.sourceThreadId, next.parentGoalId || null,
+        next.ownerEmployeeId || null, next.status, next.priority, next.dueAt, encode(next.metrics), goal.revision + 1,
+        next.confirmedAt, next.achievedAt, next.cancelledAt, updatedAt, goal.id,
+      );
+      return api.getCompanyGoal(goal.id);
+    },
+    appendGoalRevision(goalId, snapshot, { reason = 'updated', actorType = 'user', actorId = 'default', createdAt = timestamp() } = {}) {
+      const revision = Number(snapshot?.revision);
+      if (!goalId || !Number.isFinite(revision)) throw new Error('Goal revision identity is required.');
+      db.prepare(`INSERT OR IGNORE INTO company_goal_revisions(
+        id,goal_id,revision,snapshot_json,reason,actor_type,actor_id,created_at
+      ) VALUES(?,?,?,?,?,?,?,?)`).run(
+        `goal_revision_${randomUUID()}`, String(goalId), revision, encode(snapshot), String(reason || 'updated').slice(0, 200),
+        String(actorType || 'user'), String(actorId || 'default'), createdAt,
+      );
+      return db.prepare('SELECT * FROM company_goal_revisions WHERE goal_id=? AND revision=?').get(String(goalId), revision);
+    },
+    listGoalRevisions(goalId, { limit = 100 } = {}) {
+      return db.prepare('SELECT * FROM company_goal_revisions WHERE goal_id=? ORDER BY revision DESC LIMIT ?')
+        .all(String(goalId || ''), Math.max(1, Math.min(500, Number(limit) || 100)))
+        .map((row) => ({ id: row.id, goalId: row.goal_id, revision: Number(row.revision), snapshot: json(row.snapshot_json), reason: row.reason, actorType: row.actor_type, actorId: row.actor_id, createdAt: row.created_at }));
+    },
+    listGoalProjectLinks(goalId) {
+      return db.prepare('SELECT * FROM company_goal_project_links WHERE goal_id=? ORDER BY created_at, id')
+        .all(String(goalId || '')).map(mapGoalProjectLink);
+    },
+    upsertGoalProjectLink(input = {}) {
+      const current = timestamp();
+      const id = String(input.id || `goal_project_${randomUUID()}`);
+      db.prepare(`INSERT INTO company_goal_project_links(id,goal_id,project_id,weight,progress,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?)
+        ON CONFLICT(goal_id,project_id) DO UPDATE SET weight=excluded.weight,progress=excluded.progress,updated_at=excluded.updated_at`).run(
+        id, String(input.goalId || ''), String(input.projectId || ''), Math.max(0, Number(input.weight ?? 1)),
+        Math.max(0, Math.min(100, Number(input.progress || 0))), input.createdAt || current, current,
+      );
+      return mapGoalProjectLink(db.prepare('SELECT * FROM company_goal_project_links WHERE goal_id=? AND project_id=?').get(String(input.goalId || ''), String(input.projectId || '')));
+    },
+    removeGoalProjectLink(goalId, projectId) {
+      return Number(db.prepare('DELETE FROM company_goal_project_links WHERE goal_id=? AND project_id=?').run(String(goalId || ''), String(projectId || '')).changes || 0) > 0;
+    },
+    getCompanyProject(id) {
+      return mapCompanyProject(db.prepare('SELECT * FROM company_projects WHERE id=?').get(String(id || '')));
+    },
+    listCompanyProjects({ companyId = 'company_default', status = '', leadEmployeeId = '', limit = 500 } = {}) {
+      const clauses = ['company_id=?'];
+      const args = [String(companyId || 'company_default')];
+      if (status) { clauses.push('status=?'); args.push(String(status)); }
+      if (leadEmployeeId) { clauses.push('lead_employee_id=?'); args.push(String(leadEmployeeId)); }
+      args.push(Math.max(1, Math.min(1000, Number(limit) || 500)));
+      return db.prepare(`SELECT * FROM company_projects WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC, created_at DESC LIMIT ?`).all(...args).map(mapCompanyProject);
+    },
+    createCompanyProject(input = {}) {
+      const id = String(input.id || `project_${randomUUID()}`);
+      if (api.getCompanyProject(id)) return api.getCompanyProject(id);
+      const current = input.createdAt || timestamp();
+      db.prepare(`INSERT INTO company_projects(
+        id,company_id,title,description,desired_outcome,source,source_thread_id,status,lifecycle_version,assignment_mode,
+        thread_id,workspace_id,workflow_id,size,capacity_points,priority,due_at,lead_employee_id,workspace_ids_json,
+        milestones_json,deliverables_json,revision,proposed_at,confirmed_at,started_at,lead_reviewed_at,max_reviewed_at,
+        published_at,completed_at,failed_at,cancelled_at,created_by_actor_type,created_by_actor_id,created_at,updated_at
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        id, String(input.companyId || 'company_default'), String(input.title || ''), String(input.description || ''), String(input.desiredOutcome || ''),
+        String(input.source || 'manual'), String(input.sourceThreadId || ''), String(input.status || 'proposal'), Number(input.lifecycleVersion || 1),
+        input.assignmentMode === 'manual' ? 'manual' : 'auto', String(input.threadId || ''), String(input.workspaceId || ''), String(input.workflowId || ''),
+        String(input.size || 'normal'), Number(input.capacityPoints || 35), String(input.priority || 'normal'), input.dueAt || null, input.leadEmployeeId || null,
+        encode(Array.isArray(input.workspaceIds) ? input.workspaceIds : []), encode(Array.isArray(input.milestones) ? input.milestones : []),
+        encode(Array.isArray(input.deliverables) ? input.deliverables : []), Number(input.revision || 0), input.proposedAt || current,
+        input.confirmedAt || null, input.startedAt || null, input.leadReviewedAt || null, input.maxReviewedAt || null,
+        input.publishedAt || null, input.completedAt || null, input.failedAt || null, input.cancelledAt || null,
+        String(input.createdByActorType || 'user'), String(input.createdByActorId || 'default'), current, input.updatedAt || current,
+      );
+      return api.getCompanyProject(id);
+    },
+    updateCompanyProject(id, patch = {}, { expectedRevision } = {}) {
+      const project = api.getCompanyProject(id);
+      if (!project) return null;
+      if (expectedRevision !== undefined && Number(expectedRevision) !== project.revision) return { conflict: true, current: project };
+      const next = {
+        title: patch.title === undefined ? project.title : String(patch.title || ''),
+        description: patch.description === undefined ? project.description : String(patch.description || ''),
+        desiredOutcome: patch.desiredOutcome === undefined ? project.desiredOutcome : String(patch.desiredOutcome || ''),
+        sourceThreadId: patch.sourceThreadId === undefined ? project.sourceThreadId : String(patch.sourceThreadId || ''),
+        status: patch.status === undefined ? project.status : String(patch.status || project.status),
+        lifecycleVersion: patch.lifecycleVersion === undefined ? project.lifecycleVersion : Math.max(1, Number(patch.lifecycleVersion || 1)),
+        assignmentMode: patch.assignmentMode === undefined ? project.assignmentMode : (patch.assignmentMode === 'manual' ? 'manual' : 'auto'),
+        threadId: patch.threadId === undefined ? project.threadId : String(patch.threadId || ''),
+        workspaceId: patch.workspaceId === undefined ? project.workspaceId : String(patch.workspaceId || ''),
+        workflowId: patch.workflowId === undefined ? project.workflowId : String(patch.workflowId || ''),
+        size: patch.size === undefined ? project.size : String(patch.size || project.size),
+        capacityPoints: patch.capacityPoints === undefined ? project.capacityPoints : Number(patch.capacityPoints || 0),
+        priority: patch.priority === undefined ? project.priority : String(patch.priority || project.priority),
+        dueAt: patch.dueAt === undefined ? project.dueAt : (patch.dueAt || null),
+        leadEmployeeId: patch.leadEmployeeId === undefined ? project.leadEmployeeId : String(patch.leadEmployeeId || ''),
+        workspaceIds: patch.workspaceIds === undefined ? project.workspaceIds : (Array.isArray(patch.workspaceIds) ? patch.workspaceIds : []),
+        milestones: patch.milestones === undefined ? project.milestones : (Array.isArray(patch.milestones) ? patch.milestones : []),
+        deliverables: patch.deliverables === undefined ? project.deliverables : (Array.isArray(patch.deliverables) ? patch.deliverables : []),
+        proposedAt: patch.proposedAt === undefined ? project.proposedAt : (patch.proposedAt || null),
+        confirmedAt: patch.confirmedAt === undefined ? project.confirmedAt : (patch.confirmedAt || null),
+        startedAt: patch.startedAt === undefined ? project.startedAt : (patch.startedAt || null),
+        leadReviewedAt: patch.leadReviewedAt === undefined ? project.leadReviewedAt : (patch.leadReviewedAt || null),
+        maxReviewedAt: patch.maxReviewedAt === undefined ? project.maxReviewedAt : (patch.maxReviewedAt || null),
+        publishedAt: patch.publishedAt === undefined ? project.publishedAt : (patch.publishedAt || null),
+        completedAt: patch.completedAt === undefined ? project.completedAt : (patch.completedAt || null),
+        failedAt: patch.failedAt === undefined ? project.failedAt : (patch.failedAt || null),
+        cancelledAt: patch.cancelledAt === undefined ? project.cancelledAt : (patch.cancelledAt || null),
+      };
+      const updatedAt = patch.updatedAt || timestamp();
+      db.prepare(`UPDATE company_projects SET title=?,description=?,desired_outcome=?,source_thread_id=?,status=?,lifecycle_version=?,assignment_mode=?,
+        thread_id=?,workspace_id=?,workflow_id=?,size=?,capacity_points=?,priority=?,due_at=?,lead_employee_id=?,workspace_ids_json=?,
+        milestones_json=?,deliverables_json=?,revision=?,proposed_at=?,confirmed_at=?,started_at=?,lead_reviewed_at=?,max_reviewed_at=?,
+        published_at=?,completed_at=?,failed_at=?,cancelled_at=?,updated_at=? WHERE id=?`).run(
+        next.title, next.description, next.desiredOutcome, next.sourceThreadId, next.status, next.lifecycleVersion, next.assignmentMode,
+        next.threadId, next.workspaceId, next.workflowId, next.size, next.capacityPoints, next.priority,
+        next.dueAt, next.leadEmployeeId || null, encode(next.workspaceIds), encode(next.milestones), encode(next.deliverables), project.revision + 1,
+        next.proposedAt, next.confirmedAt, next.startedAt, next.leadReviewedAt, next.maxReviewedAt, next.publishedAt,
+        next.completedAt, next.failedAt, next.cancelledAt, updatedAt, project.id,
+      );
+      return api.getCompanyProject(project.id);
+    },
+    getProjectLaunchOperation(id) {
+      return mapProjectLaunchOperation(db.prepare('SELECT * FROM project_launch_operations WHERE id=?').get(String(id || '')));
+    },
+    getProjectLaunchOperationByProject(projectId) {
+      return mapProjectLaunchOperation(db.prepare('SELECT * FROM project_launch_operations WHERE project_id=?').get(String(projectId || '')));
+    },
+    listProjectLaunchOperations({ status = '', limit = 100 } = {}) {
+      const safeLimit = Math.max(1, Math.min(1000, Number(limit) || 100));
+      const rows = status
+        ? db.prepare('SELECT * FROM project_launch_operations WHERE status=? ORDER BY updated_at LIMIT ?').all(String(status), safeLimit)
+        : db.prepare('SELECT * FROM project_launch_operations ORDER BY updated_at LIMIT ?').all(safeLimit);
+      return rows.map(mapProjectLaunchOperation);
+    },
+    upsertProjectLaunchOperation(input = {}) {
+      const current = timestamp();
+      const existing = input.projectId ? db.prepare('SELECT * FROM project_launch_operations WHERE project_id=?').get(String(input.projectId)) : null;
+      const id = String(existing?.id || input.id || `project_launch_${randomUUID()}`);
+      const idempotencyKey = String(existing?.idempotency_key || input.idempotencyKey || `project-launch:${input.projectId}`);
+      db.prepare(`INSERT INTO project_launch_operations(
+        id,project_id,idempotency_key,status,phase,thread_id,workspace_id,workflow_id,attempt,last_error,metadata_json,created_at,updated_at,completed_at
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(project_id) DO UPDATE SET status=excluded.status,phase=excluded.phase,thread_id=excluded.thread_id,
+        workspace_id=excluded.workspace_id,workflow_id=excluded.workflow_id,attempt=excluded.attempt,last_error=excluded.last_error,
+        metadata_json=excluded.metadata_json,updated_at=excluded.updated_at,completed_at=excluded.completed_at`).run(
+        id, String(input.projectId || ''), idempotencyKey, String(input.status || existing?.status || 'pending'),
+        String(input.phase || existing?.phase || 'project_confirmed'), String(input.threadId ?? existing?.thread_id ?? ''),
+        String(input.workspaceId ?? existing?.workspace_id ?? ''), String(input.workflowId ?? existing?.workflow_id ?? ''),
+        Number(input.attempt ?? existing?.attempt ?? 0), String(input.lastError ?? existing?.last_error ?? ''),
+        encode(input.metadata === undefined ? json(existing?.metadata_json) : input.metadata), existing?.created_at || input.createdAt || current,
+        input.updatedAt || current, input.completedAt === undefined ? existing?.completed_at || null : input.completedAt || null,
+      );
+      return api.getProjectLaunchOperation(id);
+    },
+    appendProjectRevision(projectId, snapshot, { reason = 'updated', actorType = 'user', actorId = 'default', createdAt = timestamp() } = {}) {
+      const revision = Number(snapshot?.revision);
+      if (!projectId || !Number.isFinite(revision)) throw new Error('Project revision identity is required.');
+      db.prepare(`INSERT OR IGNORE INTO company_project_revisions(id,project_id,revision,snapshot_json,reason,actor_type,actor_id,created_at) VALUES(?,?,?,?,?,?,?,?)`).run(
+        `project_revision_${randomUUID()}`, String(projectId), revision, encode(snapshot), String(reason || 'updated').slice(0, 200), String(actorType || 'user'), String(actorId || 'default'), createdAt,
+      );
+      return db.prepare('SELECT * FROM company_project_revisions WHERE project_id=? AND revision=?').get(String(projectId), revision);
+    },
+    listProjectRevisions(projectId, { limit = 100 } = {}) {
+      return db.prepare('SELECT * FROM company_project_revisions WHERE project_id=? ORDER BY revision DESC LIMIT ?').all(String(projectId || ''), Math.max(1, Math.min(500, Number(limit) || 100))).map((row) => ({
+        id: row.id, projectId: row.project_id, revision: Number(row.revision), snapshot: json(row.snapshot_json), reason: row.reason, actorType: row.actor_type, actorId: row.actor_id, createdAt: row.created_at,
+      }));
+    },
+    listProjectMemberships(projectId, { statuses = [] } = {}) {
+      const clauses = ['project_id=?'];
+      const args = [String(projectId || '')];
+      if (statuses.length) { clauses.push(`status IN (${placeholders(statuses)})`); args.push(...statuses.map(String)); }
+      return db.prepare(`SELECT * FROM project_memberships WHERE ${clauses.join(' AND ')} ORDER BY role='lead' DESC, created_at, id`).all(...args).map(mapProjectMembership);
+    },
+    listEmployeeProjectMemberships(employeeId, { statuses = [] } = {}) {
+      const clauses = ['employee_id=?'];
+      const args = [String(employeeId || '')];
+      if (statuses.length) { clauses.push(`status IN (${placeholders(statuses)})`); args.push(...statuses.map(String)); }
+      return db.prepare(`SELECT * FROM project_memberships WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC`).all(...args).map(mapProjectMembership);
+    },
+    upsertProjectMembership(input = {}) {
+      const current = timestamp();
+      const existing = db.prepare('SELECT * FROM project_memberships WHERE project_id=? AND employee_id=?').get(String(input.projectId || ''), String(input.employeeId || ''));
+      const id = existing?.id || String(input.id || `project_membership_${randomUUID()}`);
+      db.prepare(`INSERT INTO project_memberships(id,project_id,employee_id,role,allocation_points,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)
+        ON CONFLICT(project_id,employee_id) DO UPDATE SET role=excluded.role,allocation_points=excluded.allocation_points,status=excluded.status,updated_at=excluded.updated_at`).run(
+        id, String(input.projectId || ''), String(input.employeeId || ''), String(input.role || 'member'), Math.max(0, Number(input.allocationPoints || 0)), String(input.status || 'proposed'), existing?.created_at || input.createdAt || current, current,
+      );
+      return mapProjectMembership(db.prepare('SELECT * FROM project_memberships WHERE project_id=? AND employee_id=?').get(String(input.projectId || ''), String(input.employeeId || '')));
+    },
+    getProjectChangeRequest(id) {
+      return mapProjectChangeRequest(db.prepare('SELECT * FROM project_change_requests WHERE id=?').get(String(id || '')));
+    },
+    listProjectChangeRequests(projectId, { status = '', limit = 200 } = {}) {
+      const clauses = ['project_id=?']; const args = [String(projectId || '')];
+      if (status) { clauses.push('status=?'); args.push(String(status)); }
+      args.push(Math.max(1, Math.min(500, Number(limit) || 200)));
+      return db.prepare(`SELECT * FROM project_change_requests WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC LIMIT ?`).all(...args).map(mapProjectChangeRequest);
+    },
+    createProjectChangeRequest(input = {}) {
+      const id = String(input.id || `project_change_${randomUUID()}`);
+      const current = input.createdAt || timestamp();
+      db.prepare(`INSERT INTO project_change_requests(id,project_id,status,title,reason,patch_json,requested_by_actor_type,requested_by_actor_id,decided_by_actor_type,decided_by_actor_id,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        id, String(input.projectId || ''), String(input.status || 'pending_confirmation'), String(input.title || ''), String(input.reason || ''), encode(input.patch || {}), String(input.requestedByActorType || 'user'), String(input.requestedByActorId || 'default'), '', '', 0, current, current,
+      );
+      return api.getProjectChangeRequest(id);
+    },
+    updateProjectChangeRequest(id, patch = {}, { expectedRevision } = {}) {
+      const request = api.getProjectChangeRequest(id);
+      if (!request) return null;
+      if (expectedRevision !== undefined && Number(expectedRevision) !== request.revision) return { conflict: true, current: request };
+      const updatedAt = timestamp();
+      db.prepare('UPDATE project_change_requests SET status=?,decided_by_actor_type=?,decided_by_actor_id=?,revision=?,updated_at=? WHERE id=?').run(
+        String(patch.status || request.status), String(patch.decidedByActorType ?? request.decidedByActorType), String(patch.decidedByActorId ?? request.decidedByActorId), request.revision + 1, updatedAt, request.id,
+      );
+      return api.getProjectChangeRequest(id);
     },
     upsertSession(input) {
       const current = timestamp();
@@ -1350,14 +2904,15 @@ export function createRuntimeStore(filePath) {
       const id = input.id || `runtime_run_${randomUUID()}`;
       db.prepare(`
         INSERT INTO runtime_runs(
-          id, session_id, runtime_id, thread_id, agent_id, turn_id, native_run_id, native_turn_id,
+          id, session_id, runtime_id, thread_id, agent_id, turn_id, company_project_id, native_run_id, native_turn_id,
           last_native_event_sequence, execution_realm_revision, model_route_revision, profile_revision,
           model_id, engine_id, harness_id, parent_run_id, route_id, failure_class, status, phase, stop_requested_at, error, context_watermark_from, context_watermark_to, skill_set_revision,
           permission_policy_revision, permission_coverage, receipt_json, metadata_json,
           runtime_version, runtime_build_id, activation_revision, started_at, completed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         id, input.sessionId, input.runtimeId, input.threadId, input.agentId, input.turnId,
+        input.companyProjectId || '',
         input.nativeRunId || '', input.nativeTurnId || '', Math.max(0, Number(input.lastNativeEventSequence || 0)),
         input.executionRealmRevision || '', input.modelRouteRevision || '',
         input.profileRevision || '', input.modelId || '', input.engineId || input.runtimeId || '', input.harnessId || (input.runtimeId === 'pi' ? 'native' : input.runtimeId) || '',
@@ -1425,16 +2980,50 @@ export function createRuntimeStore(filePath) {
       );
       return api.getRunPresentation(input.runId);
     },
-    listRuns({ runtimeId = '', runtimeBuildId = '', threadId = '', status = '', limit = 100 } = {}) {
+    listRuns({ runtimeId = '', runtimeBuildId = '', threadId = '', agentId = '', companyProjectId = '', status = '', limit = 100 } = {}) {
       const clauses = [];
       const args = [];
       if (runtimeId) { clauses.push('runtime_id = ?'); args.push(runtimeId); }
       if (runtimeBuildId) { clauses.push('runtime_build_id = ?'); args.push(runtimeBuildId); }
       if (threadId) { clauses.push('thread_id = ?'); args.push(threadId); }
+      if (agentId) { clauses.push('agent_id = ?'); args.push(agentId); }
+      if (companyProjectId) { clauses.push('company_project_id = ?'); args.push(companyProjectId); }
       if (status) { clauses.push('status = ?'); args.push(status); }
       args.push(Math.max(1, Math.min(1000, Number(limit) || 100)));
       return db.prepare(`SELECT * FROM runtime_runs ${clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''} ORDER BY started_at DESC LIMIT ?`)
         .all(...args).map(mapRun);
+    },
+    purgeAgentRuntimeData(agentId) {
+      const cleanAgentId = String(agentId || '').trim();
+      if (!cleanAgentId) return { sessions: 0, runs: 0, tasks: 0, skills: 0 };
+      return api.transaction(() => {
+        const sessions = db.prepare('SELECT id FROM runtime_sessions WHERE agent_id=?').all(cleanAgentId).map((row) => row.id);
+        const runs = db.prepare('SELECT id FROM runtime_runs WHERE agent_id=?').all(cleanAgentId).map((row) => row.id);
+        const tasks = db.prepare('SELECT id FROM work_tasks WHERE assignee_agent_id=?').all(cleanAgentId).map((row) => row.id);
+        const skillCount = api.listSkillApplications({ agentId: cleanAgentId }).length;
+        for (const runId of runs) {
+          db.prepare('DELETE FROM runtime_events WHERE run_id=?').run(runId);
+          db.prepare('DELETE FROM runtime_run_presentations WHERE run_id=?').run(runId);
+          db.prepare('DELETE FROM context_checkpoints WHERE run_id=?').run(runId);
+          db.prepare('DELETE FROM task_run_bindings WHERE run_id=?').run(runId);
+        }
+        for (const taskId of tasks) {
+          db.prepare('DELETE FROM task_run_bindings WHERE task_id=?').run(taskId);
+          db.prepare('DELETE FROM collaboration_dependencies WHERE parent_task_id=? OR child_task_id=? OR created_by_task_id=?').run(taskId, taskId, taskId);
+        }
+        db.prepare('DELETE FROM skill_applications WHERE agent_id=?').run(cleanAgentId);
+        db.prepare("DELETE FROM skill_bindings WHERE scope='agent' AND subject_id=?").run(cleanAgentId);
+        db.prepare('DELETE FROM permission_grants WHERE agent_id=?').run(cleanAgentId);
+        db.prepare('DELETE FROM memory_context_receipts WHERE agent_id=?').run(cleanAgentId);
+        db.prepare('DELETE FROM context_receipts WHERE agent_id=?').run(cleanAgentId);
+        db.prepare('DELETE FROM thread_agent_harness_bindings WHERE agent_id=?').run(cleanAgentId);
+        db.prepare('DELETE FROM agent_context_cursors WHERE agent_id=?').run(cleanAgentId);
+        db.prepare('DELETE FROM work_tasks WHERE assignee_agent_id=?').run(cleanAgentId);
+        db.prepare('DELETE FROM runtime_runs WHERE agent_id=?').run(cleanAgentId);
+        db.prepare('DELETE FROM runtime_sessions WHERE agent_id=?').run(cleanAgentId);
+        db.prepare('DELETE FROM hermes_projections WHERE agent_id=?').run(cleanAgentId);
+        return { sessions: sessions.length, runs: runs.length, tasks: tasks.length, skills: skillCount };
+      });
     },
     updateRun(id, patch) {
       const current = api.getRun(id);
@@ -1444,10 +3033,11 @@ export function createRuntimeStore(filePath) {
         ? (['completed', 'failed', 'cancelled'].includes(status) ? current.completedAt || timestamp() : current.completedAt)
         : patch.completedAt;
       db.prepare(`
-        UPDATE runtime_runs SET status=?, phase=?, stop_requested_at=?, error=?, context_watermark_from=?, context_watermark_to=?, skill_set_revision=?,
+        UPDATE runtime_runs SET company_project_id=?,status=?, phase=?, stop_requested_at=?, error=?, context_watermark_from=?, context_watermark_to=?, skill_set_revision=?,
           permission_policy_revision=?, permission_coverage=?, receipt_json=?, metadata_json=?, native_run_id=?, native_turn_id=?,
           last_native_event_sequence=?, execution_realm_revision=?, model_route_revision=?, completed_at=? WHERE id=?
       `).run(
+        patch.companyProjectId === undefined ? current.companyProjectId : String(patch.companyProjectId || ''),
         status, patch.phase === undefined ? current.phase : String(patch.phase || 'model'),
         patch.stopRequestedAt === undefined ? current.stopRequestedAt : patch.stopRequestedAt || null,
         patch.error === undefined ? current.error : String(patch.error || ''),
@@ -1915,11 +3505,13 @@ export function createRuntimeStore(filePath) {
       });
       return count;
     },
-    listMemory({ scope = '', subjectId = '', status = '', query = '', limit = 100 } = {}) {
+    listMemory({ scope = '', subjectId = '', companyId = '', projectId = '', status = '', query = '', limit = 100 } = {}) {
       const clauses = [];
       const args = [];
       if (scope) { clauses.push('scope = ?'); args.push(scope); }
       if (subjectId) { clauses.push('subject_id = ?'); args.push(subjectId); }
+      if (companyId) { clauses.push('company_id = ?'); args.push(companyId); }
+      if (projectId) { clauses.push('project_id = ?'); args.push(projectId); }
       if (status) { clauses.push('status = ?'); args.push(status); }
       if (query) { clauses.push('(fact LIKE ? OR normalized_fact LIKE ?)'); args.push(`%${query}%`, `%${String(query).toLowerCase()}%`); }
       args.push(Math.max(1, Math.min(500, Number(limit) || 100)));
@@ -1950,8 +3542,9 @@ export function createRuntimeStore(filePath) {
           id, scope, subject_id, normalized_fact, kind, origin, source_agent_id, thread_id, vault_id, source_hash, fact, reason, status_reason,
           provenance_json, confidence, status, paused_at, valid_from, valid_until, supersedes_id,
           sync_vault_id, sync_relative_path, sync_block_hash, sync_state, synced_at,
-          source_runtime_id, source_session_id, source_message_id, created_revision, deleted_at, deletion_reason, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          source_runtime_id, source_session_id, source_message_id, created_revision, deleted_at, deletion_reason,
+          company_id, project_id, authority, conflicts_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         id, input.scope, input.subjectId, normalizedFact, input.kind || 'fact', input.origin || 'unknown',
         input.sourceAgentId || '', input.threadId || '', input.vaultId || '', input.sourceHash || '', String(input.fact).trim(),
@@ -1959,6 +3552,7 @@ export function createRuntimeStore(filePath) {
         input.status || 'candidate', input.pausedAt || null, input.validFrom || null, input.validUntil || null,
         input.supersedesId || null, input.sync?.vaultId || '', input.sync?.relativePath || '', input.sync?.blockHash || '', input.sync?.state || 'none', input.sync?.syncedAt || null,
         input.sourceRuntimeId || '', input.sourceSessionId || '', input.sourceMessageId || '', input.createdRevision || '', input.deletedAt || null, input.deletionReason || '',
+        input.companyId || '', input.projectId || '', input.authority || 'inferred', encode(input.conflictIds || []),
         current, current,
       );
       return api.getMemory(id);
@@ -1970,8 +3564,8 @@ export function createRuntimeStore(filePath) {
       const nextFact = patch.fact === undefined ? current.fact : String(patch.fact || '').trim();
       if (!nextFact) throw new Error('Memory fact is required.');
       const nextNormalized = nextFact.toLowerCase().replace(/\s+/g, ' ');
-      const nextKind = ['personal_fact', 'preference', 'agent_experience', 'project_fact', 'project_decision', 'project_rule', 'fact'].includes(patch.kind) ? patch.kind : current.kind;
-      const nextScope = ['user', 'agent', 'vault', 'thread'].includes(patch.scope) ? patch.scope : current.scope;
+      const nextKind = ['personal_fact', 'preference', 'agent_experience', 'company_fact', 'company_decision', 'company_rule', 'project_fact', 'project_decision', 'project_rule', 'fact'].includes(patch.kind) ? patch.kind : current.kind;
+      const nextScope = ['user', 'agent', 'company', 'project', 'vault', 'thread'].includes(patch.scope) ? patch.scope : current.scope;
       const nextSubjectId = patch.subjectId === undefined ? current.subject_id : String(patch.subjectId || '').trim();
       if (!nextSubjectId) throw new Error('Memory subject is required.');
       const sync = patch.sync && typeof patch.sync === 'object' ? patch.sync : {};
@@ -1979,7 +3573,8 @@ export function createRuntimeStore(filePath) {
         UPDATE memory_entries SET scope=?, subject_id=?, fact=?, normalized_fact=?, kind=?, origin=?, source_agent_id=?, thread_id=?, vault_id=?,
           reason=?, status_reason=?, status=?, confidence=?, paused_at=?, valid_from=?, valid_until=?, supersedes_id=?,
           sync_vault_id=?, sync_relative_path=?, sync_block_hash=?, sync_state=?, synced_at=?,
-          source_runtime_id=?, source_session_id=?, source_message_id=?, created_revision=?, deleted_at=?, deletion_reason=?, updated_at=? WHERE id=?
+          source_runtime_id=?, source_session_id=?, source_message_id=?, created_revision=?, deleted_at=?, deletion_reason=?,
+          company_id=?, project_id=?, authority=?, conflicts_json=?, updated_at=? WHERE id=?
       `).run(
         nextScope,
         nextSubjectId,
@@ -2009,6 +3604,10 @@ export function createRuntimeStore(filePath) {
         patch.createdRevision === undefined ? current.created_revision : String(patch.createdRevision || ''),
         patch.deletedAt === undefined ? current.deleted_at : patch.deletedAt || null,
         patch.deletionReason === undefined ? current.deletion_reason : String(patch.deletionReason || ''),
+        patch.companyId === undefined ? current.company_id : String(patch.companyId || ''),
+        patch.projectId === undefined ? current.project_id : String(patch.projectId || ''),
+        patch.authority === undefined ? current.authority : String(patch.authority || 'inferred'),
+        patch.conflictIds === undefined ? current.conflicts_json : encode(patch.conflictIds || []),
         timestamp(), id,
       );
       return api.getMemory(id);
@@ -2451,16 +4050,19 @@ export function createRuntimeStore(filePath) {
       });
       return links.length;
     },
-    searchVaultDocuments(vaultId, query, limit = 20) {
+    searchVaultDocuments(vaultId, query, limit = 20, { pathPrefixes = [] } = {}) {
       const terms = String(query || '').trim().split(/\s+/).filter(Boolean).slice(0, 8).map((term) => `"${term.replaceAll('"', '""')}"`);
       if (!vaultId || !terms.length) return [];
+      const prefixes = [...new Set((Array.isArray(pathPrefixes) ? pathPrefixes : [pathPrefixes]).map((value) => String(value || '').replaceAll('\\', '/').replace(/^\/+|\/+$/g, '')).filter(Boolean))];
+      const pathClause = prefixes.length ? ` AND (${prefixes.map(() => '(relative_path=? OR relative_path LIKE ?)').join(' OR ')})` : '';
+      const pathArgs = prefixes.flatMap((prefix) => [prefix, `${prefix}/%`]);
       return db.prepare(`
         SELECT relative_path, snippet(vault_documents_fts, 2, '', '', ' … ', 24) AS summary, updated_at,
           bm25(vault_documents_fts, 2.0, 1.0) AS raw_rank
         FROM vault_documents_fts
-        WHERE vault_id = ? AND vault_documents_fts MATCH ?
+        WHERE vault_id = ? AND vault_documents_fts MATCH ?${pathClause}
         ORDER BY rank LIMIT ?
-      `).all(String(vaultId), terms.join(' OR '), Math.max(1, Math.min(100, Number(limit) || 20))).map((row) => {
+      `).all(String(vaultId), terms.join(' OR '), ...pathArgs, Math.max(1, Math.min(100, Number(limit) || 20))).map((row) => {
         const score = Math.max(0, Math.min(1, 1 / (1 + Math.abs(Number(row.raw_rank || 0)) * 100000)));
         return { relativePath: row.relative_path, sourcePath: row.relative_path, citation: `[[${row.relative_path.replace(/\.md$/i, '')}]]`, summary: row.summary, updatedAt: row.updated_at, score, rawRank: Number(row.raw_rank || 0) };
       });
@@ -2544,6 +4146,7 @@ export function createRuntimeStore(filePath) {
       const existing = db.prepare('SELECT * FROM work_tasks WHERE workflow_id = ? AND idempotency_key = ?')
         .get(input.workflowId, input.idempotencyKey);
       const id = existing?.id || input.id || `work_task_${randomUUID()}`;
+      const workflow = api.getCollaborationWorkflow(input.workflowId);
       const dependencies = Array.isArray(input.dependencies) ? input.dependencies.map(String).filter(Boolean) : [];
       const visited = new Set();
       const reaches = (candidateId) => {
@@ -2558,19 +4161,20 @@ export function createRuntimeStore(filePath) {
       }
       db.prepare(`
         INSERT INTO work_tasks(
-          id, workflow_id, title, description, assignee_agent_id, runtime_id, runtime_session_id,
+          id, workflow_id, company_project_id, title, description, assignee_agent_id, runtime_id, runtime_session_id,
           dependencies_json, status, acceptance_state, attempt, lease_token, lease_expires_at, idempotency_key, worktree_path,
           metadata_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
-          title=excluded.title, description=excluded.description, assignee_agent_id=excluded.assignee_agent_id,
+          company_project_id=excluded.company_project_id,title=excluded.title, description=excluded.description, assignee_agent_id=excluded.assignee_agent_id,
           runtime_id=excluded.runtime_id, runtime_session_id=excluded.runtime_session_id,
           dependencies_json=excluded.dependencies_json, status=excluded.status, acceptance_state=excluded.acceptance_state, attempt=excluded.attempt,
           lease_token=excluded.lease_token,
           lease_expires_at=excluded.lease_expires_at, worktree_path=excluded.worktree_path,
           metadata_json=excluded.metadata_json, updated_at=excluded.updated_at
       `).run(
-        id, input.workflowId, input.title, input.description || '', input.assigneeAgentId || null,
+        id, input.workflowId, input.companyProjectId === undefined ? existing?.company_project_id || workflow?.companyProjectId || '' : String(input.companyProjectId || ''),
+        input.title, input.description || '', input.assigneeAgentId || null,
         input.runtimeId || null, input.runtimeSessionId || null, encode(dependencies),
         status, input.acceptanceState || (status === 'completed' ? 'accepted' : 'pending'), Number(input.attempt || 0), input.leaseToken || '', input.leaseExpiresAt || null,
         input.idempotencyKey, input.worktreePath || null,
@@ -2584,6 +4188,7 @@ export function createRuntimeStore(filePath) {
       return row && ({
         id: row.id,
         workflowId: row.workflow_id,
+        companyProjectId: row.company_project_id || '',
         title: row.title,
         description: row.description,
         assigneeAgentId: row.assignee_agent_id,
@@ -2607,6 +4212,13 @@ export function createRuntimeStore(filePath) {
       const rows = safeStatuses.length
         ? db.prepare(`SELECT id FROM work_tasks WHERE workflow_id = ? AND status IN (${placeholders(safeStatuses)}) ORDER BY created_at`).all(workflowId, ...safeStatuses)
         : db.prepare('SELECT id FROM work_tasks WHERE workflow_id = ? ORDER BY created_at').all(workflowId);
+      return rows.map((row) => api.getWorkTask(row.id));
+    },
+    listProjectWorkTasks(companyProjectId, statuses = []) {
+      const safeStatuses = statuses.filter(Boolean);
+      const rows = safeStatuses.length
+        ? db.prepare(`SELECT id FROM work_tasks WHERE company_project_id=? AND status IN (${placeholders(safeStatuses)}) ORDER BY created_at`).all(String(companyProjectId || ''), ...safeStatuses)
+        : db.prepare('SELECT id FROM work_tasks WHERE company_project_id=? ORDER BY created_at').all(String(companyProjectId || ''));
       return rows.map((row) => api.getWorkTask(row.id));
     },
     claimWorkTask(id, { leaseMs = 120000, runtimeSessionId = null, worktreePath = null, leaseToken = randomUUID() } = {}) {
@@ -2663,18 +4275,21 @@ export function createRuntimeStore(filePath) {
     upsertCollaborationWorkflow(input) {
       const current = timestamp();
       const id = String(input.id || `workflow_${randomUUID()}`);
-      db.prepare(`INSERT INTO collaboration_workflows(id, conversation_id, coordinator_agent_id, project_id, status, active_plan_revision_id, revision, metadata_json, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      const existing = db.prepare('SELECT * FROM collaboration_workflows WHERE id=?').get(id);
+      db.prepare(`INSERT INTO collaboration_workflows(id, conversation_id, coordinator_agent_id, project_id, company_project_id, status, active_plan_revision_id, revision, metadata_json, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET conversation_id=excluded.conversation_id, coordinator_agent_id=excluded.coordinator_agent_id,
-          project_id=excluded.project_id, status=excluded.status, active_plan_revision_id=excluded.active_plan_revision_id,
+          project_id=excluded.project_id,company_project_id=excluded.company_project_id,status=excluded.status, active_plan_revision_id=excluded.active_plan_revision_id,
           revision=MAX(collaboration_workflows.revision, excluded.revision), metadata_json=excluded.metadata_json, updated_at=excluded.updated_at`)
-        .run(id, input.conversationId, input.coordinatorAgentId || '', input.projectId || null, input.status || 'draft', input.activePlanRevisionId || null,
+        .run(id, input.conversationId, input.coordinatorAgentId || '', input.projectId || null,
+          input.companyProjectId === undefined ? existing?.company_project_id || '' : String(input.companyProjectId || ''), input.status || 'draft', input.activePlanRevisionId || null,
           Number(input.revision || 0), encode(input.metadata || {}), input.createdAt || current, current);
       return api.getCollaborationWorkflow(id);
     },
     getCollaborationWorkflow(id) {
       const row = db.prepare('SELECT * FROM collaboration_workflows WHERE id=?').get(id);
       return row && ({ id: row.id, conversationId: row.conversation_id, coordinatorAgentId: row.coordinator_agent_id, projectId: row.project_id,
+        companyProjectId: row.company_project_id || '',
         status: row.status, activePlanRevisionId: row.active_plan_revision_id, revision: Number(row.revision), metadata: json(row.metadata_json), createdAt: row.created_at, updatedAt: row.updated_at });
     },
     listCollaborationWorkflows(conversationId, statuses = []) {
@@ -2868,32 +4483,37 @@ export function createRuntimeStore(filePath) {
     },
     putCollaborationArtifact(input) {
       const id = String(input.id || `artifact_${randomUUID()}`);
-      db.prepare(`INSERT INTO collaboration_artifacts(id, workflow_id, task_id, path, content_hash, status, metadata_json, published_at, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(workflow_id, task_id, path) DO UPDATE SET content_hash=excluded.content_hash,
-          status=excluded.status, metadata_json=excluded.metadata_json, published_at=excluded.published_at`)
-        .run(id, input.workflowId, input.taskId || null, input.path, input.contentHash || '', input.status || 'draft', encode(input.metadata || {}), input.publishedAt || null, input.createdAt || timestamp());
+      const workflow = api.getCollaborationWorkflow(input.workflowId);
+      const companyProjectId = String(input.companyProjectId || workflow?.companyProjectId || '');
+      db.prepare(`INSERT INTO collaboration_artifacts(id, workflow_id, task_id, company_project_id, path, content_hash, status, metadata_json, published_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(workflow_id, task_id, path) DO UPDATE SET company_project_id=excluded.company_project_id,
+          content_hash=excluded.content_hash,status=excluded.status, metadata_json=excluded.metadata_json, published_at=excluded.published_at`)
+        .run(id, input.workflowId, input.taskId || null, companyProjectId, input.path, input.contentHash || '', input.status || 'draft', encode(input.metadata || {}), input.publishedAt || null, input.createdAt || timestamp());
       const row = db.prepare('SELECT * FROM collaboration_artifacts WHERE workflow_id=? AND task_id IS ? AND path=?').get(input.workflowId, input.taskId || null, input.path);
       return row ? {
         id: row.id,
         workflowId: row.workflow_id,
         taskId: row.task_id,
+        companyProjectId: row.company_project_id || '',
         path: row.path,
         contentHash: row.content_hash || '',
         status: row.status,
         metadata: json(row.metadata_json, {}),
         publishedAt: row.published_at,
         createdAt: row.created_at,
-      } : { id, workflowId: input.workflowId, taskId: input.taskId || null, path: input.path, contentHash: input.contentHash || '', status: input.status || 'draft', publishedAt: input.publishedAt || null };
+      } : { id, workflowId: input.workflowId, taskId: input.taskId || null, companyProjectId, path: input.path, contentHash: input.contentHash || '', status: input.status || 'draft', publishedAt: input.publishedAt || null };
     },
-    listCollaborationArtifacts({ workflowId = '', path = '' } = {}) {
+    listCollaborationArtifacts({ workflowId = '', companyProjectId = '', path = '' } = {}) {
       const clauses = [];
       const args = [];
       if (workflowId) { clauses.push('workflow_id=?'); args.push(workflowId); }
+      if (companyProjectId) { clauses.push('company_project_id=?'); args.push(companyProjectId); }
       if (path) { clauses.push('path=?'); args.push(path); }
       return db.prepare(`SELECT * FROM collaboration_artifacts ${clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''} ORDER BY created_at`).all(...args).map((row) => ({
         id: row.id,
         workflowId: row.workflow_id,
         taskId: row.task_id,
+        companyProjectId: row.company_project_id || '',
         path: row.path,
         contentHash: row.content_hash || '',
         status: row.status,
@@ -2934,6 +4554,15 @@ export function createRuntimeStore(filePath) {
         input.readAt || null, input.resolvedAt || null, encode(input.metadata || {}), input.createdAt || current, current,
       );
       const row = db.prepare('SELECT * FROM inbox_items WHERE idempotency_key=?').get(idempotencyKey);
+      return row && ({
+        id: row.id, cursor: Number(row.cursor), idempotencyKey: row.idempotency_key, workspaceId: row.workspace_id,
+        threadId: row.thread_id, workflowId: row.workflow_id, taskId: row.task_id, type: row.type, title: row.title,
+        summary: row.summary, priority: row.priority, actionRequired: Boolean(row.action_required), readAt: row.read_at,
+        resolvedAt: row.resolved_at, metadata: json(row.metadata_json), createdAt: row.created_at, updatedAt: row.updated_at,
+      });
+    },
+    getInboxItemByIdempotencyKey(idempotencyKey) {
+      const row = db.prepare('SELECT * FROM inbox_items WHERE idempotency_key=?').get(String(idempotencyKey || ''));
       return row && ({
         id: row.id, cursor: Number(row.cursor), idempotencyKey: row.idempotency_key, workspaceId: row.workspace_id,
         threadId: row.thread_id, workflowId: row.workflow_id, taskId: row.task_id, type: row.type, title: row.title,
