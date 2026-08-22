@@ -5,11 +5,18 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
+function closeServer(server, sockets = new Set()) {
+  for (const socket of sockets) socket.destroy();
+  server.closeAllConnections?.();
+  return new Promise((resolve) => server.close(() => resolve()));
+}
+
 async function startMentionBridge(t, profiles = {}) {
   const chats = [];
   let runSequence = 0;
   const profileCalls = new Map();
   const runs = new Map();
+  const sockets = new Set();
   const server = net.createServer((socket) => {
     let input = '';
     socket.on('data', (chunk) => {
@@ -58,9 +65,13 @@ async function startMentionBridge(t, profiles = {}) {
       socket.end(`${JSON.stringify(response)}\n`);
     });
   });
+  server.on('connection', (socket) => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+  });
   server.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
-  t.after(() => server.close());
+  t.after(() => closeServer(server, sockets));
   return { endpoint: `tcp://127.0.0.1:${server.address().port}`, chats };
 }
 
@@ -103,7 +114,7 @@ test('Chat routes each mentioned Agent once, then permits one explicit structure
   const app = await module.createApp();
   const server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
 
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
   const sessionResponse = await fetch(`${baseUrl}/api/session`);
@@ -259,7 +270,7 @@ test('home handoff runs in the target home and returns a source-owned summary', 
   const app = await module.createApp();
   const server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
-  t.after(() => server.close());
+  t.after(() => closeServer(server));
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
   const sessionResponse = await fetch(`${baseUrl}/api/session`);
   const cookie = sessionResponse.headers.get('set-cookie')?.split(';')[0];
