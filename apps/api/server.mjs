@@ -26463,11 +26463,14 @@ export async function createApp() {
     server.once('close', () => {
       // Terminal runtime events may still be flushing when an embedded server
       // stops accepting requests. Keep its store alive through that final turn.
-      setTimeout(() => {
+      const cleanup = setTimeout(() => {
         companyOperations.stop();
         runtimeModelGateway.close();
         try { runtimeStore.close(); } catch {}
       }, 750);
+      // Windows must retain the timer until SQLite releases the database file.
+      // Other test runners can progress while the final runtime event drains.
+      if (process.platform !== 'win32') cleanup.unref();
     });
     return server;
   };
