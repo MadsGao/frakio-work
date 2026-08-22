@@ -24,7 +24,7 @@ jobs:
       - run: npm ci
       - run: npm run check:syntax
       - run: npm run typecheck
-      - run: npm test
+      - run: npm run test:ci
       - run: npm run test:bridge
       - run: npm run test:smoke
       - run: npm run build

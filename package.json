@@ -27,6 +27,7 @@
     "typecheck": "tsc -b",
     "check:syntax": "node --check apps/api/server.mjs && node --check apps/desktop/main.cjs && node --check bin/hermes-workbench-mcp.mjs",
     "test": "node --test --test-concurrency=4 apps/api/*.test.mjs apps/api/lib/*.test.mjs apps/api/runtime/*.test.mjs apps/desktop/*.test.cjs scripts/*.test.mjs",
+    "test:ci": "node --test --test-concurrency=2 apps/api/*.test.mjs apps/api/lib/*.test.mjs apps/api/runtime/*.test.mjs apps/desktop/*.test.cjs scripts/*.test.mjs",
     "test:bridge": "node scripts/run-bridge-tests.mjs",
     "test:telemetry": "node --test apps/api/telemetry.test.mjs",
     "test:smoke": "node scripts/smoke-api.mjs",
