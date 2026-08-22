@@ -57,7 +57,7 @@ try {
     writeFile(paths.modelGateway, ''),
     writeFile(paths.piRuntimeCatalog, '{}'),
     writeFile(paths.claudeSdkPackage, '{}'),
-    writeFile(paths.braceExpansionPackage, '{"version":"5.0.8"}'),
+    writeFile(paths.braceExpansionPackage, '{"version":"5.0.9"}'),
   ]);
   await assertDesktopPackageLayout(appPath);
 } finally {

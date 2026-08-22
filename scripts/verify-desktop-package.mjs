@@ -70,7 +70,7 @@ export async function assertDesktopPackageLayout(appPath) {
     access(paths.braceExpansionPackage),
   ]);
   const braceExpansion = JSON.parse(await readFile(paths.braceExpansionPackage, 'utf8'));
-  assert.equal(braceExpansion.version, '5.0.8');
+  assert.equal(braceExpansion.version, '5.0.9');
   await assert.rejects(() => access(paths.piPackageScope), 'Desktop package must not bundle Pi SDK packages.');
   await assert.rejects(() => access(paths.acpSdkPackage), 'Desktop package must not bundle Gemini ACP SDK.');
   await assert.rejects(() => access(paths.claudePlatformPackage), 'Desktop package must not bundle Claude Code platform binaries.');
