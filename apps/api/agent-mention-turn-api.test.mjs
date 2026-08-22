@@ -67,10 +67,12 @@ async function startMentionBridge(t, profiles = {}) {
   });
   server.on('connection', (socket) => {
     sockets.add(socket);
+    socket.unref();
     socket.once('close', () => sockets.delete(socket));
   });
   server.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
+  server.unref();
   t.after(() => closeServer(server, sockets));
   return { endpoint: `tcp://127.0.0.1:${server.address().port}`, chats };
 }
@@ -114,6 +116,7 @@ test('Chat routes each mentioned Agent once, then permits one explicit structure
   const app = await module.createApp();
   const server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
+  server.unref();
   t.after(() => closeServer(server));
 
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
@@ -270,6 +273,7 @@ test('home handoff runs in the target home and returns a source-owned summary', 
   const app = await module.createApp();
   const server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
+  server.unref();
   t.after(() => closeServer(server));
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
   const sessionResponse = await fetch(`${baseUrl}/api/session`);
