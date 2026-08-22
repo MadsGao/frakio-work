@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.0.2 — Frakio Work 频道系统升级
+
+Frakio Work 频道从 Hermes Agent 内核中抽离，改由 Frakio 自有频道系统统一管理。十个平台通过原生 Adapter 接入，每个频道账号可以绑定指定的 Frakio Agent，外部消息会进入对应的 Frakio Thread 并在桌面端持续展示。
+
+微信按官方单账号通道运行，支持扫码直连，不再要求输入验证码。修复微信扫码路由冲突、频道不存在提示和重连后账号标识变化导致的连接失败；飞书、Telegram、QQ Bot、Discord、Slack、WhatsApp、Matrix、钉钉和企业微信保留各自的账号数量与会话类型能力。
+
 ## 2.0.1 — Frakio Work 正式版
 
 Frakio Work 2.0.1 将 2.0 的工作台升级带入正式发布。公司工作台、云模型与桌面登录、协作运行时和工作流恢复继续收敛为一套可持续运行的本地 AI 团队体验。

@@ -5425,6 +5425,29 @@ body:has(.mac-desktop-shell[data-appearance='dark']) .collaboration-new-content 
 .channels-page .platform-card.configured {
   border-color: #cfe5da;
 }
+.channel-native-setup {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+  align-items: end;
+  padding: 12px 0 4px;
+  border-top: 1px solid var(--line);
+}
+.channel-native-setup label {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.channel-native-setup input,
+.channel-native-setup select {
+  width: 100%;
+  min-width: 0;
+}
+.channel-native-setup .send-btn {
+  min-height: 36px;
+}
 .channels-page .platform-head {
   display: flex;
   align-items: center;
@@ -5611,7 +5634,8 @@ body:has(.mac-desktop-shell[data-appearance='dark']) .collaboration-new-content 
   color: #64736e;
   background: rgb(248 250 249 / 86%);
 }
-.weixin-qr-code svg {
+.weixin-qr-code svg,
+.weixin-qr-code img {
   display: block;
   max-width: calc(100% - 24px);
   height: auto;

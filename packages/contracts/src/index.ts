@@ -7,6 +7,77 @@ export type ApiError = {
 export type RuntimeId = 'hermes' | 'pi' | 'codex' | 'claude' | (string & {});
 export type HarnessId = 'native' | 'hermes' | 'codex' | 'claude';
 
+export type ChannelType =
+  | 'weixin'
+  | 'feishu'
+  | 'telegram'
+  | 'discord'
+  | 'slack'
+  | 'whatsapp'
+  | 'matrix'
+  | 'dingtalk'
+  | 'qqbot'
+  | 'wecom';
+
+export type ChannelAccountMultiplicity = 'single' | 'multiple';
+export type ChannelConversationKind = 'direct' | 'group' | 'channel' | 'topic';
+export type ChannelAccountStatus = 'draft' | 'connecting' | 'connected' | 'degraded' | 'disconnected' | 'error';
+
+export type ChannelCapabilities = {
+  accountMultiplicity: ChannelAccountMultiplicity;
+  conversationTypes: ChannelConversationKind[];
+  supportsInbound: boolean;
+  supportsOutbound: boolean;
+  supportsMedia: boolean;
+  supportsStreaming: boolean;
+  supportsQrLogin: boolean;
+  nativeAdapter?: 'ready' | 'planned';
+};
+
+export type Channel = {
+  id: string;
+  type: ChannelType;
+  name: string;
+  status: ChannelAccountStatus;
+  capabilities: ChannelCapabilities;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type ChannelAccount = {
+  id: string;
+  channelId: string;
+  accountKey: string;
+  displayName: string;
+  status: ChannelAccountStatus;
+  defaultAgentId: string;
+  credentialRef: string;
+  capabilities: ChannelCapabilities;
+  lastConnectedAt?: string | null;
+  lastError?: string;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type ExternalConversationRef = {
+  channelAccountId: string;
+  externalConversationId: string;
+  kind: ChannelConversationKind;
+  title?: string;
+  threadId?: string;
+};
+
+export type ExternalMessage = {
+  channelAccountId: string;
+  externalConversationId: string;
+  externalMessageId: string;
+  senderId: string;
+  senderName?: string;
+  direction: 'inbound' | 'outbound';
+  content: unknown;
+  receivedAt: string;
+};
+
 export type AgentExecutionPolicy = {
   defaultHarnessId: HarnessId;
   permissionProfileId: string;

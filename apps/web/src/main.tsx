@@ -7819,7 +7819,7 @@ function App() {
         ) : activeNav === 'models' ? (
           <ModelConfigPage models={models} profiles={localProfilesForComposer} defaultProfile={defaultAgentProfileName || uiSettings.defaultProfile || 'default'} modelError={modelError} saveModel={saveModel} deleteModel={deleteModel} fetchAvailableModels={fetchAvailableModels} onCapabilityChanged={(modelId, modelName, capability) => setModelCapabilities((current) => ({ ...current, [`${modelId}::${modelName}`]: capability }))} />
         ) : activeNav === 'channels' ? (
-          <ChannelsPage profiles={hermesBootstrap?.profiles.length ? hermesBootstrap.profiles : hermesStatus?.profiles || []} defaultProfile={defaultAgentProfileName || uiSettings.defaultProfile || hermesBootstrap?.approval.profileName || 'default'} />
+          <FrakioChannelsPage agents={agents} />
         ) : activeNav === 'plugins' ? (
           <PluginsPage agents={agents} profiles={hermesBootstrap?.profiles.length ? hermesBootstrap.profiles : hermesStatus?.profiles || []} />
         ) : activeNav === 'company' ? (
@@ -8873,10 +8873,10 @@ function platformConfigured(platform: PlatformDefinition, credentials: Record<st
   }));
 }
 
-function qrStatusLabel(status: WeixinQrStatus['status']) {
+function qrStatusLabel(status: WeixinQrStatus['status'], platform = '微信') {
   if (status === 'loading') return '正在获取二维码...';
-  if (status === 'waiting') return '请使用微信扫码登录。';
-  if (status === 'scaned') return '已扫码，请在微信中确认登录。';
+  if (status === 'waiting') return `请使用${platform}扫码登录。`;
+  if (status === 'scaned') return `已扫码，请在${platform}中确认登录。`;
   if (status === 'expired') return '二维码已过期，请重新登录。';
   if (status === 'confirmed') return '已确认，正在保存凭据。';
   if (status === 'error') return '扫码登录失败。';
@@ -8885,7 +8885,7 @@ function qrStatusLabel(status: WeixinQrStatus['status']) {
 
 type WeixinQrStatus = { status: 'idle' | 'loading' | 'waiting' | 'scaned' | 'scaned_but_redirect' | 'expired' | 'confirmed' | 'error'; qrcode?: string; qrcodeUrl?: string; error?: string };
 
-function WeixinQrDialog({ state, onClose, onRetry }: { state: WeixinQrStatus; onClose: () => void; onRetry: () => void }) {
+function WeixinQrDialog({ state, onClose, onRetry, platform = '微信', rawImage = false }: { state: WeixinQrStatus; onClose: () => void; onRetry: () => void; platform?: string; rawImage?: boolean }) {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') onClose();
@@ -8898,17 +8898,17 @@ function WeixinQrDialog({ state, onClose, onRetry }: { state: WeixinQrStatus; on
     <div className="modal-backdrop weixin-qr-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <div className="modal weixin-qr-modal" role="dialog" aria-modal="true" aria-labelledby="weixin-qr-title">
         <div className="modal-head">
-          <div><h2 id="weixin-qr-title">微信扫码登录</h2><p>使用微信扫描二维码，为当前 Profile 连接 Weixin。</p></div>
+          <div><h2 id="weixin-qr-title">{platform}扫码登录</h2><p>使用{platform}扫描二维码，连接当前频道账号。</p></div>
           <button type="button" className="icon-btn" onClick={onClose} aria-label="关闭"><X size={18} /></button>
         </div>
         <div className="weixin-qr-modal-body">
           <div className={`weixin-qr-code ${state.qrcodeUrl ? '' : 'placeholder'}`}>
             {state.qrcodeUrl
-              ? <QRCodeSVG value={state.qrcodeUrl} size={232} level="M" marginSize={2} title="微信登录二维码" />
+              ? rawImage ? <img src={state.qrcodeUrl} width={232} height={232} alt={`${platform}登录二维码`} /> : <QRCodeSVG value={state.qrcodeUrl} size={232} level="M" marginSize={2} title={`${platform}登录二维码`} />
               : <LoaderCircle className="spin" size={30} aria-hidden="true" />}
           </div>
           <div className={`weixin-qr-status ${state.status === 'error' || state.status === 'expired' ? 'error' : ''}`} role="status">
-            {state.error || qrStatusLabel(state.status)}
+            {state.error || qrStatusLabel(state.status, platform)}
           </div>
           {(state.status === 'expired' || state.status === 'error') && (
             <button type="button" className="send-btn" onClick={onRetry}>重新获取二维码</button>
@@ -8917,6 +8917,233 @@ function WeixinQrDialog({ state, onClose, onRetry }: { state: WeixinQrStatus; on
       </div>
     </div>,
     document.body,
+  );
+}
+
+type FrakioChannelAccount = { id: string; channelId: string; accountKey: string; displayName: string; status: string; defaultAgentId: string; credentialRef: string; capabilities: Record<string, any>; lastConnectedAt?: string | null; lastError?: string };
+type FrakioChannel = { id: string; type: string; name: string; status: string; capabilities: Record<string, any>; accounts: FrakioChannelAccount[] };
+const channelLabels: Record<string, string> = { weixin: '微信', feishu: '飞书', telegram: 'Telegram', qqbot: 'QQ Bot', discord: 'Discord', slack: 'Slack', whatsapp: 'WhatsApp', matrix: 'Matrix', dingtalk: '钉钉', wecom: '企业微信' };
+const channelStatusLabels: Record<string, string> = { draft: '待配置', connecting: '连接中', connected: '已连接', degraded: '连接异常', disconnected: '已断开', error: '连接失败' };
+
+function channelAccountStatusLabel(account: FrakioChannelAccount) {
+  if (account.status === 'degraded' && account.lastError?.includes('会话已过期')) return '需要重新扫码';
+  return channelStatusLabels[account.status] || account.status;
+}
+
+function FrakioChannelsPage({ agents, embedded = false }: { agents: Agent[]; embedded?: boolean }) {
+  const [channels, setChannels] = useState<FrakioChannel[]>([]);
+  const [capabilities, setCapabilities] = useState<Record<string, Record<string, any>>>({});
+  const [selectedAgentId, setSelectedAgentId] = useState(agents[0]?.id || '');
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [setupType, setSetupType] = useState('');
+  const [setupDraft, setSetupDraft] = useState<Record<string, string>>({});
+  const [weixinQr, setWeixinQr] = useState<WeixinQrStatus>({ status: 'idle' });
+  const [whatsappQr, setWhatsappQr] = useState<WeixinQrStatus>({ status: 'idle' });
+  const [whatsappAccountId, setWhatsappAccountId] = useState('');
+  const pollRef = useRef<number | null>(null);
+  const whatsappPollRef = useRef<number | null>(null);
+  const attemptRef = useRef(0);
+
+  async function loadChannels() {
+    setLoading(true);
+    try {
+      await requestJson('/api/channels/migrate/hermes', { method: 'POST' }).catch(() => null);
+      const [channelData, capabilityData] = await Promise.all([
+        requestJson<{ channels: FrakioChannel[] }>('/api/channels'),
+        requestJson<{ capabilities: Record<string, Record<string, any>> }>('/api/channels/capabilities'),
+      ]);
+      setChannels(channelData.channels || []);
+      setCapabilities(capabilityData.capabilities || {});
+    } catch (err: any) {
+      setError(err.message || '频道读取失败');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => { void loadChannels(); }, []);
+  useEffect(() => {
+    let active = true;
+    const refresh = async () => {
+      try {
+        const data = await requestJson<{ channels: FrakioChannel[] }>('/api/channels');
+        if (active) setChannels(data.channels || []);
+      } catch {}
+    };
+    const timer = window.setInterval(() => void refresh(), 3000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, []);
+  useEffect(() => { if (!selectedAgentId && agents[0]?.id) setSelectedAgentId(agents[0].id); }, [agents, selectedAgentId]);
+  useEffect(() => () => { attemptRef.current += 1; if (pollRef.current) window.clearTimeout(pollRef.current); if (whatsappPollRef.current) window.clearTimeout(whatsappPollRef.current); }, []);
+
+  const closeQr = useCallback(() => {
+    attemptRef.current += 1;
+    if (pollRef.current) window.clearTimeout(pollRef.current);
+    pollRef.current = null;
+    setWeixinQr({ status: 'idle' });
+  }, []);
+
+  async function pollQr(qrcode: string, attempt: number) {
+    try {
+      const data = await requestJson<{ status: string; accountId?: string; token?: string; baseUrl?: string }>(`/api/channel-auth/weixin/qrcode/status?qrcode=${encodeURIComponent(qrcode)}`);
+      if (attempt !== attemptRef.current) return;
+      if (data.status === 'confirmed' && data.accountId && data.token) {
+        setWeixinQr((current) => ({ ...current, status: 'confirmed', qrcode }));
+        setSaving(true);
+        await requestJson('/api/channel-auth/weixin/connect', { method: 'POST', body: JSON.stringify({ accountId: data.accountId, token: data.token, baseUrl: data.baseUrl, defaultAgentId: selectedAgentId }) });
+        await loadChannels();
+        closeQr();
+        setSaving(false);
+        return;
+      }
+      const nextStatus = data.status === 'wait' ? 'waiting' : data.status === 'scaned_but_redirect' ? 'scaned' : data.status as WeixinQrStatus['status'];
+      setWeixinQr((current) => ({ ...current, status: nextStatus, qrcode }));
+      if (!['expired', 'error'].includes(nextStatus)) pollRef.current = window.setTimeout(() => void pollQr(qrcode, attempt), 3000);
+    } catch (err: any) {
+      if (attempt !== attemptRef.current) return;
+      setWeixinQr((current) => ({ ...current, status: 'error', qrcode, error: err.message || '微信扫码状态读取失败' }));
+      setSaving(false);
+    }
+  }
+
+  async function startQr() {
+    if (!selectedAgentId) { setError('请先选择连接到微信的 Agent。'); return; }
+    const attempt = attemptRef.current + 1;
+    attemptRef.current = attempt;
+    setError('');
+    setWeixinQr({ status: 'loading' });
+    try {
+      const data = await requestJson<{ qrcode: string; qrcodeUrl: string }>('/api/channel-auth/weixin/qrcode');
+      if (!data.qrcode || !data.qrcodeUrl) throw new Error('微信二维码内容为空');
+      setWeixinQr({ status: 'waiting', qrcode: data.qrcode, qrcodeUrl: data.qrcodeUrl });
+      void pollQr(data.qrcode, attempt);
+    } catch (err: any) {
+      setWeixinQr({ status: 'error', error: err.message || '微信二维码获取失败' });
+    }
+  }
+
+  async function toggleAccount(channel: FrakioChannel, account: FrakioChannelAccount) {
+    setError('');
+    try {
+      const action = account.status === 'connected' || account.status === 'connecting' ? 'disconnect' : 'connect';
+      await requestJson(`/api/channels/${encodeURIComponent(channel.id)}/accounts/${encodeURIComponent(account.id)}/${action}`, { method: 'POST' });
+      await loadChannels();
+    } catch (err: any) {
+      setError(err.message || '频道状态更新失败');
+    }
+  }
+
+  async function rebindAccount(channel: FrakioChannel, account: FrakioChannelAccount, agentId: string) {
+    try {
+      await requestJson(`/api/channels/${encodeURIComponent(channel.id)}/accounts/${encodeURIComponent(account.id)}`, { method: 'PATCH', body: JSON.stringify({ defaultAgentId: agentId }) });
+      await loadChannels();
+    } catch (err: any) {
+      setError(err.message || '频道 Agent 绑定更新失败');
+    }
+  }
+
+  async function deleteChannelAccount(channel: FrakioChannel, account: FrakioChannelAccount) {
+    if (!window.confirm(`删除频道账号“${account.displayName || account.accountKey}”？凭据和会话连接状态将一并删除。`)) return;
+    setError('');
+    try {
+      await requestJson(`/api/channels/${encodeURIComponent(channel.id)}/accounts/${encodeURIComponent(account.id)}`, { method: 'DELETE' });
+      await loadChannels();
+    } catch (err: any) {
+      setError(err.message || '频道账号删除失败');
+    }
+  }
+
+  async function createNativeAccount(type: string) {
+    if (!selectedAgentId) { setError('请先选择连接 Agent。'); return; }
+    setSaving(true);
+    setError('');
+    try {
+      const data = await requestJson<{ account?: FrakioChannelAccount }>('/api/channel-accounts', { method: 'POST', body: JSON.stringify({ type, defaultAgentId: selectedAgentId, displayName: setupDraft.displayName || '', credentials: setupDraft }) });
+      if (type === 'whatsapp' && data.account?.id) {
+        setWhatsappAccountId(data.account.id);
+        setWhatsappQr({ status: 'loading' });
+        void pollWhatsappPairing(data.account.id);
+      }
+      setSetupType('');
+      setSetupDraft({});
+      await loadChannels();
+    } catch (err: any) {
+      setError(err.message || '频道账号创建失败');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function pollWhatsappPairing(accountId: string) {
+    try {
+      const data = await requestJson<{ pairing: { status?: string; qrcodeUrl?: string } }>(`/api/channel-accounts/${encodeURIComponent(accountId)}/pairing`);
+      if (data.pairing?.status === 'connected') {
+        setWhatsappQr({ status: 'confirmed' });
+        window.setTimeout(() => setWhatsappQr({ status: 'idle' }), 700);
+        await loadChannels();
+        return;
+      }
+      setWhatsappQr({ status: data.pairing?.qrcodeUrl ? 'waiting' : 'loading', qrcodeUrl: data.pairing?.qrcodeUrl || '' });
+      whatsappPollRef.current = window.setTimeout(() => void pollWhatsappPairing(accountId), 1200);
+    } catch (err: any) {
+      setWhatsappQr({ status: 'error', error: err.message || 'WhatsApp 配对状态读取失败' });
+    }
+  }
+
+  const weixin = channels.find((channel) => channel.type === 'weixin');
+  const weixinAccounts = weixin?.accounts || [];
+  return (
+    <>
+      <section className={embedded ? 'embedded-management-page channels-page' : 'management-page channels-page'}>
+        <div className="studio-toolbar settings-head">
+          <div><h2>Frakio 频道</h2><p>外部消息进入 Frakio Thread，由绑定的 Agent 处理。</p></div>
+          <label>连接 Agent<select value={selectedAgentId} onChange={(event) => setSelectedAgentId(event.target.value)}>{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select></label>
+        </div>
+        {error && <div className="form-error">{error}</div>}
+        {loading ? <div className="empty-state">读取 Frakio 频道中...</div> : (
+          <div className="platform-grid">
+            {Object.entries(capabilities).map(([type, capability]) => {
+              const channel = channels.find((item) => item.type === type);
+              const accounts = channel?.accounts || [];
+              const isWeixin = type === 'weixin';
+              const nativeSetup = capability.nativeAdapter === 'ready' && !isWeixin;
+              return <article className={accounts.length ? 'platform-card configured' : 'platform-card'} key={type}>
+                <div className="platform-head">
+                  <span className="platform-title"><span className="platform-icon"><MessageSquare size={16} /></span><strong>{channel?.name || channelLabels[type] || type}</strong><em className={accounts.length ? 'configured' : ''}>{accounts.length ? `${accounts.length} 个账号` : '未连接'}</em></span>
+                </div>
+                <div className="platform-body">
+                  {channel && accounts.map((account) => {
+                    const expiredWeixin = isWeixin && account.status === 'degraded' && account.lastError?.includes('会话已过期');
+                    return <div className="platform-setting-row" key={account.id}><span><strong>{account.displayName || account.accountKey}</strong><small>{channelAccountStatusLabel(account)}</small></span><span className="channel-account-controls"><select value={account.defaultAgentId} onChange={(event) => void rebindAccount(channel, account, event.target.value)} disabled={!['disconnected', 'error'].includes(account.status)} aria-label="绑定 Agent">{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select>{!expiredWeixin && <button className="secondary-btn" onClick={() => void toggleAccount(channel, account)}>{account.status === 'connected' || account.status === 'connecting' ? '断开' : '连接'}</button>}{['disconnected', 'error'].includes(account.status) && <button className="icon-btn small" onClick={() => void deleteChannelAccount(channel, account)} aria-label={`删除 ${account.displayName || account.accountKey}`} title="删除账号"><Trash2 size={15} /></button>}</span></div>;
+                  })}
+                  <div className="platform-actions">
+                    {isWeixin && <button className="send-btn" onClick={() => void startQr()} disabled={saving || weixinQr.status === 'loading' || weixinQr.status === 'waiting' || weixinQr.status === 'scaned'}>{saving ? '保存中' : '扫码连接微信'}</button>}
+                    {nativeSetup && <button className="secondary-btn" onClick={() => { setSetupType(setupType === type ? '' : type); setSetupDraft({}); }}>{setupType === type ? '收起' : '添加账号'}</button>}
+                    {!isWeixin && !nativeSetup && <span className="empty-state">Adapter 即将接入</span>}
+                  </div>
+                  {setupType === type && <div className="channel-native-setup">
+                    <label>名称<input value={setupDraft.displayName || ''} onChange={(event) => setSetupDraft((current) => ({ ...current, displayName: event.target.value }))} placeholder="账号名称" /></label>
+                    {(type === 'telegram' || type === 'discord') && <label>Bot Token<input type="password" value={setupDraft.token || ''} onChange={(event) => setSetupDraft((current) => ({ ...current, token: event.target.value }))} autoComplete="off" /></label>}
+                    {type === 'slack' && <><label>Bot Token<input type="password" value={setupDraft.botToken || ''} onChange={(event) => setSetupDraft((current) => ({ ...current, botToken: event.target.value }))} autoComplete="off" /></label><label>App Token<input type="password" value={setupDraft.appToken || ''} onChange={(event) => setSetupDraft((current) => ({ ...current, appToken: event.target.value }))} autoComplete="off" /></label></>}
+                    {type === 'matrix' && <><label>Homeserver<input value={setupDraft.homeserver || ''} onChange={(event) => setSetupDraft((current) => ({ ...current, homeserver: event.target.value }))} placeholder="https://matrix.example.org" autoComplete="off" /></label><label>Access Token<input type="password" value={setupDraft.accessToken || ''} onChange={(event) => setSetupDraft((current) => ({ ...current, accessToken: event.target.value }))} autoComplete="off" /></label><label>User ID<input value={setupDraft.userId || ''} onChange={(event) => setSetupDraft((current) => ({ ...current, userId: event.target.value }))} placeholder="@bot:example.org" autoComplete="off" /></label></>}
+                    {(type === 'feishu' || type === 'qqbot') && <><label>App ID<input value={setupDraft.appId || ''} onChange={(event) => setSetupDraft((current) => ({ ...current, appId: event.target.value }))} autoComplete="off" /></label><label>App Secret<input type="password" value={setupDraft.appSecret || ''} onChange={(event) => setSetupDraft((current) => ({ ...current, appSecret: event.target.value }))} autoComplete="off" /></label></>}
+                    {type === 'dingtalk' && <><label>Client ID<input value={setupDraft.clientId || ''} onChange={(event) => setSetupDraft((current) => ({ ...current, clientId: event.target.value }))} autoComplete="off" /></label><label>Client Secret<input type="password" value={setupDraft.clientSecret || ''} onChange={(event) => setSetupDraft((current) => ({ ...current, clientSecret: event.target.value }))} autoComplete="off" /></label></>}
+                    {type === 'wecom' && <><label>Bot ID<input value={setupDraft.botId || ''} onChange={(event) => setSetupDraft((current) => ({ ...current, botId: event.target.value }))} autoComplete="off" /></label><label>Secret<input type="password" value={setupDraft.secret || ''} onChange={(event) => setSetupDraft((current) => ({ ...current, secret: event.target.value }))} autoComplete="off" /></label></>}
+                    {type === 'feishu' && <label>区域<select value={setupDraft.domain || 'feishu'} onChange={(event) => setSetupDraft((current) => ({ ...current, domain: event.target.value }))}><option value="feishu">飞书</option><option value="lark">Lark</option></select></label>}
+                    <button className="send-btn" onClick={() => void createNativeAccount(type)} disabled={saving}>{saving ? '连接中' : type === 'whatsapp' ? '生成二维码' : '连接'}</button>
+                  </div>}
+                  <small>支持会话：{(capability.conversationTypes || []).join('、')} · 账号数量：{capability.accountMultiplicity === 'multiple' ? '可多个' : '单个'}</small>
+                </div>
+              </article>;
+            })}
+          </div>
+        )}
+      </section>
+      {weixinQr.status !== 'idle' && <WeixinQrDialog state={weixinQr} onClose={closeQr} onRetry={() => void startQr()} />}
+      {whatsappQr.status !== 'idle' && <WeixinQrDialog state={whatsappQr} platform="WhatsApp" rawImage onClose={() => { if (whatsappPollRef.current) window.clearTimeout(whatsappPollRef.current); setWhatsappQr({ status: 'idle' }); }} onRetry={() => { if (whatsappAccountId) void pollWhatsappPairing(whatsappAccountId); }} />}
+    </>
   );
 }
 
@@ -15302,7 +15529,7 @@ function SettingsPage({ vaults, models, modelCapabilities, agents, hermesStatus,
           {activeSection === 'skills' && <HermesModulesPage kind="skill" onStartProfileGateway={onStartProfileGateway} />}
           {activeSection === 'archivedThreads' && <ArchivedThreadsPanel threads={archivedThreads} onRefresh={onRefreshArchivedThreads} onRestore={onRestoreThread} onDelete={onDeleteThread} />}
           {activeSection === 'mcp' && <McpSettingsPage profiles={localProfiles} defaultProfile={defaultAgentProfile || uiSettings.defaultProfile || hermesBootstrap?.approval.profileName || 'default'} />}
-          {activeSection === 'channels' && <ChannelsPage profiles={localProfiles} defaultProfile={defaultAgentProfile || uiSettings.defaultProfile || hermesBootstrap?.approval.profileName || 'default'} embedded />}
+          {activeSection === 'channels' && <FrakioChannelsPage agents={agents} embedded />}
           {activeSection === 'plugins' && <HermesModulesPage kind="plugin" onStartProfileGateway={onStartProfileGateway} />}
           {activeSection === 'jobs' && <JobsPage profiles={localProfiles} defaultProfile={defaultAgentProfile || uiSettings.defaultProfile || hermesBootstrap?.approval.profileName || 'default'} embedded />}
           {activeSection === 'monitoring' && <MonitoringPage embedded />}
