@@ -38,6 +38,19 @@ contextBridge.exposeInMainWorld('frakioDesktop', {
     redeemVoucher: (code) => ipcRenderer.invoke('frakio:cloud-voucher-redeem', String(code || '')),
   },
   browser: {
+    onAgentCommand: (listener) => {
+      if (typeof listener !== 'function') return () => {};
+      const handler = (_event, value) => listener(value);
+      ipcRenderer.on('frakio:browser-agent-command', handler);
+      return () => ipcRenderer.removeListener('frakio:browser-agent-command', handler);
+    },
+    respondAgentCommand: (value) => ipcRenderer.send('frakio:browser-agent-command-result', value),
+    onOpenTab: (listener) => {
+      if (typeof listener !== 'function') return () => {};
+      const handler = (_event, value) => listener(value);
+      ipcRenderer.on('frakio:browser-open-tab', handler);
+      return () => ipcRenderer.removeListener('frakio:browser-open-tab', handler);
+    },
     onAnnotationCreated: (listener) => {
       if (typeof listener !== 'function') return () => {};
       const handler = (_event, value) => listener(value);

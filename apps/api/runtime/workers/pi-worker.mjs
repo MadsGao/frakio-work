@@ -252,7 +252,24 @@ const toolSchemas = {
     kind: Type.Optional(Type.Union([Type.Literal('personal_fact'), Type.Literal('preference'), Type.Literal('agent_experience'), Type.Literal('project_fact'), Type.Literal('project_decision'), Type.Literal('project_rule')])),
     confidence: Type.Optional(Type.Number()),
   }),
+  frakio_memory_recall_outcome: Type.Object({
+    memoryId: Type.Optional(Type.String()), scenarioId: Type.Optional(Type.String()), outcome: Type.Union([Type.Literal('accepted'), Type.Literal('corrected'), Type.Literal('rejected')]),
+    correction: Type.Optional(Type.String()), replacementTitle: Type.Optional(Type.String()), replacementResponse: Type.Optional(Type.String()), receiptId: Type.Optional(Type.String()),
+  }),
   frakio_agent_handoff: Type.Object({ targetAgentId: Type.String(), objective: Type.String(), reason: Type.String() }),
+  frakio_working_state_open: Type.Object({
+    type: Type.Union([Type.Literal('email_send'), Type.Literal('project_card'), Type.Literal('approval'), Type.Literal('handoff')]),
+    operationId: Type.Optional(Type.String()), slots: Type.Optional(Type.Record(Type.String(), Type.Any())),
+    sourceMessageIds: Type.Optional(Type.Array(Type.String())), expiresAt: Type.Optional(Type.String()),
+  }),
+  frakio_working_state_patch: Type.Object({
+    operationId: Type.String(), expectedRevision: Type.Number(), slots: Type.Record(Type.String(), Type.Any()),
+    sourceMessageIds: Type.Optional(Type.Array(Type.String())),
+  }),
+  frakio_working_state_transition: Type.Object({
+    operationId: Type.String(), action: Type.Union([Type.Literal('confirm'), Type.Literal('execute'), Type.Literal('complete'), Type.Literal('fail'), Type.Literal('cancel'), Type.Literal('expire')]),
+    expectedRevision: Type.Number(), error: Type.Optional(Type.String()),
+  }),
   frakio_agent_create: Type.Object({
     name: Type.String(), role: Type.String(), scope: Type.Optional(Type.String()), soul: Type.Optional(Type.String()),
     notes: Type.Optional(Type.String()), model: Type.Optional(Type.String()), defaultRuntimeId: Type.Optional(Type.String()),

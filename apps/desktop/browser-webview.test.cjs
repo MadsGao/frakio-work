@@ -75,8 +75,7 @@ test('browser webview hardener locks guest preferences and navigation', async ()
   host.events.get('did-attach-webview')({}, guest);
   assert.equal(browser.browserGuestIds.has(guest.id), true);
   assert.equal(guest.windowOpenHandler({ url: 'https://example.com/' }).action, 'deny');
-  await Promise.resolve();
-  assert.equal(guest.loadedUrl, 'https://example.com/');
+  assert.deepEqual(sent.at(-1), ['frakio:browser-open-tab', { url: 'https://example.com/' }]);
   const blocked = { prevented: false, preventDefault() { this.prevented = true; } };
   guest.events.get('will-navigate')(blocked, 'file:///tmp/blocked.html');
   assert.equal(blocked.prevented, true);

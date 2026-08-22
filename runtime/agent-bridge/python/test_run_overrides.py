@@ -4,7 +4,7 @@ import sys
 import types
 import unittest
 
-from bridge_pool import _plan_tool_allowed, _safe_plan_terminal_command, _temporary_run_overrides
+from bridge_pool import _FRAKIO_DISABLED_HERMES_TOOLSETS, _plan_tool_allowed, _safe_plan_terminal_command, _temporary_run_overrides
 
 
 class _Agent:
@@ -136,6 +136,12 @@ class RunOverrideTests(unittest.TestCase):
         self.assertTrue(_plan_tool_allowed("browser_type", {"selector": "input[type=search]", "text": "how to publish safely"}))
         self.assertFalse(_plan_tool_allowed("browser_press", {"effect": "persistent_mutation", "key": "Enter"}))
         self.assertFalse(_plan_tool_allowed("browser_cdp", {}))
+
+    def test_frakio_bridge_suppresses_legacy_network_and_browser_toolsets(self) -> None:
+        self.assertEqual(_FRAKIO_DISABLED_HERMES_TOOLSETS, ["web_tools", "browser_tools"])
+        self.assertTrue(_plan_tool_allowed("frakio_browser_click", {"ref": "e1", "label": "Search"}))
+        self.assertTrue(_plan_tool_allowed("frakio_browser_fill", {"ref": "e2", "text": "Frakio"}))
+        self.assertFalse(_plan_tool_allowed("frakio_browser_click", {"ref": "e1", "label": "发布"}))
 
     def test_plan_terminal_allowlist_rejects_shell_composition_and_git_mutation(self) -> None:
         self.assertTrue(_safe_plan_terminal_command("pwd"))

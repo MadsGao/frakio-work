@@ -88,9 +88,10 @@ import { createCliRuntimeProvider } from './runtime/cli-package-provider.mjs';
 import { createFilesystemSkillAdapter } from './runtime/filesystem-skill-adapter.mjs';
 import { createRuntimeModelGateway } from './runtime/model-gateway.mjs';
 import { createRuntimeHostController } from './runtime/host-controller.mjs';
+import { createWorkingStateService } from './runtime/working-state.mjs';
 import { createHermesProjectionService } from './runtime/hermes-projection.mjs';
 import { COMPACTION_INSTRUCTIONS, compactionInput, createContextCoordinator } from './runtime/context-coordinator.mjs';
-import { compileThreadContextV2, contextPacketPreview, projectThreadState, publicThreadView, syncThreadContextEvents } from './runtime/thread-context-v2.mjs';
+import { compileThreadContextV2, compileThreadContextV3, contextPacketPreview, projectThreadState, publicThreadView, syncThreadContextEvents } from './runtime/thread-context-v2.mjs';
 import { createToolIntent, decideToolIntent, permissionPolicySnapshot, shellCommandIsReadOnly } from './runtime/permission-broker.mjs';
 import { createWorkScheduler } from './runtime/work-scheduler.mjs';
 import { createWorktreeManager } from './runtime/worktree-manager.mjs';
@@ -100,7 +101,7 @@ import { createMemoryService } from './memory/service.mjs';
 import { colleaguePresentationInstruction, isColleagueConversation, parseColleaguePresentation } from './lib/colleague-presentation.mjs';
 import { agentCompletionNotificationsEnabled } from './lib/agent-notifications.mjs';
 import { classifyMemoryCandidate, memorySourceHash, routeMemoryCandidate } from './memory/router.mjs';
-import { memoryReviewPrompt, parseMemoryReviewOutput, reviewCandidateDecision, stripUntrustedMemoryText } from './memory/reviewer.mjs';
+import { memoryMessageRole, memoryReviewErrorPolicy, memoryReviewPrompt, memoryReviewTurnMessages, parseMemoryReviewOutput, reviewCandidateDecision, stripUntrustedMemoryText } from './memory/reviewer.mjs';
 import { mountCompanyFoundationRoutes } from './company/foundation.mjs';
 import { defaultFounderAgents, ensureCompanyDomain, mountCompanyDomainRoutes, syncCompanyStatus } from './company/domain.mjs';
 import { arbitrateEmployeeExperience, mountEmployeeCenterRoutes, publishEmployeeExperience, submitEmployeeExperience, verifyEmployeeExperience } from './company/employees.mjs';
@@ -113,6 +114,9 @@ import { recoverCompanyKnowledge } from './company/knowledge-recovery.mjs';
 import { assertBillingAllowed, billingContext, mountBillingRoutes, pricingSnapshot, recordBillingBlock, recordBillingUsage } from './company/billing.mjs';
 import { createCompanyOperations, mountCompanyOperationsRoutes, scheduleCompanyOperationRecovery } from './company/operations.mjs';
 import { createCompanyAgent, mountCompanyAgentRoutes } from './company/agents.mjs';
+import { createNetworkService, NetworkServiceError } from './network/service.mjs';
+import { createPlatformRouter } from './network/platform-router.mjs';
+import { BrowserClientError, createBrowserClient } from './browser/client.mjs';
 
 const app = express();
 const port = Number(process.env.PORT || 8787);
@@ -181,6 +185,10 @@ const requiredWorkbenchCollaborationTools = [
   'hermes_workbench_collaboration_task_complete',
   'frakio_agent_handoff',
   'frakio_agent_notify_user',
+  'frakio_working_state_open',
+  'frakio_working_state_patch',
+  'frakio_working_state_transition',
+  'frakio_memory_recall_outcome',
 ];
 const requiredWorkbenchPlanTools = [
   'hermes_workbench_protocol_get',
@@ -220,6 +228,10 @@ const runtimeModelGateway = createRuntimeModelGateway({ origin: () => `${tlsEnab
 const knowledgeGateway = createKnowledgeGateway({ store: runtimeStore });
 const memoryLedger = createMemoryLedger({ store: runtimeStore });
 const memoryService = createMemoryService({ ledger: memoryLedger, store: runtimeStore });
+const networkService = createNetworkService();
+const platformRouter = createPlatformRouter({ webSearch: networkService.webSearch, webRead: networkService.webRead });
+const browserClient = createBrowserClient({ home: frakioWorkHome });
+const workingStateService = createWorkingStateService({ store: runtimeStore });
 const hermesProjectionService = createHermesProjectionService({
   store: runtimeStore,
   profileDir: profileDirForName,
@@ -1322,12 +1334,18 @@ function defaultState() {
       collaborationV2: true,
       memoryLedger: true,
       memoryRouterV1: true,
+      memoryHybridRetrievalV1: true,
+      memoryScenarioV1: true,
+      memoryFeedbackV1: true,
+      workingStateV1: true,
       libraryV1: true,
       structuredHandoffs: true,
       externalCliChannels: true,
       contextReceiptV2: true,
       contextPacketV2Shadow: true,
       contextPacketV2: true,
+      contextPacketV3Shadow: true,
+      contextPacketV3: true,
       incrementalThreadProjection: true,
       agentContextCursor: true,
       structuredHandoffEnvelope: true,
@@ -1341,6 +1359,9 @@ function defaultState() {
       frakioNativeHarness: true,
       frakioMemoryAuthority: false,
       readonlyHarnessPanel: true,
+      frakioNetworkRuntime: true,
+      frakioBrowserRuntime: true,
+      frakioBrowserVisuals: true,
     },
     ui: { libraryCollapsed: false, pinnedNav: defaultPinnedNav, defaultAgentId: 'iris', fallbackDecisionAgentId: 'max', defaultModel: '', density: 'comfortable', appearance: 'system', streamingResponses: true, showReasoning: true, richToolDescriptions: true, telemetryEnabled: false, telemetryNoticeSeenAt: '', agentMentionMaxDepth: 2, ...normalizeWorkbenchSidebarSettings() },
     userProfile: { avatarUrl: '', nickname: '', bio: '', age: '', hobbies: '', occupation: '', defaultAgentAddress: '', otherAgentAddress: '', completedAt: '', updatedAt: '' },
@@ -4801,6 +4822,10 @@ function knownManagedMcpTools(serverName, config = {}) {
     'hermes_workbench_collaboration_task_complete',
     'frakio_agent_handoff',
     'frakio_agent_notify_user',
+    'frakio_working_state_open',
+    'frakio_working_state_patch',
+    'frakio_working_state_transition',
+    'frakio_memory_recall_outcome',
     'hermes_workbench_project_proposal_create',
   ];
   if (serverName === 'hermes-studio-api' || toolset === 'api') return ['hermes_studio_api_openapi_get', 'hermes_studio_api_request'];
@@ -4853,7 +4878,7 @@ function knownManagedMcpTools(serverName, config = {}) {
   return [];
 }
 
-function workbenchMcpServerConfig(toolset, profileName = 'default') {
+function workbenchMcpServerConfig(toolset, profileName = 'default', context = {}) {
   const cleanToolset = toolset === 'api' ? 'api' : 'use';
   const nodeCommand = findHermesNodeSync();
   return {
@@ -4865,6 +4890,10 @@ function workbenchMcpServerConfig(toolset, profileName = 'default') {
       HERMES_WORKBENCH_MCP_TOOLSET: cleanToolset,
       HERMES_WORKBENCH_MCP_SERVER_NAME: `hermes-workbench-${cleanToolset}`,
       HERMES_WORKBENCH_PROTOCOL_VERSION: String(workbenchCollaborationProtocolVersion),
+      FRAKIO_WORKBENCH_RUN_ID: String(context.runId || ''),
+      FRAKIO_WORKBENCH_THREAD_ID: String(context.threadId || ''),
+      FRAKIO_WORKBENCH_AGENT_ID: String(context.agentId || ''),
+      FRAKIO_WORKBENCH_RUNTIME_ID: String(context.runtimeId || ''),
     },
     enabled: true,
   };
@@ -11131,6 +11160,114 @@ async function respondNetworkCapabilityStatus(req, res, refresh = false) {
 app.get('/api/hermes/network-status', (req, res) => void respondNetworkCapabilityStatus(req, res));
 app.post('/api/hermes/network-status/refresh', (req, res) => void respondNetworkCapabilityStatus(req, res, true));
 
+function respondNetworkServiceError(res, error, fallbackCode) {
+  const known = error instanceof NetworkServiceError;
+  res.status(known ? error.status : 503).json({
+    error: known ? error.message : 'Frakio 联网服务暂时不可用。',
+    code: known ? error.code : fallbackCode,
+    provider: known ? error.provider : '',
+    retryable: known ? error.retryable : true,
+    ...(known && error.details ? { details: error.details } : {}),
+    ...(known && error.browserFallback ? { browserFallback: error.browserFallback } : {}),
+  });
+}
+
+function disabledToolCapability(provider, detail = 'feature_disabled') {
+  return { ready: false, provider, detail, latencyMs: 0, checkedAt: now() };
+}
+
+async function requireFeature(res, key, label) {
+  const state = await readState();
+  if (state.features?.[key] !== false) return state;
+  res.status(503).json({ error: `${label}已关闭。`, code: 'feature_disabled', feature: key, retryable: false });
+  return null;
+}
+
+app.get('/api/tool-capabilities', async (_req, res) => {
+  try {
+    const state = await readState();
+    const networkEnabled = state.features?.frakioNetworkRuntime !== false;
+    const browserEnabled = state.features?.frakioBrowserRuntime !== false;
+    const [network, platformSearch, desktopBrowser] = await Promise.all([
+      networkEnabled ? networkService.status() : Promise.resolve({ onlineReadReady: false, weather: disabledToolCapability('open-meteo'), webSearch: disabledToolCapability('frakio-search'), webRead: disabledToolCapability('jina'), checkedAt: now() }),
+      networkEnabled ? platformRouter.doctor() : Promise.resolve(disabledToolCapability('agent-reach')),
+      browserEnabled ? browserClient.status() : Promise.resolve(disabledToolCapability('frakio-desktop')),
+    ]);
+    res.json({ ...network, platformSearch, desktopBrowser, features: { frakioNetworkRuntime: networkEnabled, frakioBrowserRuntime: browserEnabled, frakioBrowserVisuals: state.features?.frakioBrowserVisuals !== false } });
+  } catch (error) {
+    respondNetworkServiceError(res, error, 'network_status_unavailable');
+  }
+});
+
+app.post('/api/tool-capabilities/refresh', async (_req, res) => {
+  try {
+    const state = await readState();
+    const networkEnabled = state.features?.frakioNetworkRuntime !== false;
+    const browserEnabled = state.features?.frakioBrowserRuntime !== false;
+    const [network, platformSearch, desktopBrowser] = await Promise.all([
+      networkEnabled ? networkService.status({ refresh: true }) : Promise.resolve({ onlineReadReady: false, weather: disabledToolCapability('open-meteo'), webSearch: disabledToolCapability('frakio-search'), webRead: disabledToolCapability('jina'), checkedAt: now() }),
+      networkEnabled ? platformRouter.doctor({ refresh: true }) : Promise.resolve(disabledToolCapability('agent-reach')),
+      browserEnabled ? browserClient.status() : Promise.resolve(disabledToolCapability('frakio-desktop')),
+    ]);
+    res.json({ ...network, platformSearch, desktopBrowser, features: { frakioNetworkRuntime: networkEnabled, frakioBrowserRuntime: browserEnabled, frakioBrowserVisuals: state.features?.frakioBrowserVisuals !== false } });
+  } catch (error) {
+    respondNetworkServiceError(res, error, 'network_status_unavailable');
+  }
+});
+
+app.post('/api/network/weather', async (req, res) => {
+  try {
+    if (!await requireFeature(res, 'frakioNetworkRuntime', 'Frakio 联网运行时')) return;
+    res.json(await networkService.weatherForecast(req.body || {}));
+  } catch (error) {
+    respondNetworkServiceError(res, error, 'weather_unavailable');
+  }
+});
+
+app.post('/api/network/search', async (req, res) => {
+  try {
+    if (!await requireFeature(res, 'frakioNetworkRuntime', 'Frakio 联网运行时')) return;
+    res.json(await networkService.webSearch(req.body || {}));
+  } catch (error) {
+    respondNetworkServiceError(res, error, 'web_search_unavailable');
+  }
+});
+
+app.post('/api/network/read', async (req, res) => {
+  try {
+    if (!await requireFeature(res, 'frakioNetworkRuntime', 'Frakio 联网运行时')) return;
+    res.json(await networkService.webRead(req.body || {}));
+  } catch (error) {
+    respondNetworkServiceError(res, error, 'web_read_unavailable');
+  }
+});
+
+app.post('/api/network/platform-search', async (req, res) => {
+  try {
+    if (!await requireFeature(res, 'frakioNetworkRuntime', 'Frakio 联网运行时')) return;
+    res.json(await platformRouter.search(req.body || {}));
+  } catch (error) {
+    respondNetworkServiceError(res, error, 'platform_search_unavailable');
+  }
+});
+
+const browserCommandActions = new Set([
+  'browser.open', 'browser.snapshot', 'browser.click', 'browser.fill', 'browser.scroll',
+  'browser.screenshot', 'browser.tabs', 'browser.handoff', 'browser.complete',
+]);
+
+app.post('/api/browser/command', async (req, res) => {
+  const action = String(req.body?.action || '');
+  if (!browserCommandActions.has(action)) return res.status(400).json({ error: '不支持的浏览器命令。', code: 'browser_command_unsupported' });
+  try {
+    if (!await requireFeature(res, 'frakioBrowserRuntime', 'Frakio 浏览器运行时')) return;
+    res.json(await browserClient.request(action, req.body?.payload || {}));
+  } catch (error) {
+    const known = error instanceof BrowserClientError;
+    res.status(known ? error.status : 503).json({ error: error?.message || 'Frakio 桌面浏览器暂时不可用。', code: known ? error.code : 'desktop_browser_unavailable' });
+  }
+});
+
 app.post('/api/hermes-local/import', async (req, res) => {
   const discovery = await discoverHermesStudio();
   const requested = Array.isArray(req.body?.profiles) && req.body.profiles.length ? new Set(req.body.profiles.map(String)) : null;
@@ -15515,22 +15652,6 @@ function memoryReviewConfig(state) {
   };
 }
 
-function memoryReviewTurnMessages(thread, turnId, kind = 'chat_turn') {
-  const messages = Array.isArray(thread?.messages) ? thread.messages : [];
-  if (kind === 'work_final') {
-    const finalIndex = messages.findLastIndex((message) => message.workFinalWorkflowId && (!turnId || message.turnId === turnId));
-    return messages.slice(Math.max(0, finalIndex < 0 ? messages.length - 12 : finalIndex - 10), finalIndex < 0 ? messages.length : finalIndex + 1);
-  }
-  const turnIndexes = messages.map((message, index) => message.turnId === turnId ? index : -1).filter((index) => index >= 0);
-  if (!turnIndexes.length) return messages.slice(-10);
-  let start = turnIndexes[0];
-  while (start > 0) {
-    start -= 1;
-    if (String(messages[start]?.role || '').toLowerCase() === 'user') break;
-  }
-  return messages.slice(start, turnIndexes.at(-1) + 1);
-}
-
 async function resolveMemoryReviewRuntime(state) {
   const config = memoryReviewConfig(state);
   const defaultAgent = state.agents.find((agent) => agent.id === state.ui?.defaultAgentId) || state.agents[0] || null;
@@ -15575,7 +15696,10 @@ async function requestMemoryReviewModel(runtime, prompt) {
       ? { model: runtime.modelId, input: instruction, max_output_tokens: 4000, ...runtime.mainRuntime.request_overrides }
       : { model: runtime.modelId, messages: [{ role: 'user', content: instruction }], max_tokens: 4000, ...runtime.mainRuntime.request_overrides };
   const response = await fetchExternalJson(providerInferenceUrl(model), { method: 'POST', headers, body: JSON.stringify(body), timeoutMs: (runtime.timeout + 15) * 1000 });
-  if (!response.ok) throw new Error(`记忆整理模型请求失败：${response.status || response.error || 'unknown'}`);
+  if (!response.ok) throw Object.assign(new Error(`记忆整理模型请求失败：${response.status || response.error || 'unknown'}`), {
+    status: Number(response.status || 0),
+    code: Number(response.status || 0) === 402 ? 'PAYMENT_REQUIRED' : [401, 403].includes(Number(response.status || 0)) ? 'AUTHORIZATION_FAILED' : 'MEMORY_REVIEW_REQUEST_FAILED',
+  });
   const payload = response.body || {};
   const content = payload.output_text
     || payload.choices?.[0]?.message?.content
@@ -15606,7 +15730,7 @@ async function queueMemoryReview({ threadId = '', turnId = '', workflowId = '', 
   if (existing) return existing;
   const reviewMessages = Array.isArray(messages) ? messages : memoryReviewTurnMessages(thread, turnId, kind);
   if (kind !== 'work_task') {
-    for (const message of reviewMessages.filter((item) => String(item.role || '').toLowerCase() === 'user' && /记住|帮我记|remember|keep this in mind/iu.test(String(item.content || '')))) {
+    for (const message of reviewMessages.filter((item) => memoryMessageRole(item) === 'user' && /记住|帮我记|remember|keep this in mind/iu.test(String(item.content || '')))) {
       await routeAndPersistMemoryCandidate({
         fact: String(message.content || '').trim(),
         origin: 'user',
@@ -15660,8 +15784,18 @@ async function runMemoryReviewJob(jobId) {
     const runtime = await resolveMemoryReviewRuntime(state);
     runtimeStore.updateMemoryReview(job.id, { modelSnapshot: runtime.snapshot });
     const response = await requestMemoryReviewModel(runtime, prompt);
-    const candidates = parseMemoryReviewOutput(response?.output || '');
-    const userMessageIds = new Set((job.input?.messages || []).filter((message) => String(message.role || '').toLowerCase() === 'user').map((message) => message.id));
+    let candidates;
+    try {
+      candidates = parseMemoryReviewOutput(response?.output || '');
+    } catch (error) {
+      if (error?.code !== 'MEMORY_REVIEW_INVALID_OUTPUT') throw error;
+      const correction = await requestMemoryReviewModel(runtime, {
+        instructions: `${prompt.instructions}\n上一次输出不是有效 JSON。只修正格式，不添加新事实。`,
+        input: JSON.stringify({ originalInput: JSON.parse(prompt.input), invalidOutput: String(response?.output || '').slice(0, 12000) }),
+      });
+      candidates = parseMemoryReviewOutput(correction?.output || '');
+    }
+    const userMessageIds = new Set((job.input?.messages || []).filter((message) => memoryMessageRole(message) === 'user').map((message) => message.id));
     const userMessages = new Map((job.input?.messages || []).filter((message) => userMessageIds.has(message.id)).map((message) => [message.id, stripUntrustedMemoryText(message.content || '')]));
     const storedIds = [];
     const sourceLinks = [];
@@ -15718,13 +15852,13 @@ async function runMemoryReviewJob(jobId) {
     return runtimeStore.updateMemoryReview(job.id, { status: 'completed', result: { candidateCount: candidates.length, memoryIds: storedIds }, completedAt: now() });
   } catch (error) {
     const message = String(error?.message || error);
-    if (attempts < 3) {
-      const delayMs = attempts * 30000;
-      const queued = runtimeStore.updateMemoryReview(job.id, { status: 'queued', error: message, nextAttemptAt: new Date(Date.now() + delayMs).toISOString() });
-      scheduleMemoryReview(queued, delayMs);
+    const policy = memoryReviewErrorPolicy(error, attempts);
+    if (policy.retry) {
+      const queued = runtimeStore.updateMemoryReview(job.id, { status: policy.status, error: message, result: { errorCode: policy.errorCode }, nextAttemptAt: new Date(Date.now() + policy.delayMs).toISOString() });
+      scheduleMemoryReview(queued, policy.delayMs);
       return queued;
     }
-    return runtimeStore.updateMemoryReview(job.id, { status: 'failed', error: message, completedAt: now() });
+    return runtimeStore.updateMemoryReview(job.id, { status: policy.status, error: message, result: { errorCode: policy.errorCode }, completedAt: now() });
   }
 }
 
@@ -15906,6 +16040,8 @@ app.get('/api/memory/config', async (_req, res) => {
       running: jobs.filter((job) => job.status === 'running').length,
       queued: jobs.filter((job) => job.status === 'queued').length,
       failed: jobs.filter((job) => job.status === 'failed').length,
+      blockedConfiguration: jobs.filter((job) => job.status === 'blocked_configuration').length,
+      lastError: jobs.find((job) => ['failed', 'blocked_configuration'].includes(job.status))?.error || '',
       lastRunAt: jobs.find((job) => job.status === 'completed')?.completedAt || null,
     },
   });
@@ -16114,15 +16250,59 @@ app.get('/api/memory/receipts/:threadId', (req, res) => {
   res.json({ receipts: memoryService.receipts(req.params.threadId, Number(req.query.limit || 100)) });
 });
 
+app.get('/api/memory/diagnostics', async (_req, res) => {
+  const state = await readState();
+  const reviews = runtimeStore.listMemoryReviews({ limit: 100 });
+  const recentReceipts = state.threads.flatMap((thread) => memoryService.receipts(thread.id, 10)).sort((left, right) => right.createdAt.localeCompare(left.createdAt)).slice(0, 100);
+  res.json({
+    schemaVersion: runtimeStore.schemaVersion,
+    features: {
+      hybridRetrieval: state.features?.memoryHybridRetrievalV1 !== false,
+      scenarios: state.features?.memoryScenarioV1 !== false,
+      feedback: state.features?.memoryFeedbackV1 !== false,
+      workingState: state.features?.workingStateV1 !== false,
+      contextV3Shadow: state.features?.contextPacketV3Shadow === true,
+      contextV3: state.features?.contextPacketV3 === true,
+    },
+    memory: {
+      accepted: runtimeStore.listMemory({ status: 'accepted', limit: 500 }).length,
+      candidates: runtimeStore.listMemory({ status: 'candidate', limit: 500 }).length,
+      scenarios: runtimeStore.listMemoryScenarios({ limit: 500 }).length,
+      recallOutcomes: runtimeStore.listMemoryRecallOutcomes({ limit: 500 }).length,
+      skillCandidates: runtimeStore.listSkillCandidates({ limit: 500 }).length,
+    },
+    review: {
+      queued: reviews.filter((item) => item.status === 'queued').length,
+      blockedConfiguration: reviews.filter((item) => item.status === 'blocked_configuration').length,
+      failed: reviews.filter((item) => item.status === 'failed').length,
+      lastError: reviews.find((item) => item.error)?.error || '',
+    },
+    recentReceipts,
+  });
+});
+
 app.post('/api/runtime/memory/search', async (req, res) => {
   try {
     const result = memoryService.search({
       userId: String(req.body?.userId || 'default'), agentId: String(req.body?.agentId || ''), vaultId: String(req.body?.vaultId || ''),
       threadId: String(req.body?.threadId || ''), runId: String(req.body?.runId || ''), runtimeId: String(req.body?.runtimeId || ''),
-      query: String(req.body?.query || ''), limit: Number(req.body?.limit || 24),
+      companyId: String(req.body?.companyId || ''), projectId: String(req.body?.projectId || ''), query: String(req.body?.query || ''), limit: Number(req.body?.limit || 24),
     });
     res.json(result);
   } catch (error) { res.status(400).json({ error: String(error?.message || error) }); }
+});
+
+app.post('/api/runtime/memory/recall-outcome', async (req, res) => {
+  try {
+    const result = memoryService.recordRecallOutcome(req.body || {});
+    if (result.outcome === 'corrected' && result.memoryId) staleMemoryRuntimeSessions(result.memoryId, 'memory_corrected');
+    void refreshHermesMemoryProjections().catch(() => {});
+    res.status(201).json(result);
+  } catch (error) { res.status(error.status || 400).json({ error: String(error?.message || error) }); }
+});
+
+app.get('/api/runtime/memory/scenarios', (req, res) => {
+  res.json({ scenarios: memoryService.scenarios.list({ scope: String(req.query.scope || ''), subjectId: String(req.query.subjectId || ''), status: String(req.query.status || ''), limit: Number(req.query.limit || 100) }) });
 });
 
 app.post('/api/runtime/memory/propose', async (req, res) => {
@@ -21471,7 +21651,7 @@ async function runAgentRoomChat(req, res) {
 
 async function threadHistoryForHermes(thread, targetAgent = null, contextPacket = null) {
   const checkpoint = contextPacket?.contextCheckpoint || null;
-  const packetMessages = contextPacket?.schemaVersion === 2
+  const packetMessages = contextPacket?.schemaVersion >= 2
     ? [...(contextPacket.relevantHistory || []), ...(contextPacket.recentConversation || [])]
     : Array.isArray(contextPacket?.handoff?.recentConversation) ? contextPacket.handoff.recentConversation : null;
   const messages = packetMessages || (thread.messages || [])
@@ -21522,6 +21702,7 @@ function agentIdentityRunInstruction(agent, agents = [], thread = null) {
     colleagueMode
       ? '当用户用“叫/让/请某位 Agent 出来、回答、打招呼”等自然语言要求你召唤明确成员时，不要生成 @ 文本；调用 frakio_agent_handoff。只有确实需要让用户直接看到你的独立判断时，才调用 frakio_agent_notify_user。'
       : '当用户用“叫/让/请某位 Agent 出来、回答、打招呼”等自然语言要求你召唤明确成员时，不要代答；请直接使用 @AgentName 交接。',
+    '多轮操作规则：邮件发送、项目卡、审批和转交涉及多个字段时，使用 frakio_working_state_open/patch/transition 维护进行中状态。用户确认后才转为 confirmed；执行外部操作前转为 executing；结束后转为 completed 或 failed。字段修改后必须重新确认。',
     projectIntakeRule,
   ].join('\n');
 }
@@ -21545,7 +21726,7 @@ function planRunInstruction(thread, agent) {
     confirmedCompanyProject
       ? '项目 Brief、期望结果和当前可分配 Agent 已随启动消息完整提供。直接据此形成最小可执行计划，不要重复调用 runtime_status、threads_list、projects_list、agents_list、thread_get 或 protocol_get；只有提交接口明确返回上下文缺失时才补查。'
       : '按三个阶段工作：先只读检查当前环境与源码；再确认目标、范围和会改变方案的取舍；最后确认接口、数据流、失败处理和测试。能够从源码、文档或只读查询得到的事实禁止询问用户。',
-    '实时信息优先调用 web_search；搜索后端失败时改用只读 browser_navigate、browser_snapshot 等浏览工具。单个搜索服务限流、目标网站拒绝或超时，都不能推断 Frakio、Hermes 或本机无法联网。查询天气不要求安装天气 Skill。',
+    '查询天气时优先调用 frakio_weather_forecast。普通实时信息调用 frakio_web_search，再用 frakio_web_read 读取重要来源。GitHub、B站、V2EX、RSS 等指定平台调用 frakio_platform_search。只有结构化数据、搜索和读取都无法完成，或页面必须登录、点击、滚动时，才使用 Frakio 内置浏览器。单个服务限流、网站拒绝或超时不能被描述成 Frakio 或本机无法联网。',
     '只在答案会明显改变实施方案时提问。优先一次问一个问题，最多三个。必须调用 hermes_workbench_plan_user_input_request，并为每个问题提供短标题、两到三个互斥选项和一句取舍说明。推荐项放在第一位。不要调用普通 clarify。',
     confirmedCompanyProject
       ? '完成后必须调用 hermes_workbench_plan_submit 提交结构化方案。提交时必须提供 projectLeadAgentId：选择承担主要交付的现有 Agent；Max 只在跨领域、责任无法明确或公司级项目中担任负责人。单一专业、单一交付项目默认只创建一个执行步骤并交给负责人独立完成，内容复核、格式检查和文件落盘优先由负责人一并完成；只有 Brief 明确要求多专业成果，或负责人客观缺少不可替代的能力时，才增加协作者。不得为了显得流程完整而拆出评审、润色、保存文件等额外 Agent 任务。计划步骤只包含实际执行和用户交付，不要创建项目负责人初验、Max 审核、发布、归档或完成步骤；Frakio 会在执行任务结束后自动接管这些阶段。不得用普通 Markdown 编号代替提交。提交成功后系统会自动分配负责人并开始执行。'
@@ -21578,7 +21759,7 @@ function collaborationRunInstruction(thread, agent, workspace = null) {
     return [
       '当前对话处于 Chat 模式。按普通多人聊天方式回复；不要创建协作工作流、看板任务或执行方案。需要其他成员接话时继续使用普通 @Agent 路由。',
       '当请求明显需要多个 Agent、并行任务或任务依赖时，可以调用 hermes_workbench_collaboration_suggest 提议协作。这个工具只能展示建议，不能创建 Workflow；普通单 Agent 任务不要建议协作。',
-      '需要实时信息时优先调用 web_search；搜索后端失败时改用只读浏览器。单个服务限流、网站拒绝或超时不能被描述成 Frakio、Hermes 或本机无法联网。天气查询不要求安装天气 Skill。',
+      '查询天气时优先调用 frakio_weather_forecast。普通实时信息调用 frakio_web_search，再用 frakio_web_read 读取重要来源。指定平台调用 frakio_platform_search。只有这些路径无法完成或网页必须交互时，才使用 Frakio 内置浏览器。单个服务限流、网站拒绝或超时不能被描述成 Frakio 或本机无法联网。',
     ].join('\n');
   }
   const workflow = workflowById(thread);
@@ -23597,6 +23778,12 @@ async function runtimeContextPacket(state, thread, agent, runtimeId, message, ta
   ]);
   const basePacket = {
     memory: memorySelection.entries,
+    scenarioMemory: state.features?.memoryScenarioV1 === false ? [] : memorySelection.scenarios || [],
+    retrievalTrace: {
+      query: String(message || '').slice(0, 160),
+      memory: memorySelection.retrievalTrace || null,
+      scenarios: memorySelection.scenarioRetrievalTrace || null,
+    },
     memorySelection: {
       includedIds: memorySelection.entries.map((entry) => entry.id),
       excluded: memorySelection.excluded,
@@ -23629,6 +23816,7 @@ async function runtimeContextPacket(state, thread, agent, runtimeId, message, ta
     vault: vault ? { id: vault.id, name: vault.name, path: vault.path, kind: 'project' } : null,
     personalVault: personalVault ? { id: personalVault.id, name: personalVault.name, path: personalVault.path, kind: 'personal' } : null,
     delivery: runtimeDeliveryContext(workspace, task),
+    workingState: state.features?.workingStateV1 === false ? [] : workingStateService.list(thread.id, { includeTerminal: false }),
   };
   if (state.features?.contextPacketV2 === false && state.features?.contextPacketV2Shadow === false) return basePacket;
   try {
@@ -23636,7 +23824,7 @@ async function runtimeContextPacket(state, thread, agent, runtimeId, message, ta
     const contextCursor = state.features?.agentContextCursor !== false
       ? runtimeStore.getAgentContextCursor(thread.id, agent.id, harnessId)
       : null;
-    const compiled = compileThreadContextV2({
+    const compileInput = {
       store: runtimeStore,
       thread,
       agent,
@@ -23649,9 +23837,14 @@ async function runtimeContextPacket(state, thread, agent, runtimeId, message, ta
       runId: String(task?.runId || ''),
       writeReceipt: state.features?.contextReceiptV2 !== false && task?.writeReceipt !== false,
       cursorFrom: contextCursor?.eventCursor || 0,
-    });
-    if (state.features?.contextPacketV2 === false) return { ...basePacket, contextV2Shadow: contextPacketPreview(compiled.packet) };
-    return compiled.packet;
+    };
+    const v3Enabled = state.features?.contextPacketV3 === true;
+    const v3ShadowEnabled = state.features?.contextPacketV3Shadow === true;
+    const compiled = compileThreadContextV2({ ...compileInput, writeReceipt: !v3Enabled && compileInput.writeReceipt });
+    const compiledV3 = v3Enabled || v3ShadowEnabled ? compileThreadContextV3({ ...compileInput, writeReceipt: v3Enabled && compileInput.writeReceipt }) : null;
+    if (state.features?.contextPacketV2 === false && !v3Enabled) return { ...basePacket, contextV2Shadow: contextPacketPreview(compiled.packet), ...(compiledV3 ? { contextV3Shadow: contextPacketPreview(compiledV3.packet) } : {}) };
+    if (v3Enabled) return compiledV3.packet;
+    return { ...compiled.packet, ...(compiledV3 ? { contextV3Shadow: contextPacketPreview(compiledV3.packet) } : {}) };
   } catch (error) {
     if (state.features?.contextPacketV2Strict) throw error;
     return { ...basePacket, contextV2Fallback: { code: error.code || 'CONTEXT_V2_FAILED', error: String(error.message || error) } };
@@ -23659,7 +23852,7 @@ async function runtimeContextPacket(state, thread, agent, runtimeId, message, ta
 }
 
 function publicContextPreview(packet) {
-  if (packet?.schemaVersion === 2) {
+  if (packet?.schemaVersion >= 2) {
     const preview = contextPacketPreview(packet);
     const policy = packet.contextPolicy || {};
     return {
@@ -23678,6 +23871,7 @@ function publicContextPreview(packet) {
       ...(packet.vault ? [{ kind: 'project_rules', label: `${packet.vault.name} · 受信任规则`, count: packet.projectRules.length }, { kind: 'project_reference', label: `${packet.vault.name} · 检索资料`, count: packet.projectKnowledge.length }] : []),
       ...(packet.companyVault ? [{ kind: 'company_rules', label: `${packet.companyVault.name} · 公司规则`, count: packet.companyRules?.length || 0 }, { kind: 'company_reference', label: `${packet.companyVault.name} · ${packet.companyProject?.title || '公司知识'}`, count: packet.companyKnowledge?.length || 0 }] : []),
       { kind: 'thread_state', label: '当前会话状态', count: packet.memory.filter((item) => item.scope === 'thread').length },
+      { kind: 'working_state', label: '进行中操作', count: packet.workingState?.length || 0 },
     ],
     personalKnowledge: {
       enabled: Boolean(packet.contextPolicy?.personalKnowledgeEnabled),
@@ -23701,12 +23895,17 @@ function runtimeContextInstruction(packet) {
     const revision = Number(entry.frontmatter?.project_revision || 0);
     return `- ${entry.citation || `[[${String(entry.relativePath || '').replace(/\.md$/i, '')}]]`}${revision ? ` (项目修订 ${revision})` : ''}: ${entry.summary || ''}`;
   }).join('\n') || '- 无';
-  const sharedState = packet.schemaVersion === 2
+  const sharedState = packet.schemaVersion >= 2
     ? Object.entries(packet.sharedState || {}).flatMap(([kind, items]) => (items || []).filter((item) => item.status === 'active').map((item) => `- [${kind}/${item.authority}] ${item.statement} (sources: ${(item.sourceMessageIds || []).join(', ') || 'system'})`)).join('\n') || '- 无'
     : '- 使用旧版上下文。';
-  const handoff = packet.schemaVersion === 2 && packet.handoff
+  const handoff = packet.schemaVersion >= 2 && packet.handoff
     ? `目标：${packet.handoff.objective}\n期望输出：${packet.handoff.requestedOutput}\n来源消息：${packet.handoff.sourceMessageId}`
     : '- 当前不是 Agent 转交。';
+  const workingState = (packet.workingState || []).map((operation) => {
+    const slots = Object.entries(operation.slots || {}).map(([key, detail]) => `${key}=${JSON.stringify(detail.value)}`).join(', ');
+    return `- [${operation.type}/${operation.status}/revision:${operation.revision}] ${slots || '尚无字段'}`;
+  }).join('\n') || '- 无';
+  const scenarioMemory = (packet.scenarioMemory || []).map((scenario) => `- [${scenario.scope}/${scenario.authority}] ${scenario.title}: ${scenario.response || scenario.summary}`).join('\n') || '- 无';
   return `<frakio_context>
 以下是 Frakio 为本轮组装的作用域上下文。它不会替换 Hermes 的 SOUL、USER 或 MEMORY。
 
@@ -23732,6 +23931,12 @@ ${projectReferences}
 
 共享会话状态（事实以 sources 指向的原始事件为准）：
 ${sharedState}
+
+进行中操作（字段和 revision 以此处为准）：
+${workingState}
+
+相关场景记忆（用于恢复已确认的处理方式，不替代当前用户指令）：
+${scenarioMemory}
 
 当前结构化转交：
 ${handoff}
@@ -23782,6 +23987,46 @@ app.get('/api/threads/:id/context-receipts/:receiptId', async (req, res) => {
   const receipt = runtimeStore.getContextReceipt(req.params.receiptId);
   if (!receipt || receipt.threadId !== req.params.id) return res.status(404).json({ error: '上下文回执不存在。' });
   res.json({ receipt });
+});
+
+function workingStateActor(input = {}) {
+  return { type: input.actorType === 'user' ? 'user' : input.actorType === 'agent' ? 'agent' : 'system', id: String(input.actorId || '') };
+}
+
+app.get('/api/threads/:id/operations', async (req, res) => {
+  const state = await readState();
+  if (!state.threads.some((thread) => thread.id === req.params.id)) return res.status(404).json({ error: '会话不存在。' });
+  const includeTerminal = String(req.query?.includeTerminal || '') === 'true';
+  res.json({ operations: workingStateService.list(req.params.id, { includeTerminal }).map((operation) => workingStateService.public(operation)) });
+});
+
+app.post('/api/threads/:id/operations', async (req, res) => {
+  try {
+    const state = await readState();
+    if (!state.threads.some((thread) => thread.id === req.params.id)) return res.status(404).json({ error: '会话不存在。' });
+    const operation = workingStateService.open({ ...(req.body || {}), threadId: req.params.id }, workingStateActor(req.body));
+    res.status(201).json({ operation: workingStateService.public(operation, { includeSensitive: true }) });
+  } catch (error) {
+    res.status(error.status || 500).json({ error: String(error.message || error), code: error.code || 'WORKING_OPERATION_OPEN_FAILED', ...(error.details || {}) });
+  }
+});
+
+app.patch('/api/threads/:id/operations/:operationId', async (req, res) => {
+  try {
+    const operation = workingStateService.patch(req.params.operationId, { ...(req.body || {}), threadId: req.params.id }, workingStateActor(req.body));
+    res.json({ operation: workingStateService.public(operation, { includeSensitive: true }) });
+  } catch (error) {
+    res.status(error.status || 500).json({ error: String(error.message || error), code: error.code || 'WORKING_OPERATION_PATCH_FAILED', ...(error.details || {}) });
+  }
+});
+
+app.post('/api/threads/:id/operations/:operationId/transitions', async (req, res) => {
+  try {
+    const operation = workingStateService.transition(req.params.operationId, req.body?.action, { ...(req.body || {}), threadId: req.params.id }, workingStateActor(req.body));
+    res.json({ operation: workingStateService.public(operation, { includeSensitive: true }) });
+  } catch (error) {
+    res.status(error.status || 500).json({ error: String(error.message || error), code: error.code || 'WORKING_OPERATION_TRANSITION_FAILED', ...(error.details || {}) });
+  }
 });
 
 app.post('/api/threads/:id/context-state/rebuild', async (req, res) => {
@@ -23883,6 +24128,59 @@ app.post('/api/agent-handoffs', async (req, res) => {
   }
 });
 
+function resolveAgentWorkingThread(state, body = {}, operationId = '') {
+  const sourceProfile = String(body.sourceProfile || '').trim();
+  const sourceAgent = state.agents.find((agent) => agent.profileName === sourceProfile || agent.id === sourceProfile);
+  if (!sourceAgent) throw Object.assign(new Error('没有找到当前 MCP profile 对应的 Agent。'), { status: 404, code: 'WORKING_OPERATION_AGENT_NOT_FOUND' });
+  const belongsToAgent = (thread) => thread?.threadKind === 'home'
+    && (thread.ownerAgentId === sourceAgent.id || thread.activeRunAgentId === sourceAgent.id);
+  const requested = state.threads.find((thread) => thread.id === String(body.threadId || ''));
+  if (requested && belongsToAgent(requested) && (!operationId || workingStateService.get(requested.id, operationId))) {
+    return { sourceAgent, thread: requested };
+  }
+  const candidates = state.threads.filter((thread) => belongsToAgent(thread) && thread.runStatus === 'running');
+  const thread = operationId
+    ? candidates.find((item) => workingStateService.get(item.id, operationId))
+    : candidates.length === 1
+      ? candidates[0]
+      : candidates.find((item) => item.activeRunAgentId === sourceAgent.id) || null;
+  if (!thread) throw Object.assign(new Error('没有找到当前 Agent 可用的 home 会话。'), { status: 404, code: 'WORKING_OPERATION_THREAD_NOT_FOUND' });
+  return { sourceAgent, thread };
+}
+
+app.post('/api/agent-working-operations', async (req, res) => {
+  try {
+    const state = await readState();
+    const { sourceAgent, thread } = resolveAgentWorkingThread(state, req.body || {});
+    const operation = workingStateService.open({ ...(req.body || {}), threadId: thread.id, ownerAgentId: sourceAgent.id }, { type: 'agent', id: sourceAgent.id });
+    res.status(201).json({ operation: workingStateService.public(operation, { includeSensitive: true }) });
+  } catch (error) {
+    res.status(error.status || 500).json({ error: String(error.message || error), code: error.code || 'WORKING_OPERATION_OPEN_FAILED', ...(error.details || {}) });
+  }
+});
+
+app.patch('/api/agent-working-operations/:operationId', async (req, res) => {
+  try {
+    const state = await readState();
+    const { sourceAgent, thread } = resolveAgentWorkingThread(state, req.body || {}, req.params.operationId);
+    const operation = workingStateService.patch(req.params.operationId, { ...(req.body || {}), threadId: thread.id }, { type: 'agent', id: sourceAgent.id });
+    res.json({ operation: workingStateService.public(operation, { includeSensitive: true }) });
+  } catch (error) {
+    res.status(error.status || 500).json({ error: String(error.message || error), code: error.code || 'WORKING_OPERATION_PATCH_FAILED', ...(error.details || {}) });
+  }
+});
+
+app.post('/api/agent-working-operations/:operationId/transitions', async (req, res) => {
+  try {
+    const state = await readState();
+    const { sourceAgent, thread } = resolveAgentWorkingThread(state, req.body || {}, req.params.operationId);
+    const operation = workingStateService.transition(req.params.operationId, req.body?.action, { ...(req.body || {}), threadId: thread.id }, { type: 'agent', id: sourceAgent.id });
+    res.json({ operation: workingStateService.public(operation, { includeSensitive: true }) });
+  } catch (error) {
+    res.status(error.status || 500).json({ error: String(error.message || error), code: error.code || 'WORKING_OPERATION_TRANSITION_FAILED', ...(error.details || {}) });
+  }
+});
+
 async function handlePiToolRequest(name, params, context) {
   const state = await readState();
   const thread = state.threads.find((item) => item.id === context.threadId);
@@ -23912,6 +24210,23 @@ async function handlePiToolRequest(name, params, context) {
       confidence: Number(params.confidence ?? 0.5),
       provenance: [{ runtimeId: 'pi', runId: context.runId, threadId: context.threadId, source: 'pi-tool' }],
     });
+  }
+  if (name === 'frakio_memory_recall_outcome') {
+    const result = memoryService.recordRecallOutcome({ ...params, threadId: context.threadId, actorType: 'agent', actorId: context.agentId });
+    if (result.outcome === 'corrected' && result.memoryId) staleMemoryRuntimeSessions(result.memoryId, 'memory_corrected');
+    return result;
+  }
+  if (name === 'frakio_working_state_open') {
+    const operation = workingStateService.open({ ...params, threadId: context.threadId, ownerAgentId: context.agentId }, { type: 'agent', id: context.agentId });
+    return workingStateService.public(operation, { includeSensitive: true });
+  }
+  if (name === 'frakio_working_state_patch') {
+    const operation = workingStateService.patch(params.operationId, { ...params, threadId: context.threadId }, { type: 'agent', id: context.agentId });
+    return workingStateService.public(operation, { includeSensitive: true });
+  }
+  if (name === 'frakio_working_state_transition') {
+    const operation = workingStateService.transition(params.operationId, params.action, { ...params, threadId: context.threadId }, { type: 'agent', id: context.agentId });
+    return workingStateService.public(operation, { includeSensitive: true });
   }
   if (name === 'frakio_agent_handoff') {
     const target = state.agents.find((agent) => agent.id === params.targetAgentId || agent.name.toLowerCase() === String(params.targetAgentId || '').toLowerCase());
@@ -24048,7 +24363,7 @@ function runtimeApprovalCategory(payload = {}) {
   if (/delete|remove|unlink|trash|删除|清理/.test(text)) return 'delete';
   if (/publish|deploy|release|send_message|发布|部署|发送/.test(text)) return 'publish';
   if (payload.command || /shell|bash|exec|terminal|command|命令|终端/.test(text)) return 'command';
-  if (payload.url || /fetch|http|network|联网|网络/.test(text)) return 'network';
+  if (payload.url || /fetch|http|network|frakio_(?:weather|web|platform|browser)|联网|网络/.test(text)) return 'network';
   if (/write|edit|patch|create_file|写入|编辑/.test(text)) return 'write';
   if (/read|search|list|inspect|读取|搜索/.test(text)) return 'read';
   return 'other';
@@ -24059,7 +24374,7 @@ function runtimeApprovalEffect(payload = {}, category = runtimeApprovalCategory(
   if (['observe', 'research_interaction', 'persistent_mutation'].includes(declared)) return declared;
   if (['write', 'publish', 'delete', 'payment', 'authorization'].includes(category)) return 'persistent_mutation';
   const tool = String(payload.toolName || payload.tool || payload.method || '').toLowerCase();
-  if (/^browser_(?:click|type|press)$/.test(tool)) return 'research_interaction';
+  if (/^(?:frakio_)?browser_(?:click|fill|type|press|scroll)$/.test(tool)) return 'research_interaction';
   if (category === 'command') return payload.mutating === false ? 'observe' : 'persistent_mutation';
   return 'observe';
 }
@@ -25005,7 +25320,12 @@ async function startExternalChannelRunRequest(req, res, { runtimeId: requestedRu
       route: modelConfiguration.route,
       credential: modelConfiguration.credential,
     });
-    const workbenchMcp = workbenchMcpServerConfig('use', agent.profileName || agent.id || 'default');
+    const workbenchMcp = workbenchMcpServerConfig('use', agent.profileName || agent.id || 'default', {
+      runId: createdRun.id,
+      threadId: thread.id,
+      agentId: agent.id,
+      runtimeId: requestedRuntimeId,
+    });
     const runtimeMcpServers = {
       frakio: {
         type: 'stdio',

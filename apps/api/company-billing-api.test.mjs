@@ -140,7 +140,7 @@ test('schema 27 to 28 migration creates a backup and restores billing tables', a
   legacy.exec("DROP TABLE billing_usage_entries; DROP TABLE billing_budgets; UPDATE schema_meta SET value='27' WHERE key='schema_version';");
   legacy.close();
   const migrated = createRuntimeStore(databasePath);
-  assert.equal(migrated.schemaVersion, 30);
+  assert.equal(migrated.schemaVersion, 32);
   assert.match(migrated.migrationBackupPath, /schema-v27-\d+\.bak$/);
   await access(migrated.migrationBackupPath);
   assert.equal(migrated.listBillingUsage().length, 0);

@@ -25,6 +25,8 @@ function sourceIds(packet = {}) {
     ...(packet.handoff?.recentConversation || []).map((entry) => `message:${entry.messageId || ''}`),
     ...(packet.handoff?.acceptedDecisions || []).map((entry) => `decision:${entry.messageId || ''}`),
     ...Object.entries(packet.sharedState || {}).flatMap(([kind, entries]) => (entries || []).map((entry) => `state:${kind}:${entry.id}:${entry.revision || 0}:${entry.status || 'active'}:${entry.scope || 'thread'}:${entry.authority || 'inferred'}`)),
+    ...(packet.workingState || []).map((operation) => `operation:${operation.id}:${operation.revision || 0}:${operation.status || 'open'}`),
+    ...(packet.scenarioMemory || []).map((scenario) => `scenario:${scenario.id}:${sourceVersion(scenario)}:${scenario.status || 'active'}`),
     ...(packet.recentConversation || []).map((entry) => `message:${entry.messageId || ''}`),
     ...(packet.relevantHistory || []).map((entry) => `history:${entry.messageId || ''}`),
     ...(packet.artifactReferences || []).map((entry) => `artifact:${entry.id || entry.path || ''}`),
@@ -48,6 +50,8 @@ function deltaPacket(packet, previousIds) {
       acceptedDecisions: (packet.handoff?.acceptedDecisions || []).filter((entry) => include('decision:', entry.messageId || '')),
     },
     sharedState: Object.fromEntries(Object.entries(packet.sharedState || {}).map(([kind, entries]) => [kind, (entries || []).filter((entry) => include('state:', `${kind}:${entry.id}:${entry.revision || 0}:${entry.status || 'active'}:${entry.scope || 'thread'}:${entry.authority || 'inferred'}`))])),
+    workingState: (packet.workingState || []).filter((operation) => include('operation:', `${operation.id}:${operation.revision || 0}:${operation.status || 'open'}`)),
+    scenarioMemory: (packet.scenarioMemory || []).filter((scenario) => include('scenario:', `${scenario.id}:${sourceVersion(scenario)}:${scenario.status || 'active'}`)),
     recentConversation: (packet.recentConversation || []).filter((entry) => include('message:', entry.messageId || '')),
     relevantHistory: (packet.relevantHistory || []).filter((entry) => include('history:', entry.messageId || '')),
     artifactReferences: (packet.artifactReferences || []).filter((entry) => include('artifact:', entry.id || entry.path || '')),
@@ -69,6 +73,9 @@ export function compileContextDelta(packet = {}, session = null, { profileRevisi
     delivery: packet.delivery || null,
     schemaVersion: packet.schemaVersion || 1,
     sharedState: packet.sharedState || {},
+    workingState: packet.workingState || [],
+    scenarioMemory: packet.scenarioMemory || [],
+    retrievalTrace: packet.retrievalTrace || null,
     recentConversation: packet.recentConversation || [],
     relevantHistory: packet.relevantHistory || [],
     conflicts: packet.conflicts || [],
@@ -89,6 +96,16 @@ export function compileContextDelta(packet = {}, session = null, { profileRevisi
 }
 
 export function contextPacketForAdapter(delta, originalPacket = {}) {
-  if (!delta?.changed) return { contextDelta: { ...delta, packet: undefined }, memory: [], personalKnowledge: [], projectKnowledge: [], projectRules: [], companyKnowledge: [], companyRules: [], handoff: originalPacket.handoff || {} };
-  return { ...(delta.packet || originalPacket), contextDelta: { ...delta, packet: undefined } };
+  const strategy = !delta?.changed ? 'native_session' : delta.full ? 'full' : 'delta';
+  const deliveryPlan = { ...(originalPacket.deliveryPlan || {}), strategy, fromWatermark: delta?.fromWatermark || '', toWatermark: delta?.toWatermark || '' };
+  if (!delta?.changed) return {
+    schemaVersion: originalPacket.schemaVersion,
+    packetId: originalPacket.packetId,
+    threadId: originalPacket.threadId,
+    targetAgentId: originalPacket.targetAgentId,
+    runtimeId: originalPacket.runtimeId,
+    contextDelta: { ...delta, packet: undefined }, deliveryPlan,
+    memory: [], scenarioMemory: [], workingState: [], personalKnowledge: [], projectKnowledge: [], projectRules: [], companyKnowledge: [], companyRules: [], handoff: originalPacket.handoff || {},
+  };
+  return { ...(delta.packet || originalPacket), deliveryPlan, contextDelta: { ...delta, packet: undefined } };
 }

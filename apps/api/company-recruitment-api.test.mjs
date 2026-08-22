@@ -117,7 +117,7 @@ test('schema 24 upgrades to schema 25 and persists recruitment recovery records'
   legacy.prepare("UPDATE schema_meta SET value='24' WHERE key='schema_version'").run();
   legacy.close();
   const store = createRuntimeStore(databasePath);
-  assert.equal(store.schemaVersion, 30);
+  assert.equal(store.schemaVersion, 32);
   assert.ok(store.migrationBackupPath);
   store.ensureCompany({});
   const recruitment = store.createRecruitmentRequest({ idempotencyKey: 'schema-recruitment', title: '招募测试', role: '测试员' });

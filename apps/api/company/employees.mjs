@@ -340,6 +340,7 @@ export function publishEmployeeExperience(store, memoryService, input = {}, agen
   if (store.getCompanyEventByIdempotencyKey(eventKey)) return { experience: store.getEmployeeExperience(experience.id), employee: employeeOperationalSnapshot(store, employee), idempotentReplay: true };
   const fact = `${employee.name} 在项目 ${project?.title || experience.projectId} 中完成「${experience.title}」：${experience.summary}`;
   const memory = memoryService.propose({ scope: 'agent', sourceAgentId: employee.agentId, agentId: employee.agentId, companyId: 'company_default', projectId: experience.projectId, fact, kind: 'agent_experience', origin: actor.type === 'system' ? 'company_operations' : 'agent', verifiedTask: true, confidence: 0.95, authority: 'project_verified', provenance: [{ source: 'employee_experience', experienceId: experience.id, projectId: experience.projectId, verifierEmployeeId: experience.verifierEmployeeId || publisher.id }] });
+  const skillCandidate = store.putSkillCandidate({ sourceExperienceId: experience.id, sourceAgentId: employee.agentId, title: experience.title, summary: experience.summary, evidence: experience.evidence, status: 'candidate' });
   const now = new Date().toISOString();
   const updated = store.transaction((transaction) => {
     const current = transaction.getEmployee(employee.id);
@@ -351,7 +352,7 @@ export function publishEmployeeExperience(store, memoryService, input = {}, agen
     transaction.appendCompanyEvent({ idempotencyKey: eventKey, type: 'company.employee.cv.published', aggregateType: 'employee_experience', aggregateId: experience.id, actorType: actor.type, actorId: actor.id, payload: { employeeId: employee.id, projectId: experience.projectId, memoryId: memory.id, cvVersion: nextProfile.cv.version, publisherEmployeeId: publisher.id } });
     return { employee: nextEmployee, experience: nextExperience };
   });
-  return { ...updated, employee: employeeOperationalSnapshot(store, updated.employee), idempotentReplay: false };
+  return { ...updated, employee: employeeOperationalSnapshot(store, updated.employee), skillCandidate, idempotentReplay: false };
 }
 
 export function retractEmployeeExperience(store, input = {}, agentId = '') {

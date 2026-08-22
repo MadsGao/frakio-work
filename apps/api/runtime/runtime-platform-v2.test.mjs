@@ -262,6 +262,35 @@ test('Context Delta only projects sources added after the applied watermark', ()
   assert.deepEqual(projected.handoff.recentConversation.map((item) => item.messageId), ['message-b']);
 });
 
+test('Context Delta redelivers Working State only when its revision changes', () => {
+  const operation = { id: 'operation-email', type: 'email_send', status: 'open', revision: 1, slots: { recipient: { value: '[sensitive]' } } };
+  const firstPacket = { memory: [], handoff: { recentConversation: [], acceptedDecisions: [] }, workingState: [operation] };
+  const first = compileContextDelta(firstPacket, null, { profileRevision: 'profile-working-state' });
+  const session = { contextWatermark: first.toWatermark, profileRevision: 'profile-working-state', metadata: { contextSourceIds: first.sourceIds } };
+  const unchanged = compileContextDelta(firstPacket, session, { profileRevision: 'profile-working-state' });
+  const updatedPacket = { ...firstPacket, workingState: [{ ...operation, revision: 2, slots: { ...operation.slots, subject: { value: 'Welcome' } } }] };
+  const updated = compileContextDelta(updatedPacket, session, { profileRevision: 'profile-working-state' });
+
+  assert.equal(unchanged.changed, false);
+  assert.deepEqual(contextPacketForAdapter(updated, updatedPacket).workingState.map((item) => [item.id, item.revision]), [['operation-email', 2]]);
+});
+
+test('Context Packet V3 keeps semantic content separate from its delivery plan', () => {
+  const packet = {
+    schemaVersion: 3, packetId: 'packet-v3', threadId: 'thread-v3', targetAgentId: 'iris', runtimeId: 'codex',
+    identity: { agentId: 'iris' }, memory: [], scenarioMemory: [{ id: 'scenario-1', updatedAt: '1', status: 'active' }], workingState: [],
+    recentConversation: [], relevantHistory: [], retrievalTrace: { query: 'welcome' }, deliveryPlan: { strategy: 'semantic', mode: 'colleague' }, handoff: {},
+  };
+  const fullDelta = compileContextDelta(packet, null, { profileRevision: 'profile-v3' });
+  const full = contextPacketForAdapter(fullDelta, packet);
+  const session = { contextWatermark: fullDelta.toWatermark, profileRevision: 'profile-v3', metadata: { contextSourceIds: fullDelta.sourceIds } };
+  const reused = contextPacketForAdapter(compileContextDelta(packet, session, { profileRevision: 'profile-v3' }), packet);
+  assert.equal(full.deliveryPlan.strategy, 'full');
+  assert.equal(reused.deliveryPlan.strategy, 'native_session');
+  assert.equal(reused.schemaVersion, 3);
+  assert.deepEqual(reused.scenarioMemory, []);
+});
+
 test('Agent context cursors persist per Thread, Agent, and Harness', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'frakio-context-cursor-'));
   const store = createRuntimeStore(path.join(root, 'runtime.sqlite'));
@@ -317,8 +346,10 @@ test('Permission Broker preserves product semantics and hard boundaries', () => 
   assert.equal(decideToolIntent(command, permissionPolicySnapshot({ mode: 'off', planMode: true })).decision, 'deny');
   const webRead = { category: 'network', action: 'web_search', networked: true, effect: 'observe' };
   const browserInput = { category: 'network', action: 'browser_type', networked: true, effect: 'research_interaction' };
+  const frakioBrowserInput = { category: 'network', action: 'frakio_browser_fill', networked: true, effect: 'research_interaction' };
   assert.equal(decideToolIntent(webRead, permissionPolicySnapshot({ mode: 'manual', planMode: true })).decision, 'allow');
   assert.equal(decideToolIntent(browserInput, permissionPolicySnapshot({ mode: 'manual', planMode: true })).decision, 'allow');
+  assert.equal(decideToolIntent(frakioBrowserInput, permissionPolicySnapshot({ mode: 'manual', planMode: true })).decision, 'allow');
   assert.equal(decideToolIntent({ category: 'publish', action: 'send', effect: 'persistent_mutation' }, permissionPolicySnapshot({ mode: 'off', planMode: true })).decision, 'deny');
 });
 
@@ -556,7 +587,7 @@ test('schema v4 sessions migrate idempotently into chat lanes at the current sch
   legacy.close();
 
   const migrated = createRuntimeStore(file);
-  assert.equal(migrated.schemaVersion, 30);
+  assert.equal(migrated.schemaVersion, 32);
   assert.ok(migrated.migrationBackupPath);
   await access(migrated.migrationBackupPath);
   assert.equal(migrated.getSession('legacy-session').laneType, 'chat');
@@ -584,7 +615,7 @@ test('schema v17 Work Task states migrate to the collaboration contract at the c
   legacy.close();
 
   const migrated = createRuntimeStore(file);
-  assert.equal(migrated.schemaVersion, 30);
+  assert.equal(migrated.schemaVersion, 32);
   assert.equal(migrated.getWorkTask(planned.id).status, 'pending_confirmation');
   assert.equal(migrated.getWorkTask(blocked.id).status, 'waiting_dependency');
   assert.ok(migrated.migrationBackupPath);

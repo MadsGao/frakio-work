@@ -77,7 +77,7 @@ function classifyTool(name) {
   if (/^(patch|apply_patch|edit_file|replace|str_replace)$/.test(name)) return 'edit';
   if (/^(write_file|create_file|save_file)$/.test(name)) return 'write';
   if (/^(terminal|execute_code|exec|exec_command|shell|bash|powershell)$/.test(name)) return 'command';
-  if (/^(web_search|web_extract|x_search|browser_|fetch|http)/.test(name)) return 'web';
+  if (/^(web_search|web_extract|x_search|browser_|fetch|http|frakio_(?:network|weather|web|platform|browser)_?)/.test(name)) return 'web';
   if (/^(skills?_list|skills?_view|skill_|use_skill)/.test(name)) return 'skill';
   if (/^(todo|kanban_|delegate_task|collaboration_|hermes_workbench_)/.test(name)) return 'collaboration';
   return 'other';

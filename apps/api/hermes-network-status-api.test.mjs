@@ -117,11 +117,13 @@ test('network status exposes capability readiness without credentials or local p
   assert.equal(missing.status, 404);
 });
 
-test('local connection settings distinguish provider, website and Plan policy failures', async () => {
+test('tool settings expose Frakio providers independently from Hermes network tools', async () => {
   const source = await readFile(new URL('../web/src/main.tsx', import.meta.url), 'utf8');
+  assert.match(source, /\/api\/tool-capabilities/);
+  assert.match(source, /title="天气数据"/);
   assert.match(source, /title="网页搜索"/);
-  assert.match(source, /title="网页浏览"/);
-  assert.match(source, /单个免费服务限流不代表本机离线/);
-  assert.match(source, /目标网站拒绝或超时不代表本机离线/);
-  assert.match(source, /属于 Plan 安全策略，不是网络故障/);
+  assert.match(source, /title="网页读取"/);
+  assert.match(source, /title="平台搜索"/);
+  assert.match(source, /title="桌面浏览器"/);
+  assert.match(source, /不会被误报为设备断网/);
 });

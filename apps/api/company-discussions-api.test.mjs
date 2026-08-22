@@ -92,7 +92,7 @@ test('schema 25 upgrades to schema 26 and persists discussion messages', async (
   legacy.prepare("UPDATE schema_meta SET value='25' WHERE key='schema_version'").run();
   legacy.close();
   const store = createRuntimeStore(databasePath);
-  assert.equal(store.schemaVersion, 30);
+  assert.equal(store.schemaVersion, 32);
   store.ensureCompany({});
   const discussion = store.createDiscussion({ idempotencyKey: 'schema-discussion', title: '持久化讨论' });
   store.createDiscussionMessage({ discussionId: discussion.id, idempotencyKey: 'schema-discussion-message', body: '持久化发言' });

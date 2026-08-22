@@ -19,6 +19,10 @@ test('memory review jobs are idempotent and recover interrupted work', async (t)
   assert.equal(recovered.length, 1);
   assert.equal(recovered[0].status, 'queued');
   assert.equal(recovered[0].attempts, 1);
+  const blocked = store.putMemoryReview({ triggerKey: 'chat:blocked', threadId: 'thread', turnId: 'blocked', input: { messages: [] } });
+  store.updateMemoryReview(blocked.id, { status: 'blocked_configuration', error: 'payment required' });
+  assert.equal(store.getMemoryReview(blocked.id).status, 'blocked_configuration');
+  assert.equal(store.recoverMemoryReviews().some((job) => job.id === blocked.id), false);
 });
 
 test('only accepted, active and unexpired scoped memories enter context', async (t) => {

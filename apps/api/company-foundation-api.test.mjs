@@ -52,7 +52,7 @@ test('company foundation exposes schema status and creates a verified secret-fre
   assert.equal(systemResponse.status, 200);
   assert.equal(system.enabled, true);
   assert.equal(system.stateVersion, 10);
-  assert.equal(system.schemaVersion, 30);
+  assert.equal(system.schemaVersion, 32);
 
   const backupResponse = await fetch(`${baseUrl}/api/company/backups`, { method: 'POST', headers, body: '{}' });
   const { backup } = await backupResponse.json();

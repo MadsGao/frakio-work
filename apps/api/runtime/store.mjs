@@ -4,7 +4,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { reduceRunPresentation } from './presentation.mjs';
 
-const SCHEMA_VERSION = 30;
+const SCHEMA_VERSION = 32;
 const MAX_RUNTIME_EVENT_BYTES = 256 * 1024;
 const WORK_TASK_STATUSES = new Set([
   'pending_confirmation', 'ready', 'waiting_dependency', 'running', 'waiting_input',
@@ -64,6 +64,22 @@ function boundedRuntimeEventPayload(value) {
 
 function placeholders(values) {
   return values.map(() => '?').join(',');
+}
+
+function lexicalTokens(value) {
+  const text = String(value || '').normalize('NFKC').toLowerCase();
+  const words = text.match(/[a-z0-9@._+-]+/g) || [];
+  const hanRuns = text.match(/[\p{Script=Han}]+/gu) || [];
+  const han = hanRuns.flatMap((run) => run.length === 1 ? [run] : Array.from({ length: run.length - 1 }, (_, index) => run.slice(index, index + 2)));
+  return [...new Set([...words, ...han])].slice(0, 80);
+}
+
+function ftsDocument(value) {
+  return `${String(value || '')} ${lexicalTokens(value).join(' ')}`.trim();
+}
+
+function ftsQuery(value) {
+  return lexicalTokens(value).map((token) => `"${token.replaceAll('"', '""')}"`).join(' OR ');
 }
 
 export function createRuntimeStore(filePath) {
@@ -828,6 +844,49 @@ export function createRuntimeStore(filePath) {
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS memory_context_receipts_thread_idx ON memory_context_receipts(thread_id, created_at DESC);
+    CREATE TABLE IF NOT EXISTS memory_recall_outcomes (
+      id TEXT PRIMARY KEY,
+      receipt_id TEXT NOT NULL DEFAULT '',
+      memory_id TEXT NOT NULL DEFAULT '',
+      scenario_id TEXT NOT NULL DEFAULT '',
+      thread_id TEXT NOT NULL DEFAULT '',
+      outcome TEXT NOT NULL,
+      correction TEXT NOT NULL DEFAULT '',
+      replacement_id TEXT NOT NULL DEFAULT '',
+      actor_type TEXT NOT NULL DEFAULT 'user',
+      actor_id TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS memory_recall_outcomes_thread_idx ON memory_recall_outcomes(thread_id, created_at DESC);
+    CREATE TABLE IF NOT EXISTS memory_scenarios (
+      id TEXT PRIMARY KEY,
+      scope TEXT NOT NULL,
+      subject_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      summary TEXT NOT NULL DEFAULT '',
+      trigger_text TEXT NOT NULL DEFAULT '',
+      response_text TEXT NOT NULL DEFAULT '',
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      source_memory_ids_json TEXT NOT NULL DEFAULT '[]',
+      authority TEXT NOT NULL DEFAULT 'inferred',
+      confidence REAL NOT NULL DEFAULT 0.5,
+      status TEXT NOT NULL DEFAULT 'candidate',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS memory_scenarios_scope_idx ON memory_scenarios(scope, subject_id, status, updated_at DESC);
+    CREATE TABLE IF NOT EXISTS skill_candidates (
+      id TEXT PRIMARY KEY,
+      source_experience_id TEXT NOT NULL DEFAULT '',
+      source_agent_id TEXT NOT NULL DEFAULT '',
+      title TEXT NOT NULL,
+      summary TEXT NOT NULL DEFAULT '',
+      evidence_json TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'candidate',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS skill_candidates_status_idx ON skill_candidates(status, updated_at DESC);
     CREATE TABLE IF NOT EXISTS thread_context_events (
       id TEXT PRIMARY KEY,
       thread_id TEXT NOT NULL,
@@ -1148,6 +1207,18 @@ export function createRuntimeStore(filePath) {
     );
     CREATE INDEX IF NOT EXISTS knowledge_issues_vault_idx ON knowledge_issues(vault_id, status, severity, updated_at DESC);
   `);
+  db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS memory_entries_fts USING fts5(memory_id UNINDEXED, fact, tokenize='unicode61');`);
+  db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS memory_scenarios_fts USING fts5(scenario_id UNINDEXED, title, summary, trigger_text, response_text, tags, tokenize='unicode61');`);
+  const existingMemoryFts = new Set(db.prepare('SELECT memory_id FROM memory_entries_fts').all().map((row) => row.memory_id));
+  const insertMemoryFts = db.prepare('INSERT INTO memory_entries_fts(memory_id, fact) VALUES(?, ?)');
+  for (const row of db.prepare('SELECT id, fact FROM memory_entries').all()) {
+    if (!existingMemoryFts.has(row.id)) insertMemoryFts.run(row.id, ftsDocument(row.fact));
+  }
+  const existingScenarioFts = new Set(db.prepare('SELECT scenario_id FROM memory_scenarios_fts').all().map((row) => row.scenario_id));
+  const insertScenarioFts = db.prepare('INSERT INTO memory_scenarios_fts(scenario_id, title, summary, trigger_text, response_text, tags) VALUES(?, ?, ?, ?, ?, ?)');
+  for (const row of db.prepare('SELECT * FROM memory_scenarios').all()) {
+    if (!existingScenarioFts.has(row.id)) insertScenarioFts.run(row.id, ftsDocument(row.title), ftsDocument(row.summary), ftsDocument(row.trigger_text), ftsDocument(row.response_text), ftsDocument(json(row.tags_json, []).join(' ')));
+  }
   const vaultDocumentColumns = new Set(db.prepare('PRAGMA table_info(vault_documents)').all().map((column) => column.name));
   const companyProjectColumns = new Set(db.prepare('PRAGMA table_info(company_projects)').all().map((column) => column.name));
   const workTaskColumns = new Set(db.prepare('PRAGMA table_info(work_tasks)').all().map((column) => column.name));
@@ -1557,6 +1628,23 @@ export function createRuntimeStore(filePath) {
       state: row.sync_state || 'none',
       syncedAt: row.synced_at,
     },
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  });
+
+  const mapMemoryScenario = (row) => row && ({
+    id: row.id,
+    scope: row.scope,
+    subjectId: row.subject_id,
+    title: row.title,
+    summary: row.summary || '',
+    trigger: row.trigger_text || '',
+    response: row.response_text || '',
+    tags: json(row.tags_json, []),
+    sourceMemoryIds: json(row.source_memory_ids_json, []),
+    authority: row.authority || 'inferred',
+    confidence: Number(row.confidence || 0),
+    status: row.status || 'candidate',
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   });
@@ -3534,6 +3622,8 @@ export function createRuntimeStore(filePath) {
         const provenance = [...json(duplicate.provenance_json, []), ...(input.provenance || [])].slice(-50);
         db.prepare('UPDATE memory_entries SET provenance_json=?, confidence=?, updated_at=? WHERE id=?')
           .run(encode(provenance), Math.max(Number(duplicate.confidence), Number(input.confidence || 0.5)), current, duplicate.id);
+        db.prepare('DELETE FROM memory_entries_fts WHERE memory_id=?').run(duplicate.id);
+        db.prepare('INSERT INTO memory_entries_fts(memory_id,fact) VALUES(?,?)').run(duplicate.id, ftsDocument(input.fact));
         return api.listMemory({ scope: input.scope, subjectId: input.subjectId, limit: 500 }).find((item) => item.id === duplicate.id);
       }
       const id = input.id || `memory_${randomUUID()}`;
@@ -3555,6 +3645,7 @@ export function createRuntimeStore(filePath) {
         input.companyId || '', input.projectId || '', input.authority || 'inferred', encode(input.conflictIds || []),
         current, current,
       );
+      db.prepare('INSERT INTO memory_entries_fts(memory_id,fact) VALUES(?,?)').run(id, ftsDocument(input.fact));
       return api.getMemory(id);
     },
     updateMemory(id, patch) {
@@ -3610,6 +3701,8 @@ export function createRuntimeStore(filePath) {
         patch.conflictIds === undefined ? current.conflicts_json : encode(patch.conflictIds || []),
         timestamp(), id,
       );
+      db.prepare('DELETE FROM memory_entries_fts WHERE memory_id=?').run(id);
+      db.prepare('INSERT INTO memory_entries_fts(memory_id,fact) VALUES(?,?)').run(id, ftsDocument(nextFact));
       return api.getMemory(id);
     },
     touchMemoryRecall(ids = [], recalledAt = timestamp()) {
@@ -3620,7 +3713,82 @@ export function createRuntimeStore(filePath) {
       return unique.length;
     },
     deleteMemory(id) {
+      db.prepare('DELETE FROM memory_entries_fts WHERE memory_id=?').run(id);
       return db.prepare('DELETE FROM memory_entries WHERE id = ?').run(id).changes > 0;
+    },
+    searchMemoryLexical({ query = '', limit = 100 } = {}) {
+      const match = ftsQuery(query);
+      if (!match) return [];
+      return db.prepare(`SELECT memory_id, bm25(memory_entries_fts) AS rank FROM memory_entries_fts WHERE memory_entries_fts MATCH ? ORDER BY rank LIMIT ?`)
+        .all(match, Math.max(1, Math.min(500, Number(limit) || 100)))
+        .map((row, index) => ({ id: row.memory_id, rank: Number(row.rank), position: index + 1 }));
+    },
+    putMemoryScenario(input = {}) {
+      const id = String(input.id || `memory_scenario_${randomUUID()}`);
+      const current = timestamp();
+      if (!['user', 'agent', 'company', 'project', 'vault', 'thread'].includes(input.scope)) throw new Error('Memory scenario scope is invalid.');
+      if (!input.subjectId || !String(input.title || '').trim()) throw new Error('Memory scenario subject and title are required.');
+      const status = input.status || ((['user_confirmed', 'system_verified', 'project_verified'].includes(input.authority) && Number(input.confidence ?? 0.5) >= 0.85) ? 'active' : 'candidate');
+      db.prepare(`INSERT INTO memory_scenarios(id,scope,subject_id,title,summary,trigger_text,response_text,tags_json,source_memory_ids_json,authority,confidence,status,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET title=excluded.title,summary=excluded.summary,trigger_text=excluded.trigger_text,response_text=excluded.response_text,tags_json=excluded.tags_json,source_memory_ids_json=excluded.source_memory_ids_json,authority=excluded.authority,confidence=excluded.confidence,status=excluded.status,updated_at=excluded.updated_at`)
+        .run(id, input.scope, input.subjectId, String(input.title).trim(), String(input.summary || '').trim(), String(input.trigger || '').trim(), String(input.response || '').trim(), encode(input.tags || []), encode(input.sourceMemoryIds || []), input.authority || 'inferred', Math.max(0, Math.min(1, Number(input.confidence ?? 0.5))), status, input.createdAt || current, current);
+      db.prepare('DELETE FROM memory_scenarios_fts WHERE scenario_id=?').run(id);
+      db.prepare('INSERT INTO memory_scenarios_fts(scenario_id,title,summary,trigger_text,response_text,tags) VALUES(?,?,?,?,?,?)')
+        .run(id, ftsDocument(input.title), ftsDocument(input.summary), ftsDocument(input.trigger), ftsDocument(input.response), ftsDocument((input.tags || []).join(' ')));
+      return mapMemoryScenario(db.prepare('SELECT * FROM memory_scenarios WHERE id=?').get(id));
+    },
+    putMemoryRecallOutcome(input = {}) {
+      const id = String(input.id || `memory_recall_${randomUUID()}`);
+      db.prepare(`INSERT INTO memory_recall_outcomes(id,receipt_id,memory_id,scenario_id,thread_id,outcome,correction,replacement_id,actor_type,actor_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(id, input.receiptId || '', input.memoryId || '', input.scenarioId || '', input.threadId || '', input.outcome || 'accepted', input.correction || '', input.replacementId || '', input.actorType || 'user', input.actorId || '', input.createdAt || timestamp());
+      return api.getMemoryRecallOutcome(id);
+    },
+    getMemoryRecallOutcome(id) {
+      const row = db.prepare('SELECT * FROM memory_recall_outcomes WHERE id=?').get(id);
+      return row && { id: row.id, receiptId: row.receipt_id, memoryId: row.memory_id, scenarioId: row.scenario_id, threadId: row.thread_id, outcome: row.outcome, correction: row.correction, replacementId: row.replacement_id, actorType: row.actor_type, actorId: row.actor_id, createdAt: row.created_at };
+    },
+    listMemoryRecallOutcomes({ threadId = '', limit = 100 } = {}) {
+      const args = []; const where = threadId ? 'WHERE thread_id=?' : '';
+      if (threadId) args.push(threadId);
+      args.push(Math.max(1, Math.min(500, Number(limit) || 100)));
+      return db.prepare(`SELECT * FROM memory_recall_outcomes ${where} ORDER BY created_at DESC LIMIT ?`).all(...args).map((row) => ({ id: row.id, receiptId: row.receipt_id, memoryId: row.memory_id, scenarioId: row.scenario_id, threadId: row.thread_id, outcome: row.outcome, correction: row.correction, replacementId: row.replacement_id, actorType: row.actor_type, actorId: row.actor_id, createdAt: row.created_at }));
+    },
+    updateMemoryScenario(id, patch = {}) {
+      const current = mapMemoryScenario(db.prepare('SELECT * FROM memory_scenarios WHERE id=?').get(id));
+      if (!current) return null;
+      return api.putMemoryScenario({ ...current, ...patch, id, createdAt: current.createdAt });
+    },
+    listMemoryScenarios({ scope = '', subjectId = '', status = '', limit = 100 } = {}) {
+      const clauses = [];
+      const args = [];
+      if (scope) { clauses.push('scope=?'); args.push(scope); }
+      if (subjectId) { clauses.push('subject_id=?'); args.push(subjectId); }
+      if (status) { clauses.push('status=?'); args.push(status); }
+      args.push(Math.max(1, Math.min(500, Number(limit) || 100)));
+      return db.prepare(`SELECT * FROM memory_scenarios ${clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''} ORDER BY updated_at DESC LIMIT ?`).all(...args).map(mapMemoryScenario);
+    },
+    putSkillCandidate(input = {}) {
+      const id = String(input.id || `skill_candidate_${randomUUID()}`);
+      const current = timestamp();
+      db.prepare(`INSERT INTO skill_candidates(id,source_experience_id,source_agent_id,title,summary,evidence_json,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET title=excluded.title,summary=excluded.summary,evidence_json=excluded.evidence_json,status=excluded.status,updated_at=excluded.updated_at`)
+        .run(id, input.sourceExperienceId || '', input.sourceAgentId || '', input.title || '', input.summary || '', encode(input.evidence || []), input.status || 'candidate', input.createdAt || current, current);
+      const row = db.prepare('SELECT * FROM skill_candidates WHERE id=?').get(id);
+      return row && { id: row.id, sourceExperienceId: row.source_experience_id, sourceAgentId: row.source_agent_id, title: row.title, summary: row.summary, evidence: json(row.evidence_json, []), status: row.status, createdAt: row.created_at, updatedAt: row.updated_at };
+    },
+    listSkillCandidates({ status = '', limit = 100 } = {}) {
+      const args = []; const where = status ? 'WHERE status=?' : '';
+      if (status) args.push(status);
+      args.push(Math.max(1, Math.min(500, Number(limit) || 100)));
+      return db.prepare(`SELECT * FROM skill_candidates ${where} ORDER BY updated_at DESC LIMIT ?`).all(...args).map((row) => ({ id: row.id, sourceExperienceId: row.source_experience_id, sourceAgentId: row.source_agent_id, title: row.title, summary: row.summary, evidence: json(row.evidence_json, []), status: row.status, createdAt: row.created_at, updatedAt: row.updated_at }));
+    },
+    searchMemoryScenariosLexical({ query = '', limit = 100 } = {}) {
+      const match = ftsQuery(query);
+      if (!match) return [];
+      return db.prepare(`SELECT scenario_id, bm25(memory_scenarios_fts, 0, 2, 1, 3, 1, 1) AS rank FROM memory_scenarios_fts WHERE memory_scenarios_fts MATCH ? ORDER BY rank LIMIT ?`)
+        .all(match, Math.max(1, Math.min(500, Number(limit) || 100)))
+        .map((row, index) => ({ id: row.scenario_id, rank: Number(row.rank), position: index + 1 }));
     },
     putMemoryEvent(input) {
       const key = String(input.idempotencyKey || '').trim();
@@ -3791,7 +3959,7 @@ export function createRuntimeStore(filePath) {
     updateMemoryReview(id, patch = {}) {
       const current = db.prepare('SELECT * FROM memory_review_jobs WHERE id = ?').get(id);
       if (!current) return null;
-      const status = ['queued', 'running', 'completed', 'failed'].includes(patch.status) ? patch.status : current.status;
+      const status = ['queued', 'running', 'completed', 'failed', 'blocked_configuration'].includes(patch.status) ? patch.status : current.status;
       db.prepare(`
         UPDATE memory_review_jobs SET status=?, attempts=?, model_snapshot_json=?, input_json=?, result_json=?, error=?, next_attempt_at=?, completed_at=?, updated_at=? WHERE id=?
       `).run(

@@ -45,6 +45,7 @@ test('summarizes mixed groups without raw tool names', () => {
   assert.equal(summarizeActivityItems(items), '读取了 2 个文件 · 运行了 1 条命令');
   assert.doesNotMatch(summarizeActivityItems(items), /read_file|terminal|调用/);
   assert.equal(summarizeActivityItems([normalizeRunActivityItem({ tool_name: 'web_search', tool_call_id: '4' }, 'completed')]), '访问了网络 1 次');
+  assert.equal(normalizeRunActivityItem({ tool_name: 'frakio_browser_click', tool_call_id: '5' }, 'completed').kind, 'web');
 });
 
 test('transcript normalization restores group status and offsets', () => {

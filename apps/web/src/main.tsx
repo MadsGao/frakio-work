@@ -5,8 +5,8 @@ import type {
   BrowserAnnotation,
   CollaborationMode,
   ConversationOverview,
+  FrakioToolCapabilities,
   HermesAgentTurn,
-  HermesNetworkStatus,
   MessageContext,
   PlanDraft,
   PlanQuestionBatch,
@@ -49,7 +49,8 @@ import {
   SIDEBAR_WIDTH_VERSION,
 } from '../../api/lib/sidebar-width.mjs';
 import { availablePaneMax, createLatestFrameScheduler, normalizePaneWidth, paneWidthFromKey, paneWidthFromPointer } from './pane-resize.mjs';
-import { browserWebviewPool, normalizeBrowserUrl, type BrowserGuest } from './browser-webview-pool';
+import { browserWebviewPool, normalizeBrowserUrl, type BrowserGuest, type BrowserTabSnapshot } from './browser-webview-pool';
+import { installBrowserAgentController } from './browser-agent-controller';
 import {
   activityElapsedMs,
   activityGroupPreview,
@@ -244,6 +245,7 @@ import './settings.css';
 import './ui-tokens.css';
 
 installLocalApiFetchGuard();
+installBrowserAgentController();
 
 const LazyPatchDiff = React.lazy(() => import('@pierre/diffs/react').then((module) => ({ default: module.PatchDiff })));
 
@@ -283,6 +285,9 @@ declare global {
       openDownloadedUpdate?: () => Promise<DesktopUpdateState>;
       onUpdateStateChanged?: (listener: (state: DesktopUpdateState) => void) => () => void;
       browser?: {
+        onAgentCommand: (listener: (value: { requestId: string; action: string; payload?: Record<string, unknown> }) => void) => () => void;
+        respondAgentCommand: (value: { requestId: string; ok: boolean; result?: unknown; error?: string; code?: string }) => void;
+        onOpenTab?: (listener: (value: { url: string }) => void) => () => void;
         onAnnotationCreated: (listener: (value: { annotation: Omit<BrowserAnnotation, 'id' | 'threadId' | 'createdAt'>; evidenceDataUrl?: string }) => void) => () => void;
         onError: (listener: (value: { error?: string }) => void) => () => void;
       };
@@ -301,6 +306,7 @@ type BrowserViewState = {
   annotationMode: BrowserAnnotationMode;
   error?: string;
 };
+type BrowserApprovalRequest = { requestId: string; taskSpaceId: string; tabId: string; ref: string; label: string; risk: string };
 type RightRailTab = 'collaboration' | 'sources' | 'browser' | 'files' | 'review';
 const rightRailTabMeta: Record<RightRailTab, { title: string; detail: string }> = {
   browser: { title: '浏览器', detail: '打开网页预览' },
@@ -1576,6 +1582,15 @@ function App() {
   const [libraryCollapsed, setLibraryCollapsed] = useState(false);
   const [colleagueRailOpen, setColleagueRailOpen] = useState(false);
   const [rightRailTab, setRightRailTab] = useState<RightRailTab>('collaboration');
+  useEffect(() => {
+    const openAgentBrowser = () => {
+      setRightRailTab('browser');
+      setOpenRightRailTabs((current) => current.includes('browser') ? current : [...current, 'browser']);
+      setLibraryCollapsed(false);
+    };
+    window.addEventListener('frakio:browser-agent-active', openAgentBrowser);
+    return () => window.removeEventListener('frakio:browser-agent-active', openAgentBrowser);
+  }, []);
   const [openRightRailTabs, setOpenRightRailTabs] = useState<RightRailTab[]>([]);
   const [collaborationTaskRequest, setCollaborationTaskRequest] = useState<{ id: string; threadId: string; workflowId?: string; taskId?: string } | null>(null);
   const [newTabMenuOpen, setNewTabMenuOpen] = useState(false);
@@ -8273,7 +8288,7 @@ function App() {
             />
           )}
           <aside className="context" aria-hidden={!rightRailOpen}>
-            {rightRailOpen && (rightRailKind === 'colleague' ? (
+            {(rightRailOpen || (rightRailKind === 'resources' && rightRailTab === 'browser' && openRightRailTabs.includes('browser'))) && (rightRailKind === 'colleague' ? (
               <div className="colleague-future-rail">
                 <div className="colleague-future-rail-head"><strong>同事信息</strong><button type="button" className="icon-btn" onClick={() => setColleagueRailOpen(false)} aria-label="关闭右侧栏"><X size={16} /></button></div>
                 <div className="resource-empty">当前没有打开的同事工具。</div>
@@ -11201,7 +11216,7 @@ function dataUrlToBlob(dataUrl: string) {
   return new Blob([values], { type: mime });
 }
 
-const BROWSER_DEFAULT_URL = 'http://localhost:3000/';
+const BROWSER_DEFAULT_URL = 'https://www.bing.com/';
 const BROWSER_MOBILE_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
 
 function BrowserPanel({ thread, onDraftContextChanged }: { thread: Thread | null; onDraftContextChanged: () => void }) {
@@ -11218,6 +11233,9 @@ function BrowserPanel({ thread, onDraftContextChanged }: { thread: Thread | null
   const [ready, setReady] = useState(false);
   const [error, setError] = useState('');
   const [annotationMenuOpen, setAnnotationMenuOpen] = useState(false);
+  const [approvalRequest, setApprovalRequest] = useState<BrowserApprovalRequest | null>(null);
+  const [taskSpace, setTaskSpace] = useState(() => browserWebviewPool.snapshot());
+  const [browserTabs, setBrowserTabs] = useState<BrowserTabSnapshot[]>(() => browserWebviewPool.allTabs());
   const [browserState, setBrowserState] = useState<BrowserViewState>({
     url: BROWSER_DEFAULT_URL, title: '', loading: false, canGoBack: false, canGoForward: false,
     visible: false, annotationMode: 'none', error: '',
@@ -11225,6 +11243,16 @@ function BrowserPanel({ thread, onDraftContextChanged }: { thread: Thread | null
   const [address, setAddress] = useState(BROWSER_DEFAULT_URL);
   threadIdRef.current = thread?.id;
   draftContextChangedRef.current = onDraftContextChanged;
+
+  useEffect(() => browserWebviewPool.subscribe(() => {
+    setTaskSpace(browserWebviewPool.snapshot());
+    setBrowserTabs(browserWebviewPool.allTabs());
+  }), []);
+  useEffect(() => {
+    const onApproval = (event: Event) => setApprovalRequest((event as CustomEvent<BrowserApprovalRequest>).detail);
+    window.addEventListener('frakio:browser-approval-requested', onApproval);
+    return () => window.removeEventListener('frakio:browser-approval-requested', onApproval);
+  }, []);
 
   useLayoutEffect(() => {
     if (!browserBridge || !viewportRef.current) return undefined;
@@ -11266,6 +11294,7 @@ function BrowserPanel({ thread, onDraftContextChanged }: { thread: Thread | null
     const applyResponsiveMode = () => {
       if (!defaultUserAgentRef.current) return;
       const width = viewportWidthRef.current;
+      if (width < 240) return;
       const nextMobileMode = mobileModeRef.current ? width < 800 : width <= 680;
       if (nextMobileMode === mobileModeRef.current) return;
       mobileModeRef.current = nextMobileMode;
@@ -11364,7 +11393,7 @@ function BrowserPanel({ thread, onDraftContextChanged }: { thread: Thread | null
       if (webviewRef.current === webview) webviewRef.current = null;
       setReady(false);
     };
-  }, [browserBridge]);
+  }, [browserBridge, taskSpace.activeTabId]);
 
   useEffect(() => {
     if (document.activeElement !== document.querySelector('.browser-address-input')) setAddress(browserState.url);
@@ -11415,9 +11444,36 @@ function BrowserPanel({ thread, onDraftContextChanged }: { thread: Thread | null
     setAnnotationMode(mode);
     setAnnotationMenuOpen(false);
   };
+  const openTab = () => {
+    const taskSpaceId = `browser-manual-${thread?.id || 'workspace'}`;
+    browserWebviewPool.configureTaskSpace({ id: taskSpaceId, threadId: thread?.id || '', runId: '', owner: 'user', status: 'idle' });
+    browserWebviewPool.createTab({ taskSpaceId, owner: 'user', status: 'idle', url: BROWSER_DEFAULT_URL, activate: true });
+    setAddress(BROWSER_DEFAULT_URL);
+  };
+  const switchTab = (tabId: string) => browserWebviewPool.activate(tabId);
+  const closeTab = (tabId: string) => browserWebviewPool.close(tabId);
+  const changeOwner = (owner: 'agent' | 'user') => browserWebviewPool.configureTaskSpace({ owner, status: owner === 'agent' ? 'agent' : 'waiting_user' });
+  const resolveApproval = (allowed: boolean) => {
+    if (!approvalRequest) return;
+    window.dispatchEvent(new CustomEvent('frakio:browser-approval-resolved', { detail: { requestId: approvalRequest.requestId, allowed } }));
+    setApprovalRequest(null);
+  };
 
   return <div className="workbench-panel browser-panel" role="region" aria-label="浏览器">
     <header className="browser-chrome">
+      <div className="browser-task-row">
+        <div className="browser-tabs" role="tablist" aria-label="浏览器标签页">
+          {browserTabs.map((tab) => <button type="button" role="tab" aria-selected={tab.active} className={`browser-tab${tab.active ? ' active' : ''}`} key={tab.id} onClick={() => switchTab(tab.id)} title={tab.title || tab.url}>
+            <span className={`browser-tab-status ${tab.status}`} aria-hidden="true" />
+            <span>{tab.title || (tab.url === 'about:blank' ? '新标签页' : tab.url)}</span>
+            <X size={11} onClick={(event) => { event.stopPropagation(); closeTab(tab.id); }} aria-label="关闭标签页" />
+          </button>)}
+          <button type="button" className="browser-new-tab" onClick={openTab} aria-label="新建标签页" title="新建标签页"><Plus size={13} /></button>
+        </div>
+        <button type="button" className={`browser-owner-control ${taskSpace.owner}`} onClick={() => changeOwner(taskSpace.owner === 'agent' ? 'user' : 'agent')}>
+          {taskSpace.owner === 'agent' ? <><Bot size={13} />Agent 操作中</> : <><Hand size={13} />用户控制</>}
+        </button>
+      </div>
       <div className="browser-navigation-row">
         <button type="button" className="browser-icon-button" onClick={() => webviewRef.current?.goBack()} disabled={browserDisabled || !browserState.canGoBack} aria-label="后退" title="后退"><ArrowLeft size={15} /></button>
         <button type="button" className="browser-icon-button" onClick={() => webviewRef.current?.goForward()} disabled={browserDisabled || !browserState.canGoForward} aria-label="前进" title="前进"><ChevronRight size={15} /></button>
@@ -11435,6 +11491,11 @@ function BrowserPanel({ thread, onDraftContextChanged }: { thread: Thread | null
         </div>
       </div>
     </header>
+    {approvalRequest && <div className="browser-approval-bar" role="alert">
+      <span><strong>Agent 请求执行网页操作</strong><small>{approvalRequest.label || '确认当前按钮'}</small></span>
+      <button type="button" onClick={() => resolveApproval(false)}>拒绝</button>
+      <button type="button" className="primary" onClick={() => resolveApproval(true)}>允许</button>
+    </div>}
     <div className="browser-viewport" ref={viewportRef} />
     {error && <div className="browser-inline-error" role="alert">{error}</div>}
   </div>;
@@ -14517,7 +14578,8 @@ function MemoryCenterPage({ vaults, agents, models, onOpenModels, onOpenSource }
   const [view, setView] = useState<'recent' | 'active' | 'history'>('recent');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [review, setReview] = useState<{ config: MemoryReviewConfig; status: { running: number; queued: number; failed: number; lastRunAt?: string | null } } | null>(null);
+  const [review, setReview] = useState<{ config: MemoryReviewConfig; status: { running: number; queued: number; failed: number; blockedConfiguration: number; lastRunAt?: string | null; lastError?: string } } | null>(null);
+  const [diagnostics, setDiagnostics] = useState<{ features: { hybridRetrieval: boolean; scenarios: boolean; feedback: boolean; workingState: boolean; contextV3Shadow: boolean; contextV3: boolean }; memory: { accepted: number; candidates: number; scenarios: number; recallOutcomes: number; skillCandidates: number }; review: { queued: number; blockedConfiguration: number; failed: number; lastError: string } } | null>(null);
   const [moving, setMoving] = useState<string>('');
   const [moveTarget, setMoveTarget] = useState('user:default');
   const [syncPreview, setSyncPreview] = useState<{ entry: MemoryLedgerEntry; relativePath: string; diff: string; drifted: boolean } | null>(null);
@@ -14534,12 +14596,14 @@ function MemoryCenterPage({ vaults, agents, models, onOpenModels, onOpenSource }
     setLoading(true);
     setError('');
     try {
-      const [memoryData, configData] = await Promise.all([
+      const [memoryData, configData, diagnosticData] = await Promise.all([
         requestJson<{ entries: MemoryLedgerEntry[] }>(`/api/memory?view=${view}&limit=200`),
-        requestJson<{ config: MemoryReviewConfig; status: { running: number; queued: number; failed: number; lastRunAt?: string | null } }>('/api/memory/config'),
+        requestJson<{ config: MemoryReviewConfig; status: { running: number; queued: number; failed: number; blockedConfiguration: number; lastRunAt?: string | null; lastError?: string } }>('/api/memory/config'),
+        requestJson<{ features: { hybridRetrieval: boolean; scenarios: boolean; feedback: boolean; workingState: boolean; contextV3Shadow: boolean; contextV3: boolean }; memory: { accepted: number; candidates: number; scenarios: number; recallOutcomes: number; skillCandidates: number }; review: { queued: number; blockedConfiguration: number; failed: number; lastError: string } }>('/api/memory/diagnostics'),
       ]);
       setEntries(memoryData.entries || []);
       setReview(configData);
+      setDiagnostics(diagnosticData);
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : 'Memory Ledger 读取失败。');
     } finally {
@@ -14663,8 +14727,14 @@ function MemoryCenterPage({ vaults, agents, models, onOpenModels, onOpenSource }
       <section className="memory-automation-panel">
         <MemoryReviewModelSettings models={models} compact onOpenModels={onOpenModels} />
         <SettingsPanel className="memory-automation-status" ariaLabel="记忆整理状态">
-          <SettingsRow title="整理状态" description={review?.config.enabled ? `当前模型：${review.config.model || '自动使用全局默认模型'} · 超时 ${review.config.timeout}s` : '已关闭自动整理'}>
-            <SettingsStatusValue state={!review?.config.enabled ? '已关闭' : review.status.running ? '整理中' : review.status.queued ? `${review.status.queued} 条等待` : review.status.failed ? `${review.status.failed} 条失败` : '运行正常'} tone={review?.status.failed ? 'warning' : 'ready'} />
+          <SettingsRow title="整理状态" description={review?.status.lastError || (review?.config.enabled ? `当前模型：${review.config.model || '自动使用全局默认模型'} · 超时 ${review.config.timeout}s` : '已关闭自动整理')}>
+            <SettingsStatusValue state={!review?.config.enabled ? '已关闭' : review.status.blockedConfiguration ? '配置阻塞' : review.status.running ? '整理中' : review.status.queued ? `${review.status.queued} 条等待` : review.status.failed ? `${review.status.failed} 条失败` : '运行正常'} tone={review?.status.failed || review?.status.blockedConfiguration ? 'warning' : 'ready'} />
+          </SettingsRow>
+          <SettingsRow title="上下文链路" description={diagnostics ? `长期记忆 ${diagnostics.memory.accepted} 条 · 场景 ${diagnostics.memory.scenarios} 条 · 纠错反馈 ${diagnostics.memory.recallOutcomes} 条` : '正在读取链路状态'}>
+            <SettingsStatusValue state={diagnostics?.features.contextV3 ? 'V3 已启用' : diagnostics?.features.contextV3Shadow ? 'V3 影子验证' : 'V2 稳定通道'} tone={diagnostics?.features.hybridRetrieval && diagnostics?.features.workingState ? 'ready' : 'warning'} />
+          </SettingsRow>
+          <SettingsRow title="长期进化" description={diagnostics ? `混合检索 ${diagnostics.features.hybridRetrieval ? '开启' : '关闭'} · 场景记忆 ${diagnostics.features.scenarios ? '开启' : '关闭'} · 经验 Skill 候选 ${diagnostics.memory.skillCandidates} 条` : '正在读取能力状态'}>
+            <SettingsStatusValue state={diagnostics?.features.feedback ? '反馈闭环已开启' : '反馈闭环已关闭'} tone={diagnostics?.features.feedback ? 'ready' : 'warning'} />
           </SettingsRow>
         </SettingsPanel>
       </section>
@@ -14901,14 +14971,14 @@ function SystemStatusPage({ hermesBootstrap, hermesRuntime, hermesDiagnostics, h
   );
 }
 
-function ToolCapabilitiesPage({ profile, hermesRuntime }: { profile: string; hermesRuntime: HermesRuntimeStatus | null }) {
-  const [networkStatus, setNetworkStatus] = useState<HermesNetworkStatus | null>(null);
+function ToolCapabilitiesPage({ profile: _profile, hermesRuntime }: { profile: string; hermesRuntime: HermesRuntimeStatus | null }) {
+  const [networkStatus, setNetworkStatus] = useState<FrakioToolCapabilities | null>(null);
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState('');
   const load = useCallback(async (refresh = false) => {
     setChecking(true);
     try {
-      const response = await fetch(`/api/hermes/network-status${refresh ? '/refresh' : ''}?profile=${encodeURIComponent(profile || 'default')}`, { method: refresh ? 'POST' : 'GET', headers: refresh ? { 'x-frakio-request': '1' } : undefined });
+      const response = await fetch(`/api/tool-capabilities${refresh ? '/refresh' : ''}`, { method: refresh ? 'POST' : 'GET', headers: refresh ? { 'x-frakio-request': '1' } : undefined });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || '工具能力读取失败。');
       setNetworkStatus(data);
@@ -14918,27 +14988,30 @@ function ToolCapabilitiesPage({ profile, hermesRuntime }: { profile: string; her
     } finally {
       setChecking(false);
     }
-  }, [profile]);
+  }, []);
   useEffect(() => {
     void load();
   }, [load, hermesRuntime?.bridge?.ready]);
-  const detail = (capability: HermesNetworkStatus['search'] | HermesNetworkStatus['browser']) => {
-    if (capability.detail === 'free_provider_ready') return '免费搜索可用，服务繁忙时可能限流';
-    if (capability.detail === 'tool_disabled') return '工具未启用';
-    if (capability.detail === 'provider_not_configured') return '搜索后端未配置';
-    if (capability.detail === 'provider_unavailable') return '已配置后端当前不可用';
-    if (capability.detail === 'browser_cli_missing') return '只读浏览器组件未就绪';
-    return capability.provider ? `${capability.provider} 已就绪` : '已就绪';
+  const detail = (capability: FrakioToolCapabilities['weather']) => {
+    if (capability.ready) return `${capability.provider} · ${capability.latencyMs} ms`;
+    if (capability.detail === 'feature_disabled') return '功能开关已关闭';
+    if (capability.detail === 'provider_timeout') return `${capability.provider} 请求超时`;
+    if (capability.detail === 'provider_rate_limited') return `${capability.provider} 当前限流`;
+    if (capability.detail === 'desktop_browser_disconnected') return '桌面浏览器尚未连接';
+    return `${capability.provider} 当前不可用`;
   };
   const statusDetail = networkStatus?.checkedAt ? `验证于 ${formatTime(networkStatus.checkedAt)}` : checking ? '正在读取验证结果' : '尚未验证';
   return <>
-    <div className="settings-head"><div><h2>工具能力</h2><p className="settings-description">联网与浏览能力按当前 Hermes Profile 保存验证结果。</p></div><button className="secondary-btn" onClick={() => void load(true)} disabled={checking}>{checking ? '检查中' : '检查工具'}</button></div>
+    <div className="settings-head"><div><h2>工具能力</h2><p className="settings-description">Frakio 通过真实请求验证联网与浏览能力，不依赖当前 Agent Runtime。</p></div><button className="secondary-btn" onClick={() => void load(true)} disabled={checking}>{checking ? '检查中' : '检查工具'}</button></div>
     <div className="settings-section-head"><h3>联网与浏览</h3><span className="settings-section-meta">{statusDetail}</span></div>
     <SettingsPanel ariaLabel="联网与浏览工具能力">
-      <SettingsRow title="网页搜索" description="实时信息优先使用搜索；单个免费服务限流不代表本机离线。"><SettingsStatusValue state={checking ? '检查中' : networkStatus?.search.ready ? '可用' : networkStatus ? '未就绪' : '尚未验证'} detail={networkStatus ? detail(networkStatus.search) : statusDetail} tone={networkStatus?.search.ready ? 'ready' : 'warning'} /></SettingsRow>
-      <SettingsRow title="网页浏览" description="搜索失败时使用只读浏览器；目标网站拒绝或超时不代表本机离线。"><SettingsStatusValue state={checking ? '检查中' : networkStatus?.browser.ready ? '可用' : networkStatus ? '未就绪' : '尚未验证'} detail={networkStatus ? detail(networkStatus.browser) : statusDetail} tone={networkStatus?.browser.ready ? 'ready' : 'warning'} /></SettingsRow>
+      <SettingsRow title="天气数据" description="天气查询直接使用结构化数据源，不经过网页搜索。"><SettingsStatusValue state={checking ? '检查中' : networkStatus?.weather.ready ? '可用' : networkStatus ? '未就绪' : '尚未验证'} detail={networkStatus ? detail(networkStatus.weather) : statusDetail} tone={networkStatus?.weather.ready ? 'ready' : 'warning'} /></SettingsRow>
+      <SettingsRow title="网页搜索" description="实时信息通过 Frakio 搜索，并保留结果来源。"><SettingsStatusValue state={checking ? '检查中' : networkStatus?.webSearch.ready ? '可用' : networkStatus ? '未就绪' : '尚未验证'} detail={networkStatus ? detail(networkStatus.webSearch) : statusDetail} tone={networkStatus?.webSearch.ready ? 'ready' : 'warning'} /></SettingsRow>
+      <SettingsRow title="网页读取" description="把公开网页提取为可引用的正文。"><SettingsStatusValue state={checking ? '检查中' : networkStatus?.webRead.ready ? '可用' : networkStatus ? '未就绪' : '尚未验证'} detail={networkStatus ? detail(networkStatus.webRead) : statusDetail} tone={networkStatus?.webRead.ready ? 'ready' : 'warning'} /></SettingsRow>
+      <SettingsRow title="平台搜索" description="Agent Reach 按当前已安装后端路由 GitHub、B站、RSS 等平台。"><SettingsStatusValue state={checking ? '检查中' : networkStatus?.platformSearch.ready ? '可用' : networkStatus ? '未就绪' : '尚未验证'} detail={networkStatus ? `${networkStatus.platformSearch.channels?.length || 0} 个平台后端可用` : statusDetail} tone={networkStatus?.platformSearch.ready ? 'ready' : 'warning'} /></SettingsRow>
+      <SettingsRow title="桌面浏览器" description="动态网页、登录页面和复杂交互由 Frakio 内置浏览器完成。"><SettingsStatusValue state={checking ? '检查中' : networkStatus?.desktopBrowser?.ready ? '可用' : networkStatus ? '未连接' : '尚未验证'} detail={networkStatus?.desktopBrowser ? detail(networkStatus.desktopBrowser) : '等待 Browser Runtime 接入'} tone={networkStatus?.desktopBrowser?.ready ? 'ready' : 'warning'} /></SettingsRow>
     </SettingsPanel>
-    <SettingsInlineNote>Plan 模式允许网页搜索和只读浏览。点击、输入、脚本控制或终端 curl 被拦截时，属于 Plan 安全策略，不是网络故障。</SettingsInlineNote>
+    <SettingsInlineNote>单个搜索服务限流、目标网站拒绝或桌面浏览器未连接，都不会被误报为设备断网。</SettingsInlineNote>
     {error && <div className="form-error">{error}</div>}
   </>;
 }

@@ -13,6 +13,48 @@ export function stripUntrustedMemoryText(value = '') {
     .slice(0, 12000);
 }
 
+export function memoryMessageRole(message = {}) {
+  if (String(message.agentId || '').toLowerCase() === 'user') return 'user';
+  const role = String(message.role || '').trim().toLowerCase().replace(/[\s_-]+/g, ' ');
+  if (role === 'user' || role === 'workspace owner') return 'user';
+  if (role === 'system' || String(message.agentId || '').toLowerCase() === 'system') return 'system';
+  return 'agent';
+}
+
+export function memoryReviewTurnMessages(thread, turnId, kind = 'chat_turn') {
+  const messages = Array.isArray(thread?.messages) ? thread.messages : [];
+  if (kind === 'work_final') {
+    const finalIndex = messages.findLastIndex((message) => message.workFinalWorkflowId && (!turnId || message.turnId === turnId));
+    return messages.slice(Math.max(0, finalIndex < 0 ? messages.length - 12 : finalIndex - 10), finalIndex < 0 ? messages.length : finalIndex + 1);
+  }
+  const turnIndexes = messages.map((message, index) => message.turnId === turnId ? index : -1).filter((index) => index >= 0);
+  if (!turnIndexes.length) return messages.slice(-10);
+  const firstTurnIndex = turnIndexes[0];
+  let userIndex = -1;
+  for (let index = firstTurnIndex; index >= 0; index -= 1) {
+    if (memoryMessageRole(messages[index]) === 'user') {
+      userIndex = index;
+      break;
+    }
+  }
+  const selected = new Set(turnIndexes);
+  if (userIndex >= 0) selected.add(userIndex);
+  return [...selected].sort((left, right) => left - right).map((index) => messages[index]);
+}
+
+export function memoryReviewErrorPolicy(error, attempts = 1) {
+  const message = String(error?.message || error || 'Memory review failed.');
+  const explicitStatus = Number(error?.status || error?.httpStatus || message.match(/(?:HTTP\s*|request failed:\s*|请求失败：)(\d{3})/iu)?.[1] || 0);
+  const code = String(error?.code || '').toUpperCase();
+  if ([401, 402, 403].includes(explicitStatus) || ['AUTHORIZATION_FAILED', 'PAYMENT_REQUIRED', 'MEMORY_REVIEW_CONFIGURATION'].includes(code)) {
+    return { status: 'blocked_configuration', retry: false, delayMs: 0, errorCode: explicitStatus === 402 ? 'payment_required' : 'authorization_failed' };
+  }
+  const transient = [408, 429, 500, 502, 503, 504].includes(explicitStatus)
+    || /timeout|timed out|rate.?limit|temporar|ECONNRESET|ECONNREFUSED|fetch failed/iu.test(message);
+  if (transient && attempts < 3) return { status: 'queued', retry: true, delayMs: 30_000 * (2 ** Math.max(0, attempts - 1)), errorCode: explicitStatus === 429 ? 'rate_limited' : 'transient_failure' };
+  return { status: 'failed', retry: false, delayMs: 0, errorCode: transient ? 'retry_exhausted' : code.toLowerCase() || 'invalid_response' };
+}
+
 export function memoryReviewPrompt({ kind = 'chat_turn', vault = null, existing = [], messages = [] } = {}) {
   const source = messages.map((message) => ({
     id: String(message.id || ''),
@@ -41,8 +83,13 @@ export function parseMemoryReviewOutput(output = '') {
   if (clean.startsWith('```')) clean = clean.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
   const first = clean.indexOf('{');
   const last = clean.lastIndexOf('}');
-  if (first < 0 || last <= first) throw new Error('记忆整理模型没有返回 JSON。');
-  const parsed = JSON.parse(clean.slice(first, last + 1));
+  if (first < 0 || last <= first) throw Object.assign(new Error('记忆整理模型没有返回 JSON。'), { code: 'MEMORY_REVIEW_INVALID_OUTPUT' });
+  let parsed;
+  try {
+    parsed = JSON.parse(clean.slice(first, last + 1));
+  } catch (error) {
+    throw Object.assign(new Error(`记忆整理模型返回的 JSON 无效：${error.message || error}`), { code: 'MEMORY_REVIEW_INVALID_OUTPUT' });
+  }
   const rows = Array.isArray(parsed?.candidates) ? parsed.candidates : [];
   return rows.slice(0, 12).map((row) => ({
     fact: String(row?.fact || '').trim().slice(0, 1600),

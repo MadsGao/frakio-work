@@ -83,12 +83,18 @@ test('state API persists the one-time macOS sidebar width migration', async (t) 
     collaborationV2: true,
     memoryLedger: true,
     memoryRouterV1: true,
+    memoryHybridRetrievalV1: true,
+    memoryScenarioV1: true,
+    memoryFeedbackV1: true,
+    workingStateV1: true,
     libraryV1: true,
     structuredHandoffs: true,
     externalCliChannels: true,
     contextReceiptV2: true,
     contextPacketV2Shadow: true,
     contextPacketV2: true,
+    contextPacketV3Shadow: true,
+    contextPacketV3: true,
     incrementalThreadProjection: true,
     agentContextCursor: true,
     structuredHandoffEnvelope: true,
@@ -102,6 +108,9 @@ test('state API persists the one-time macOS sidebar width migration', async (t) 
     frakioNativeHarness: true,
     frakioMemoryAuthority: false,
     readonlyHarnessPanel: true,
+    frakioNetworkRuntime: true,
+    frakioBrowserRuntime: true,
+    frakioBrowserVisuals: true,
   });
 
   const stored = JSON.parse(await readFile(statePath, 'utf8'));

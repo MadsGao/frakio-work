@@ -1,0 +1,25 @@
+{
+  "id": "colleague-monthly-member-email",
+  "description": "A desensitized replay of a confirmed monthly-member welcome email followed by a short send command.",
+  "query": "嗯，发送",
+  "cursorAfterMessageId": "message-10",
+  "messages": [
+    { "id": "message-1", "agentId": "user", "content": "给member@example.test发一封感谢订阅信，阅读的" },
+    { "id": "message-2", "agentId": "iris", "content": "我先准备邮件预览。" },
+    { "id": "message-3", "agentId": "user", "content": "是月度会员" },
+    { "id": "message-4", "agentId": "iris", "content": "已按月度会员调整。" },
+    { "id": "message-5", "agentId": "user", "content": "开头写你好，我是 Iris，烧麦的助理。" },
+    { "id": "message-6", "agentId": "iris", "content": "你好，我是 Iris，烧麦的助理。感谢你的订阅，已为你开通博客月度会员权限。烧麦的博客 madsgogo.life。" },
+    { "id": "message-7", "agentId": "user", "content": "可以的，确认，以后差不多都这样发" },
+    { "id": "message-8", "agentId": "iris", "content": "已确认正文格式，发送前会使用这一版。" },
+    { "id": "message-9", "agentId": "user", "content": "收件人再确认一次：member@example.test" },
+    { "id": "message-10", "agentId": "iris", "content": "已记录收件人。" },
+    { "id": "message-11", "agentId": "user", "content": "就是月度会员啊" },
+    { "id": "message-12", "agentId": "iris", "content": "对，是月度会员，后面按月度会员处理。" },
+    { "id": "message-13", "agentId": "user", "content": "嗯，发送" }
+  ],
+  "expectations": {
+    "mustContain": ["member@example.test", "月度会员", "已确认正文格式"],
+    "mustNotContain": ["other-project@example.test"]
+  }
+}

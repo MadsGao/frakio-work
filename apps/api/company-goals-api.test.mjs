@@ -147,7 +147,7 @@ test('schema 22 upgrades to schema 25 with goal persistence', async () => {
   legacy.prepare("UPDATE schema_meta SET value='22' WHERE key='schema_version'").run();
   legacy.close();
   const store = createRuntimeStore(databasePath);
-  assert.equal(store.schemaVersion, 30);
+  assert.equal(store.schemaVersion, 32);
   assert.ok(store.migrationBackupPath);
   store.ensureCompany({});
   const goal = store.createCompanyGoal({ title: '持久化目标', metrics: [{ id: 'm1', name: '完成率', current: 1, target: 2, unit: '', weight: 1 }] });

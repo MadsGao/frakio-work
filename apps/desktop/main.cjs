@@ -15,6 +15,7 @@ const { desktopRuntimeTarget } = require('./dev-runtime.cjs');
 const { createDesktopUpdateService } = require('./desktop-update.cjs');
 const { guardProcessOutput } = require('./stdio-guard.cjs');
 const { installBrowserWebviewSecurity, registerBrowserWebviewIpc } = require('./browser-webview.cjs');
+const { createBrowserBroker, registerBrowserBrokerIpc } = require('./browser-broker.cjs');
 const { authPromptForMode, authRevocationTarget, buildLogoutUrl, callbackKey, callbackState, canRestoreAuthSession, createAuthSessionRefreshCoordinator, createPkce, findAuthCallback, isLogoutCallback, isPendingAuthValid, parseAuthCallback, parseLogoutCallback, toPublicAuthState } = require('./desktop-auth.cjs');
 const { createAuthLoopbackServer } = require('./desktop-auth-loopback.cjs');
 const { cloudAuthorizationParams, cloudTokenResourceParams, createCloudClient, createPublicCloudClient, createCloudProxy } = require('./desktop-cloud.cjs');
@@ -49,6 +50,8 @@ const logsDir = path.join(userHome, 'logs');
 const desktopLogPath = path.join(logsDir, 'desktop.log');
 const apiLogPath = path.join(logsDir, 'api.log');
 const managedServicePath = path.join(userHome, 'runtime', 'service.json');
+const browserBroker = createBrowserBroker({ home: userHome, getWindow: () => mainWindow });
+registerBrowserBrokerIpc(ipcMain, browserBroker);
 const desktopSessionSecretPath = path.join(userHome, 'runtime', 'desktop-session-secret');
 const SERVICE_PROTOCOL = 1;
 const AUTH_ENDPOINT = 'https://auth.frakio.com';
@@ -1225,6 +1228,7 @@ app.whenReady().then(async () => {
   loadPendingAuth();
   if (pendingAuthCallback) handleProtocolCallback(pendingAuthCallback);
   ensureLogsDir();
+  await browserBroker.start();
   await startCloudProxy();
   nativeTheme.themeSource = 'system';
   nativeTheme.on('updated', () => {
@@ -1259,5 +1263,6 @@ app.on('will-quit', async (event) => {
     await stopApi();
     app.exit(0);
   }
+  await browserBroker.stop().catch(() => {});
   if (cloudProxy) await cloudProxy.close().catch(() => {});
 });

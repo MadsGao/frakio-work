@@ -84,9 +84,8 @@ function installBrowserWebviewSecurity(getWindow) {
           notifyHost(getWindow, '已阻止非网页协议。');
           return { action: 'deny' };
         }
-        void guestContents.loadURL(url).catch((error) => {
-          notifyHost(getWindow, error?.message || '网页打开失败。');
-        });
+        const window = getWindow?.();
+        if (window && !window.isDestroyed()) window.webContents.send('frakio:browser-open-tab', { url });
         return { action: 'deny' };
       });
       guestContents.on('will-navigate', (event, url) => {

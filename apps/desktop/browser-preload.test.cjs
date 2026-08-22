@@ -12,4 +12,6 @@ test('browser preload keeps annotation overlays without frame masks', () => {
   assert.match(preload, /\.box\s*\{[^}]*pointer-events:\s*none/);
   assert.match(preload, /\.editor\s*\{[^}]*pointer-events:\s*auto/);
   assert.match(preload, /ipcRenderer\.send\('frakio:browser-annotation'/);
+  assert.match(preload, /frakio-browser:agent-visual/);
+  assert.match(preload, /agent-cursor/);
 });

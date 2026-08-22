@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { routeMemoryCandidate } from './router.mjs';
+import { createScenarioMemoryService } from './scenarios.mjs';
 
 function stableKey(parts) {
   return createHash('sha256').update(parts.map((value) => String(value || '')).join('\0')).digest('hex');
 }
 
 export function createMemoryService({ ledger, store }) {
+  const scenarios = createScenarioMemoryService({ store });
   function event(type, memoryId, input = {}) {
     return store.putMemoryEvent({
       idempotencyKey: input.idempotencyKey || stableKey([type, memoryId, input.actorType, input.actorId, input.revision, input.reason]),
@@ -67,6 +69,7 @@ export function createMemoryService({ ledger, store }) {
       const selection = ledger.packetWithReceipt(input);
       if (selection.entries.length) store.touchMemoryRecall(selection.entries.map((entry) => entry.id));
       const revision = store.memoryRevision();
+      const scenarioSelection = scenarios.search({ ...input, limit: Math.min(8, Number(input.scenarioLimit || 8)) });
       const receipt = input.threadId ? store.putMemoryReceipt({
         id: input.receiptId || `memory_receipt_${randomUUID()}`,
         threadId: input.threadId,
@@ -75,10 +78,45 @@ export function createMemoryService({ ledger, store }) {
         agentId: input.agentId || '',
         query: input.query || '',
         memoryRevision: revision,
-        included: selection.entries.map((entry) => ({ id: entry.id, scope: entry.scope, kind: entry.kind, reason: 'scope_match' })),
+        included: [
+          ...selection.entries.map((entry) => ({ id: entry.id, scope: entry.scope, kind: entry.kind, reason: 'hybrid_rank' })),
+          ...scenarioSelection.scenarios.map((entry) => ({ id: entry.id, scope: entry.scope, kind: 'scenario', reason: 'hybrid_rank' })),
+        ],
         excluded: selection.excluded,
       }) : null;
-      return { ...selection, revision, receipt };
+      return { ...selection, scenarios: scenarioSelection.scenarios, scenarioRetrievalTrace: scenarioSelection.retrievalTrace, revision, receipt };
+    },
+    recordRecallOutcome(input = {}) {
+      const outcome = ['accepted', 'corrected', 'rejected'].includes(input.outcome) ? input.outcome : 'accepted';
+      const targetId = String(input.memoryId || input.scenarioId || '');
+      if (!targetId) throw new Error('A recalled memory or scenario is required.');
+      let replacement = null;
+      if (outcome === 'corrected') {
+        if (input.memoryId) {
+          const current = store.getMemory(input.memoryId);
+          if (!current) throw new Error('The recalled memory does not exist.');
+          ledger.pause(input.memoryId);
+          const sourceHash = stableKey(['recall-correction', input.memoryId, input.correction]);
+          replacement = ledger.propose({
+            ...current,
+            fact: input.correction,
+            origin: 'user',
+            authority: 'user_confirmed',
+            confidence: 0.95,
+            sourceHash,
+            supersedesId: input.memoryId,
+            reason: 'User corrected recalled memory',
+            statusReason: 'correction_waiting_confirmation',
+          });
+          replacement = store.updateMemory(replacement.id, { sourceMessageId: input.sourceMessageId || '', sourceRuntimeId: input.sourceRuntimeId || '', createdRevision: store.memoryRevision() });
+          event('memory.proposed', replacement.id, { idempotencyKey: `recall-correction:${sourceHash}`, actorType: 'user', actorId: input.actorId || 'default', payload: { supersedesId: input.memoryId, correction: true } });
+        } else if (input.scenarioId) {
+          scenarios.pause(input.scenarioId);
+          replacement = scenarios.propose({ ...input, title: input.replacementTitle || input.correction, summary: input.correction, response: input.replacementResponse || input.correction, userConfirmed: true, confidence: 0.95, authority: 'user_confirmed' });
+        }
+      }
+      const recorded = store.putMemoryRecallOutcome({ ...input, outcome, replacementId: replacement?.id || '' });
+      return { ...recorded, replacement };
     },
     confirm(id, input = {}) {
       const entry = ledger.accept(id, { confidence: input.confidence, supersedesId: input.supersedesId || null });
@@ -126,5 +164,6 @@ export function createMemoryService({ ledger, store }) {
     events(memoryId = '', limit = 100) {
       return store.listMemoryEvents({ memoryId, limit });
     },
+    scenarios,
   };
 }

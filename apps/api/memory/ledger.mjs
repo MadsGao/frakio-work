@@ -9,9 +9,9 @@ function isCurrentlyValid(entry, at = Date.now()) {
 }
 
 export function createMemoryLedger({ store }) {
-  function scopedEntries({ userId = 'default', agentId = '', companyId = 'company_default', projectId = '', vaultId = '', workspaceId = '', threadId = '', query = '', limit = 24 } = {}) {
+  function scopedEntries({ userId = 'default', agentId = '', companyId = 'company_default', projectId = '', vaultId = '', workspaceId = '', threadId = '', query = '', semantic = [], limit = 24 } = {}) {
     const projectSubjectId = vaultId || workspaceId;
-    const read = (scope, subjectId) => subjectId ? store.listMemory({ scope, subjectId, query, limit: 500 }) : [];
+    const read = (scope, subjectId) => subjectId ? store.listMemory({ scope, subjectId, limit: 500 }) : [];
     const candidates = [
       ...read('user', userId),
       ...read('agent', agentId),
@@ -41,9 +41,12 @@ export function createMemoryLedger({ store }) {
       seen.add(key);
       return true;
     }).sort((left, right) => right.confidence - left.confidence || (scopeRank[right.scope] || 0) - (scopeRank[left.scope] || 0) || right.updatedAt.localeCompare(left.updatedAt));
-    const entries = eligible.slice(0, limit);
-    for (const entry of eligible.slice(limit)) excluded.push({ id: entry.id, reason: 'context_limit' });
-    return { entries, excluded };
+    const allowed = new Set(eligible.map((entry) => entry.id));
+    const lexical = query ? store.searchMemoryLexical({ query, limit: 500 }).filter((item) => allowed.has(item.id)) : [];
+    const ranked = rankMemoryCandidates(eligible, { query, lexical, semantic: semantic.filter((item) => allowed.has(item.id)), limit });
+    const includedIds = new Set(ranked.entries.map((entry) => entry.id));
+    for (const entry of eligible) if (!includedIds.has(entry.id)) excluded.push({ id: entry.id, reason: query ? 'retrieval_rank' : 'context_limit' });
+    return { entries: ranked.entries, excluded, retrievalTrace: { query, candidateCount: eligible.length, lexicalCount: lexical.length, semanticCount: semantic.length, ranked: ranked.trace } };
   }
 
   return {
@@ -103,3 +106,4 @@ export function createMemoryLedger({ store }) {
     },
   };
 }
+import { rankMemoryCandidates } from './retrieval.mjs';

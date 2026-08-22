@@ -386,7 +386,7 @@ test('schema 24 upgrades to schema 30 and preserves legacy projects', async () =
   legacy.close();
 
   const store = createRuntimeStore(databasePath);
-  assert.equal(store.schemaVersion, 30);
+  assert.equal(store.schemaVersion, 32);
   assert.ok(store.migrationBackupPath);
   store.ensureCompany({});
   const employee = store.upsertEmployee({ agentId: 'lead', name: 'Lead', profile: { capacity: 100 } });

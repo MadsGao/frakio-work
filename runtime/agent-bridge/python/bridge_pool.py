@@ -66,6 +66,11 @@ _PLAN_INVESTIGATION_TOOLS = {
     "web_search",
     "web_extract",
     "web_fetch",
+    "frakio_network_status",
+    "frakio_weather_forecast",
+    "frakio_web_search",
+    "frakio_web_read",
+    "frakio_platform_search",
     "browser_navigate",
     "browser_snapshot",
     "browser_scroll",
@@ -95,6 +100,8 @@ _PLAN_BROWSER_INTERACTION_TOOLS = {
     "browser_click",
     "browser_type",
     "browser_press",
+    "frakio_browser_click",
+    "frakio_browser_fill",
 }
 _PLAN_BROWSER_PERSISTENT_EFFECT_PATTERN = re.compile(
     r"(?:password|passcode|otp|login|log[ _-]?in|sign[ _-]?in|auth|oauth|upload|download|"
@@ -107,6 +114,7 @@ _VERIFIED_WORKBENCH_MCP_SERVERS = {
     "hermes_workbench_use",
     "hermes_workbench_api",
 }
+_FRAKIO_DISABLED_HERMES_TOOLSETS = ["web_tools", "browser_tools"]
 _MCP_TOOL_NAME_PATTERN = re.compile(
     r"mcp__(?P<server>[a-zA-Z0-9][a-zA-Z0-9_-]*)__"
     r"(?P<tool>[a-zA-Z0-9][a-zA-Z0-9_-]*)"
@@ -168,7 +176,7 @@ def _safe_plan_browser_interaction(tool_name: str, args: Any) -> bool:
     payload = args if isinstance(args, dict) else {}
     if str(payload.get("effect") or "").strip() == "persistent_mutation":
         return False
-    research_content_keys = {"text", "value", "content", "query"} if tool_name == "browser_type" else set()
+    research_content_keys = {"text", "value", "content", "query"} if tool_name in {"browser_type", "frakio_browser_fill"} else set()
     target_payload = {key: value for key, value in payload.items() if key not in research_content_keys}
     searchable = json.dumps(target_payload, ensure_ascii=False, sort_keys=True)
     return _PLAN_BROWSER_PERSISTENT_EFFECT_PATTERN.search(searchable) is None
@@ -520,6 +528,10 @@ class AgentPool:
                     reasoning_config=_load_reasoning_config(),
                     service_tier=_load_service_tier(),
                     enabled_toolsets=_load_enabled_toolsets(),
+                    # Frakio owns the network/browser surface for this bridge.
+                    # Keep Hermes' legacy tools installed for compatibility, but
+                    # never expose them beside the Frakio MCP tools.
+                    disabled_toolsets=_FRAKIO_DISABLED_HERMES_TOOLSETS,
                     platform=_bridge_platform(),
                     session_id=session_id,
                     session_db=self._db.get_for_profile(profile),

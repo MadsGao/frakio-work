@@ -7,6 +7,8 @@ let highlight;
 let selection;
 let editor;
 let editorInput;
+let agentCursor;
+let agentRipple;
 
 function ensureOverlay() {
   if (host?.isConnected) return;
@@ -24,6 +26,12 @@ function ensureOverlay() {
     button { border: 0; border-radius: 6px; padding: 7px 11px; color: #4b5563; background: #f1f3f5; font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
     button.primary { color: white; background: #1687ff; }
     .marker { position: fixed; display: grid; place-items: center; width: 24px; height: 24px; border: 2px solid white; border-radius: 50%; color: white; background: #1687ff; box-shadow: 0 2px 8px rgb(0 0 0 / 22%); pointer-events: none; font: 700 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    .agent-cursor { position: fixed; left: 0; top: 0; width: 18px; height: 24px; display: none; pointer-events: none; transform: translate3d(0,0,0); transition: transform 180ms cubic-bezier(.2,.8,.2,1); filter: drop-shadow(0 2px 3px rgb(0 0 0 / 28%)); }
+    .agent-cursor::before { content: ''; display: block; width: 0; height: 0; border-top: 18px solid #1687ff; border-right: 11px solid transparent; transform: rotate(-12deg); }
+    .agent-cursor::after { content: 'AI'; position: absolute; left: 9px; top: 12px; padding: 2px 4px; border-radius: 4px; color: white; background: #1687ff; font: 700 9px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    .agent-ripple { position: fixed; width: 12px; height: 12px; display: none; border: 2px solid #1687ff; border-radius: 50%; pointer-events: none; transform: translate(-50%, -50%) scale(.35); opacity: 1; }
+    .agent-ripple.run { display: block; animation: agent-click 420ms ease-out forwards; }
+    @keyframes agent-click { to { transform: translate(-50%, -50%) scale(3); opacity: 0; } }
   `;
   highlight = document.createElement('div');
   highlight.className = 'box';
@@ -48,7 +56,11 @@ function ensureOverlay() {
   });
   actions.append(cancel, save);
   editor.append(editorInput, actions);
-  shadow.append(style, highlight, selection, editor);
+  agentCursor = document.createElement('div');
+  agentCursor.className = 'agent-cursor';
+  agentRipple = document.createElement('div');
+  agentRipple.className = 'agent-ripple';
+  shadow.append(style, highlight, selection, editor, agentCursor, agentRipple);
   document.documentElement.appendChild(host);
 }
 
@@ -197,8 +209,31 @@ function updateMode(mode) {
   document.documentElement.style.cursor = state.mode === 'element' ? 'crosshair' : state.mode === 'region' ? 'crosshair' : '';
 }
 
+function showAgentVisual(value = {}) {
+  ensureOverlay();
+  const x = Math.max(0, Number(value.x || 0));
+  const y = Math.max(0, Number(value.y || 0));
+  if (value.rect && highlight) showBox(highlight, value.rect);
+  if (agentCursor) {
+    agentCursor.style.display = 'block';
+    agentCursor.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+  }
+  if (value.type === 'click' && agentRipple) {
+    agentRipple.classList.remove('run');
+    agentRipple.style.left = `${x}px`;
+    agentRipple.style.top = `${y}px`;
+    void agentRipple.offsetWidth;
+    agentRipple.classList.add('run');
+  }
+  setTimeout(() => {
+    if (highlight) highlight.style.display = 'none';
+    if (agentCursor) agentCursor.style.display = 'none';
+  }, value.type === 'scroll' ? 320 : 900);
+}
+
 window.addEventListener('DOMContentLoaded', ensureOverlay, { once: true });
 window.addEventListener('pointermove', onPointerMove, true);
 window.addEventListener('pointerdown', onPointerDown, true);
 window.addEventListener('pointerup', onPointerUp, true);
 ipcRenderer.on('frakio-browser:set-mode', (_event, mode) => updateMode(mode));
+ipcRenderer.on('frakio-browser:agent-visual', (_event, value) => showAgentVisual(value));

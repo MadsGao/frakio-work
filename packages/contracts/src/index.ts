@@ -1770,6 +1770,26 @@ export type HermesNetworkStatus = {
   verificationState?: 'verified';
 };
 
+export type FrakioNetworkCapabilityStatus = {
+  ready: boolean;
+  provider: string;
+  detail: string;
+  latencyMs: number;
+  checkedAt: string;
+  channels?: Array<{ id: string; backend: string }>;
+};
+
+export type FrakioToolCapabilities = {
+  onlineReadReady: boolean;
+  weather: FrakioNetworkCapabilityStatus;
+  webSearch: FrakioNetworkCapabilityStatus;
+  webRead: FrakioNetworkCapabilityStatus;
+  platformSearch: FrakioNetworkCapabilityStatus;
+  desktopBrowser?: FrakioNetworkCapabilityStatus;
+  features?: { frakioNetworkRuntime: boolean; frakioBrowserRuntime: boolean; frakioBrowserVisuals: boolean };
+  checkedAt: string;
+};
+
 export type CollaborationWorkflowStatus = 'draft' | 'pending_confirmation' | 'active' | 'paused' | 'completed' | 'failed' | 'cancelled' | 'archived';
 export type CollaborationTaskStatus = 'pending_confirmation' | 'ready' | 'waiting_dependency' | 'running' | 'waiting_input' | 'review' | 'completed' | 'failed' | 'paused' | 'cancelled';
 export type CollaborationTaskActivityPhase = 'queued' | 'waiting_dependency' | 'running' | 'waiting_input' | 'completed' | 'failed' | 'paused' | 'cancelled';

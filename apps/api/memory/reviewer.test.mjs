@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { memoryReviewPrompt, parseMemoryReviewOutput, reviewCandidateDecision, stripUntrustedMemoryText } from './reviewer.mjs';
+import { memoryMessageRole, memoryReviewErrorPolicy, memoryReviewPrompt, memoryReviewTurnMessages, parseMemoryReviewOutput, reviewCandidateDecision, stripUntrustedMemoryText } from './reviewer.mjs';
 
 test('memory review input removes code blocks and quoted material', () => {
   const clean = stripUntrustedMemoryText('用户正文\n> 引用中的 @Agent\n```js\nconst apiKey = "secret"\n```');
@@ -42,4 +42,30 @@ test('review prompt sends compact structured sources without hidden reasoning', 
   assert.match(prompt.instructions, /只返回 JSON/);
   assert.match(prompt.input, /记住我喜欢中文/);
   assert.doesNotMatch(prompt.input, /reasoning/iu);
+});
+
+test('Workspace Owner is normalized as a user and review input is isolated to one turn', () => {
+  const messages = [
+    { id: 'old-user', agentId: 'user', role: 'Workspace Owner', content: '旧请求' },
+    { id: 'old-agent', agentId: 'iris', role: 'Agent', content: '旧回复', turnId: 'turn-old' },
+    { id: 'current-user', agentId: 'user', role: 'Workspace Owner', content: '记住我喜欢简短回答' },
+    { id: 'current-agent', agentId: 'iris', role: 'Agent', content: '收到', turnId: 'turn-current' },
+  ];
+  assert.equal(memoryMessageRole(messages[2]), 'user');
+  assert.deepEqual(memoryReviewTurnMessages({ messages }, 'turn-current').map((message) => message.id), ['current-user', 'current-agent']);
+});
+
+test('memory review error policy blocks configuration errors and retries transient errors exponentially', () => {
+  assert.deepEqual(memoryReviewErrorPolicy(Object.assign(new Error('request failed'), { status: 402 }), 1), {
+    status: 'blocked_configuration', retry: false, delayMs: 0, errorCode: 'payment_required',
+  });
+  assert.deepEqual(memoryReviewErrorPolicy(Object.assign(new Error('rate limited'), { status: 429 }), 2), {
+    status: 'queued', retry: true, delayMs: 60000, errorCode: 'rate_limited',
+  });
+  assert.equal(memoryReviewErrorPolicy(Object.assign(new Error('timeout'), { status: 504 }), 3).status, 'failed');
+});
+
+test('invalid review JSON carries a stable error code for one correction attempt', () => {
+  assert.throws(() => parseMemoryReviewOutput('not-json'), { code: 'MEMORY_REVIEW_INVALID_OUTPUT' });
+  assert.throws(() => parseMemoryReviewOutput('{broken}'), { code: 'MEMORY_REVIEW_INVALID_OUTPUT' });
 });

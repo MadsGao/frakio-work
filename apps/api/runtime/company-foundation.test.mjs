@@ -17,7 +17,7 @@ test('schema 27 persists idempotent company events and recoverable outbox work',
   legacy.close();
 
   const store = createRuntimeStore(databasePath);
-  assert.equal(store.schemaVersion, 30);
+  assert.equal(store.schemaVersion, 32);
   assert.ok(store.migrationBackupPath);
   await access(store.migrationBackupPath);
 

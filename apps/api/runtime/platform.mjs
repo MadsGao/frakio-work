@@ -258,7 +258,7 @@ export function createRuntimePlatform({ store, registry, packageManager = null, 
       lifecycleState: existing?.nativeSessionId ? 'restoring' : checkpointCandidate ? 'recovering' : 'opening',
       resumeStrategy: checkpointCandidate ? 'handoff_resumed' : existing?.nativeSessionId ? '' : 'new_session',
     });
-    if (input.state?.features?.agentContextCursor !== false && packet.schemaVersion === 2) {
+    if (input.state?.features?.agentContextCursor !== false && packet.schemaVersion >= 2) {
       store.upsertAgentContextCursor({
         threadId: input.threadId,
         agentId: input.agent.id,

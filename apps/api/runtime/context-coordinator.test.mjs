@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { createContextCoordinator, contextThresholds, estimateContextTokens } from './context-coordinator.mjs';
+import { COMPACTION_INSTRUCTIONS, compactionInput, createContextCoordinator, contextThresholds, estimateContextTokens } from './context-coordinator.mjs';
 import { createRuntimeStore } from './store.mjs';
 
 async function fixture(prefix) {
@@ -19,6 +19,13 @@ test('context thresholds reserve output space and cap record estimation', () => 
   assert.equal(thresholds.hardThreshold, 72_000);
   const records = Array.from({ length: 600 }, (_, index) => ({ role: 'user', content: 'x'.repeat(100), cursor: index + 1 }));
   assert.ok(estimateContextTokens(records) <= 20_000);
+});
+
+test('portable checkpoints receive conversation records, never identity, Working State, or long-term memory', () => {
+  const input = compactionInput([{ cursor: 1, role: 'user', content: 'continue the task' }]);
+  assert.match(input, /continue the task/);
+  assert.doesNotMatch(input, /identity|workingState|scenarioMemory/);
+  assert.match(COMPACTION_INSTRUCTIONS, /Do not summarize the Agent identity, personality, permissions, project rules or long-term memory/);
 });
 
 test('compaction persists a portable checkpoint and emits one lifecycle', async (t) => {

@@ -19661,6 +19661,24 @@ body:has(.mac-desktop-shell) :is(.provider-model-menu, .mention-menu, .provider-
 
 .browser-panel { display: flex; }
 .browser-chrome { position: relative; z-index: 1; flex: 0 0 auto; border-bottom: 1px solid var(--mac-border, #ecefed); color: var(--mac-text, #252a28); background: var(--mac-surface, #fff); }
+.browser-task-row { display: flex; align-items: center; gap: 6px; min-height: 34px; padding: 5px 8px 0; border-bottom: 1px solid color-mix(in srgb, var(--mac-border, #ecefed) 72%, transparent); }
+.browser-tabs { display: flex; flex: 1; align-items: end; gap: 3px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.browser-tabs::-webkit-scrollbar { display: none; }
+.browser-tab, .browser-new-tab, .browser-owner-control { border: 0; color: var(--mac-muted, #67716d); background: transparent; font: inherit; cursor: pointer; }
+.browser-tab { display: grid; grid-template-columns: 7px minmax(0, 1fr) 12px; align-items: center; gap: 5px; width: min(148px, 34vw); height: 28px; padding: 0 7px; border: 1px solid transparent; border-bottom: 0; border-radius: 6px 6px 0 0; }
+.browser-tab > span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.browser-tab.active { border-color: var(--mac-border, #dfe4e1); color: var(--mac-text, #252a28); background: var(--mac-surface, #fff); }
+.browser-tab-status { width: 6px; height: 6px; border-radius: 50%; background: #9aa39f; }
+.browser-tab-status.loading { background: #d49516; }
+.browser-tab-status.agent { background: #1687ff; box-shadow: 0 0 0 2px rgb(22 135 255 / 14%); }
+.browser-tab-status.waiting_user { background: #d97706; }
+.browser-tab-status.completed { background: #14865c; }
+.browser-tab-status.failed { background: #c2413b; }
+.browser-new-tab { display: grid; place-items: center; width: 26px; height: 26px; flex: 0 0 26px; border-radius: 5px; }
+.browser-new-tab:hover { background: var(--mac-hover, #f1f4f2); }
+.browser-owner-control { display: inline-flex; align-items: center; gap: 5px; height: 25px; flex: 0 0 auto; padding: 0 7px; border-radius: 5px; font-size: 11px; }
+.browser-owner-control.agent { color: #0868c4; background: rgb(22 135 255 / 9%); }
+.browser-owner-control.user { color: #8a5708; background: rgb(217 119 6 / 10%); }
 .browser-navigation-row { display: grid; grid-template-columns: 28px 28px 28px minmax(0, 1fr) 28px; align-items: center; gap: 3px; min-height: 45px; padding: 7px 8px; }
 .browser-icon-button { display: grid; width: 28px; height: 28px; place-items: center; border: 0; border-radius: 6px; padding: 0; color: var(--mac-muted, #68716d); background: transparent; }
 .browser-icon-button:hover:not(:disabled), .browser-icon-button:focus-visible { color: var(--mac-text, #252a28); background: var(--mac-control-hover, #eef0ef); outline: none; }
@@ -19675,6 +19693,12 @@ body:has(.mac-desktop-shell) :is(.provider-model-menu, .mention-menu, .provider-
 .browser-annotation-menu button:hover, .browser-annotation-menu button:focus-visible { color: var(--mac-text, #252a28); background: var(--mac-control-hover, #eef0ef); outline: none; }
 .browser-annotation-menu button.active { color: var(--mac-surface, #fff); background: var(--mac-text, #252a28); }
 .browser-viewport { position: relative; min-width: 0; min-height: 0; flex: 1; overflow: hidden; background: #fff; }
+.browser-approval-bar { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 6px; padding: 7px 8px; border-bottom: 1px solid #ead9b7; color: #5e4312; background: #fff9ed; }
+.browser-approval-bar span { display: grid; min-width: 0; gap: 1px; }
+.browser-approval-bar strong { font-size: 11px; font-weight: 650; }
+.browser-approval-bar small { overflow: hidden; color: #7c6843; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.browser-approval-bar button { height: 25px; border: 1px solid #d8c59f; border-radius: 5px; padding: 0 8px; color: #5e4312; background: #fff; font: inherit; font-size: 10px; cursor: pointer; }
+.browser-approval-bar button.primary { border-color: #2f6f55; color: #fff; background: #2f6f55; }
 .browser-viewport [data-frakio-browser-wrapper], .browser-viewport [data-frakio-browser-webview] { min-width: 0; min-height: 0; }
 body.resizing-columns [data-frakio-browser-wrapper], body.resizing-columns [data-frakio-browser-webview] { pointer-events: none; }
 .browser-inline-error { flex: 0 0 auto; border-top: 1px solid #f0d8d4; padding: 7px 9px; color: #9e443b; background: #fff6f4; font-size: 10px; }

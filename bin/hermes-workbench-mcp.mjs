@@ -4,6 +4,12 @@ const profile = String(process.env.HERMES_WORKBENCH_PROFILE || 'default');
 const toolset = String(process.env.HERMES_WORKBENCH_MCP_TOOLSET || process.argv[2] || 'use').toLowerCase();
 const protocolVersion = 3;
 let sessionCookie = '';
+const runtimeContext = Object.freeze({
+  runId: String(process.env.FRAKIO_WORKBENCH_RUN_ID || ''),
+  threadId: String(process.env.FRAKIO_WORKBENCH_THREAD_ID || ''),
+  agentId: String(process.env.FRAKIO_WORKBENCH_AGENT_ID || ''),
+  runtimeId: String(process.env.FRAKIO_WORKBENCH_RUNTIME_ID || ''),
+});
 
 const apiCatalog = [
   { method: 'GET', path: '/api/state', description: 'Frakio Work UI state and integrations' },
@@ -59,9 +65,127 @@ const toolsBySet = {
   use: [
     { name: 'hermes_workbench_protocol_get', description: 'Return the Frakio Workbench MCP protocol version and collaboration capabilities.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
     {
+      name: 'frakio_network_status',
+      description: 'Check Frakio weather, web search, and webpage reading providers using real lightweight requests. This status is independent of Hermes web tools.',
+      inputSchema: { type: 'object', properties: { refresh: { type: 'boolean' } }, additionalProperties: false },
+    },
+    {
+      name: 'frakio_weather_forecast',
+      description: 'Get a structured weather forecast for a place. Prefer this over web search for current or future weather. Include city or district context when a neighborhood name is ambiguous.',
+      inputSchema: { type: 'object', properties: { location: { type: 'string' }, days: { type: 'integer', minimum: 1, maximum: 16 } }, required: ['location'], additionalProperties: false },
+    },
+    {
+      name: 'frakio_web_search',
+      description: 'Search the public web through Frakio and return normalized results with source URLs. Use for current facts and discovery, then read the most relevant sources.',
+      inputSchema: { type: 'object', properties: { query: { type: 'string' }, numResults: { type: 'integer', minimum: 1, maximum: 10 } }, required: ['query'], additionalProperties: false },
+    },
+    {
+      name: 'frakio_web_read',
+      description: 'Read a public HTTP or HTTPS webpage through Frakio and return clean Markdown. Private network targets and credential-bearing URLs are rejected.',
+      inputSchema: { type: 'object', properties: { url: { type: 'string' }, maxChars: { type: 'integer', minimum: 1000, maximum: 100000 } }, required: ['url'], additionalProperties: false },
+    },
+    {
+      name: 'frakio_platform_search',
+      description: 'Search a supported platform through Frakio and Agent Reach routing. Stable adapters currently include GitHub, Bilibili, V2EX site search, and direct RSS/Atom reading. If a login-backed platform has no active backend, use the Frakio browser fallback.',
+      inputSchema: { type: 'object', properties: { platform: { type: 'string' }, query: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 10 } }, required: ['platform', 'query'], additionalProperties: false },
+    },
+    {
+      name: 'frakio_browser_open',
+      description: 'Open a public HTTP or HTTPS page in the visible Frakio desktop browser. Use only when structured data, search, and webpage reading cannot complete the task or the page requires interaction.',
+      inputSchema: { type: 'object', properties: { url: { type: 'string' }, reuse: { type: 'boolean' } }, required: ['url'], additionalProperties: false },
+    },
+    {
+      name: 'frakio_browser_snapshot',
+      description: 'Read the active Frakio browser tab and receive page text plus short-lived element refs. Take a new snapshot after navigation, rerendering, or user handoff.',
+      inputSchema: { type: 'object', properties: { tabId: { type: 'string' } }, additionalProperties: false },
+    },
+    {
+      name: 'frakio_browser_click',
+      description: 'Click an element ref from the latest Frakio browser snapshot. This produces a visible Agent cursor and a real browser input event. Frakio pauses detected submit, publish, purchase, delete, authorize, login, or send actions for an in-app user decision.',
+      inputSchema: { type: 'object', properties: { tabId: { type: 'string' }, ref: { type: 'string' }, label: { type: 'string' } }, required: ['ref'], additionalProperties: false },
+    },
+    {
+      name: 'frakio_browser_fill',
+      description: 'Fill a non-password input identified by the latest browser snapshot. Passwords and verification codes must be entered during user handoff.',
+      inputSchema: { type: 'object', properties: { tabId: { type: 'string' }, ref: { type: 'string' }, text: { type: 'string' } }, required: ['ref', 'text'], additionalProperties: false },
+    },
+    {
+      name: 'frakio_browser_scroll',
+      description: 'Scroll the active Frakio browser tab using a visible browser input event.',
+      inputSchema: { type: 'object', properties: { tabId: { type: 'string' }, deltaY: { type: 'number', minimum: -3000, maximum: 3000 } }, additionalProperties: false },
+    },
+    {
+      name: 'frakio_browser_screenshot',
+      description: 'Capture the active Frakio browser tab for visual inspection.',
+      inputSchema: { type: 'object', properties: { tabId: { type: 'string' } }, additionalProperties: false },
+    },
+    {
+      name: 'frakio_browser_tabs',
+      description: 'List browser task tabs, switch the active tab, or close a task tab.',
+      inputSchema: { type: 'object', properties: { operation: { type: 'string', enum: ['list', 'switch', 'close'] }, tabId: { type: 'string' } }, required: ['operation'], additionalProperties: false },
+    },
+    {
+      name: 'frakio_browser_handoff',
+      description: 'Give browser control to the user for login, captcha, password, verification, or manual confirmation. Resume with owner=agent only after the user explicitly says to continue.',
+      inputSchema: { type: 'object', properties: { owner: { type: 'string', enum: ['user', 'agent'] } }, required: ['owner'], additionalProperties: false },
+    },
+    {
+      name: 'frakio_browser_complete',
+      description: 'Finish the current browser task. Close task tabs by default; keep them only when the user needs the live result page.',
+      inputSchema: { type: 'object', properties: { keep: { type: 'boolean' } }, required: ['keep'], additionalProperties: false },
+    },
+    {
       name: 'frakio_agent_handoff',
       description: 'Register an intentional Agent-to-Agent handoff for the current reply. Provide a concrete objective and reason. Do not discover or invent a workspace thread id: Frakio resolves the active Agent home run and executes the handoff only after this reply is saved. In Work mode it is routed through the existing scheduler and never creates an unplanned hidden task.',
       inputSchema: { type: 'object', properties: { threadId: { type: 'string', description: 'Legacy hint only; omit it in Agent home mode.' }, targetAgentId: { type: 'string' }, objective: { type: 'string' }, reason: { type: 'string' }, sourceAgentId: { type: 'string' } }, required: ['targetAgentId', 'objective', 'reason'], additionalProperties: false },
+    },
+    {
+      name: 'frakio_working_state_open',
+      description: 'Open a durable in-progress operation for the current conversation. Use this for multi-turn email sends, project cards, approvals, or handoffs so confirmed fields survive later turns.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          threadId: { type: 'string', description: 'Legacy hint only; omit it in Agent home mode.' },
+          type: { type: 'string', enum: ['email_send', 'project_card', 'approval', 'handoff'] },
+          operationId: { type: 'string' }, slots: { type: 'object', additionalProperties: true },
+          sourceMessageIds: { type: 'array', items: { type: 'string' } }, expiresAt: { type: 'string' },
+        },
+        required: ['type'], additionalProperties: false,
+      },
+    },
+    {
+      name: 'frakio_working_state_patch',
+      description: 'Patch fields on an in-progress operation. A changed field invalidates an earlier confirmation and requires the user to confirm the new revision.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          threadId: { type: 'string', description: 'Legacy hint only; omit it in Agent home mode.' }, operationId: { type: 'string' }, expectedRevision: { type: 'integer', minimum: 1 },
+          slots: { type: 'object', additionalProperties: true }, sourceMessageIds: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['operationId', 'expectedRevision', 'slots'], additionalProperties: false,
+      },
+    },
+    {
+      name: 'frakio_working_state_transition',
+      description: 'Advance an in-progress operation through confirm, execute, complete, fail, cancel, or expire. Execute only the exact revision previously confirmed by the user.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          threadId: { type: 'string', description: 'Legacy hint only; omit it in Agent home mode.' }, operationId: { type: 'string' },
+          action: { type: 'string', enum: ['confirm', 'execute', 'complete', 'fail', 'cancel', 'expire'] }, expectedRevision: { type: 'integer', minimum: 1 }, error: { type: 'string' },
+        },
+        required: ['operationId', 'action', 'expectedRevision'], additionalProperties: false,
+      },
+    },
+    {
+      name: 'frakio_memory_recall_outcome',
+      description: 'Record whether recalled memory helped or was explicitly corrected. Use corrected only when the user supplies replacement facts; Frakio pauses the old item and creates a governed replacement candidate.',
+      inputSchema: {
+        type: 'object', properties: {
+          memoryId: { type: 'string' }, scenarioId: { type: 'string' }, outcome: { type: 'string', enum: ['accepted', 'corrected', 'rejected'] },
+          correction: { type: 'string' }, replacementTitle: { type: 'string' }, replacementResponse: { type: 'string' }, receiptId: { type: 'string' }, threadId: { type: 'string' },
+        }, required: ['outcome'], additionalProperties: false,
+      },
     },
     {
       name: 'hermes_workbench_agent_create',
@@ -383,8 +507,42 @@ async function requestJson(path, options = {}) {
     ...(options.body ? { body: JSON.stringify(options.body) } : {}),
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data?.error || `Frakio Work API ${res.status}`);
+  if (!res.ok) {
+    const error = new Error(data?.error || `Frakio Work API ${res.status}`);
+    error.code = data?.code || 'frakio_api_error';
+    error.status = res.status;
+    error.data = data;
+    throw error;
+  }
   return data;
+}
+
+async function requestSearchWithBrowserFallback(path, args) {
+  try {
+    return await requestJson(path, { method: 'POST', body: { ...args, runtimeContext } });
+  } catch (error) {
+    const fallback = error?.data?.browserFallback;
+    if (!fallback?.recommended || !fallback.url) throw error;
+    try {
+      const opened = await requestJson('/api/browser/command', { method: 'POST', body: { action: 'browser.open', payload: { url: fallback.url, reuse: true, runtimeContext } } });
+      const snapshot = await requestJson('/api/browser/command', { method: 'POST', body: { action: 'browser.snapshot', payload: { tabId: opened.tabId, runtimeContext } } });
+      return {
+        query: String(args.query || ''),
+        results: [],
+        provider: 'frakio-browser-fallback',
+        searchError: { code: error.code || 'search_failed', message: error.message, details: error.data?.details || null },
+        browserFallback: { opened: true, reason: fallback.reason || '', url: fallback.url, tabId: opened.tabId, snapshot },
+      };
+    } catch (browserError) {
+      return {
+        query: String(args.query || ''),
+        results: [],
+        provider: 'frakio-browser-fallback',
+        searchError: { code: error.code || 'search_failed', message: error.message, details: error.data?.details || null },
+        browserFallback: { opened: false, reason: fallback.reason || '', url: fallback.url, code: browserError?.code || 'desktop_browser_unavailable', message: browserError?.message || 'Frakio browser fallback failed.' },
+      };
+    }
+  }
 }
 
 function assertAllowedPath(path) {
@@ -408,10 +566,39 @@ async function listThreads() {
 }
 
 async function callTool(name, args = {}) {
-  if (name === 'hermes_workbench_protocol_get') return { protocolVersion, toolset, capabilities: { collaborationPlans: true, planMode: true, structuredPlanQuestions: true, planRevision: true, steerQueue: true, structuredHandoffs: true, companyGoals: true } };
+  if (name === 'hermes_workbench_protocol_get') return { protocolVersion, toolset, runtimeContext, capabilities: { collaborationPlans: true, planMode: true, structuredPlanQuestions: true, planRevision: true, steerQueue: true, structuredHandoffs: true, companyGoals: true, frakioNetworkRuntime: true } };
+  if (name === 'frakio_network_status') return requestJson(`/api/tool-capabilities${args.refresh ? '/refresh' : ''}`, args.refresh ? { method: 'POST', body: {} } : {});
+  if (name === 'frakio_weather_forecast') return requestJson('/api/network/weather', { method: 'POST', body: { ...args, runtimeContext } });
+  if (name === 'frakio_web_search') return requestSearchWithBrowserFallback('/api/network/search', args);
+  if (name === 'frakio_web_read') return requestJson('/api/network/read', { method: 'POST', body: { ...args, runtimeContext } });
+  if (name === 'frakio_platform_search') return requestSearchWithBrowserFallback('/api/network/platform-search', args);
+  if (name === 'frakio_browser_open') return requestJson('/api/browser/command', { method: 'POST', body: { action: 'browser.open', payload: { ...args, runtimeContext } } });
+  if (name === 'frakio_browser_snapshot') return requestJson('/api/browser/command', { method: 'POST', body: { action: 'browser.snapshot', payload: { ...args, runtimeContext } } });
+  if (name === 'frakio_browser_click') return requestJson('/api/browser/command', { method: 'POST', body: { action: 'browser.click', payload: { ...args, runtimeContext } } });
+  if (name === 'frakio_browser_fill') return requestJson('/api/browser/command', { method: 'POST', body: { action: 'browser.fill', payload: { ...args, runtimeContext } } });
+  if (name === 'frakio_browser_scroll') return requestJson('/api/browser/command', { method: 'POST', body: { action: 'browser.scroll', payload: { ...args, runtimeContext } } });
+  if (name === 'frakio_browser_screenshot') return requestJson('/api/browser/command', { method: 'POST', body: { action: 'browser.screenshot', payload: { ...args, runtimeContext } } });
+  if (name === 'frakio_browser_tabs') return requestJson('/api/browser/command', { method: 'POST', body: { action: 'browser.tabs', payload: { ...args, runtimeContext } } });
+  if (name === 'frakio_browser_handoff') return requestJson('/api/browser/command', { method: 'POST', body: { action: 'browser.handoff', payload: { ...args, runtimeContext } } });
+  if (name === 'frakio_browser_complete') return requestJson('/api/browser/command', { method: 'POST', body: { action: 'browser.complete', payload: { ...args, runtimeContext } } });
   if (name === 'frakio_agent_handoff') {
     const { threadId, ...body } = args;
     return requestJson('/api/agent-handoffs', { method: 'POST', body: { ...body, ...(threadId ? { threadId } : {}) } });
+  }
+  if (name === 'frakio_working_state_open') {
+    const { threadId, ...body } = args;
+    return requestJson('/api/agent-working-operations', { method: 'POST', body: { ...body, ...(threadId ? { threadId } : {}), sourceProfile: profile } });
+  }
+  if (name === 'frakio_working_state_patch') {
+    const { threadId, operationId, ...body } = args;
+    return requestJson(`/api/agent-working-operations/${encodeURIComponent(String(operationId || ''))}`, { method: 'PATCH', body: { ...body, ...(threadId ? { threadId } : {}), sourceProfile: profile } });
+  }
+  if (name === 'frakio_working_state_transition') {
+    const { threadId, operationId, ...body } = args;
+    return requestJson(`/api/agent-working-operations/${encodeURIComponent(String(operationId || ''))}/transitions`, { method: 'POST', body: { ...body, ...(threadId ? { threadId } : {}), sourceProfile: profile } });
+  }
+  if (name === 'frakio_memory_recall_outcome') {
+    return requestJson('/api/runtime/memory/recall-outcome', { method: 'POST', body: { ...args, sourceProfile: profile, actorType: 'agent', actorId: profile } });
   }
   if (name === 'frakio_agent_notify_user') {
     return requestJson(`/api/agent-exchanges/${encodeURIComponent(String(args.exchangeId || ''))}/notify`, { method: 'POST', body: { threadId: args.threadId || '' } });

@@ -248,38 +248,43 @@ function trimRecords(records, tokenLimit) {
   return { records: kept, tokens: used };
 }
 
-export function compileThreadContextV2({ store, thread, agent, runtimeId, query = '', basePacket = {}, handoff = null, contextWindow = 128000, maxOutputTokens = 16384, runId = '', writeReceipt = true, cursorFrom = 0 } = {}) {
+const CONTEXT_MODE_BUDGETS = Object.freeze({
+  colleague: { softRatio: 0.72, hardRatio: 0.9, recentRatio: 0.4, relevantRatio: 0.25, knowledgeRatio: 0.25, artifactRatio: 0.1 },
+  workbench: { softRatio: 0.68, hardRatio: 0.88, recentRatio: 0.25, relevantRatio: 0.25, knowledgeRatio: 0.3, artifactRatio: 0.2 },
+});
+
+function compileThreadContext({ schemaVersion, mode = 'workbench', store, thread, agent, runtimeId, query = '', basePacket = {}, handoff = null, contextWindow = 128000, maxOutputTokens = 16384, runId = '', writeReceipt = true, cursorFrom = 0 } = {}) {
   syncThreadContextEvents(store, thread);
   const snapshot = projectThreadState(store, thread.id);
   const events = store.listThreadContextEvents(thread.id, { limit: 50000, visibility: 'public' });
   const allRecords = events.filter((event) => event.eventType === 'message.created').map(publicMessageRecord);
   const normalizedCursorFrom = Math.max(0, Number(cursorFrom || 0));
-  const incrementalRecords = normalizedCursorFrom
-    ? events.filter((event) => event.cursor > normalizedCursorFrom && event.eventType === 'message.created').map(publicMessageRecord)
-    : allRecords;
-  const recentConversation = (normalizedCursorFrom ? incrementalRecords : allRecords).slice(-12);
+  // The cursor is a delivery watermark, not a conversational visibility boundary.
+  // Context Delta removes sources already present in a healthy native Session.
+  const recentConversation = allRecords.slice(-12);
   const recentIds = new Set(recentConversation.map((row) => row.messageId));
   const activeItems = Object.values(snapshot.state?.items || {}).flat().filter((item) => item.status === 'active');
   const mandatoryIds = new Set(activeItems.flatMap((item) => item.sourceMessageIds || []));
-  const candidates = relevantRecords(normalizedCursorFrom ? incrementalRecords : allRecords, query, recentIds, mandatoryIds);
+  const candidates = relevantRecords(allRecords, query, recentIds, mandatoryIds);
   const outputReserve = Math.max(16384, Number(maxOutputTokens || 0));
   const effectiveLimit = Math.max(1024, Number(contextWindow || 128000) - outputReserve);
-  const softLimit = Math.floor(effectiveLimit * 0.7);
-  const hardLimit = Math.floor(effectiveLimit * 0.9);
-  const fixedTokens = estimateTokens({ identity: agent, sharedState: snapshot.state, handoff, policy: basePacket.contextPolicy });
+  const modeBudget = CONTEXT_MODE_BUDGETS[mode] || CONTEXT_MODE_BUDGETS.workbench;
+  const softLimit = Math.floor(effectiveLimit * modeBudget.softRatio);
+  const hardLimit = Math.floor(effectiveLimit * modeBudget.hardRatio);
+  const fixedTokens = estimateTokens({ identity: agent, sharedState: snapshot.state, workingState: basePacket.workingState || [], scenarioMemory: basePacket.scenarioMemory || [], handoff, policy: basePacket.contextPolicy });
   const remaining = Math.max(0, softLimit - fixedTokens);
-  const recent = trimRecords(recentConversation, Math.floor(remaining * 0.35));
-  const relevant = trimRecords(candidates, Math.floor(remaining * 0.25));
-  const memoryAndKnowledge = [...(basePacket.memory || []), ...(basePacket.personalKnowledge || []), ...(basePacket.projectKnowledge || []), ...(basePacket.projectRules || []), ...(basePacket.companyKnowledge || []), ...(basePacket.companyRules || [])];
-  const knowledge = trimRecords(memoryAndKnowledge, Math.floor(remaining * 0.25));
+  const recent = trimRecords(recentConversation, Math.floor(remaining * modeBudget.recentRatio));
+  const relevant = trimRecords(candidates, Math.floor(remaining * modeBudget.relevantRatio));
+  const memoryAndKnowledge = [...(basePacket.memory || []), ...(basePacket.scenarioMemory || []), ...(basePacket.personalKnowledge || []), ...(basePacket.projectKnowledge || []), ...(basePacket.projectRules || []), ...(basePacket.companyKnowledge || []), ...(basePacket.companyRules || [])];
+  const knowledge = trimRecords(memoryAndKnowledge, Math.floor(remaining * modeBudget.knowledgeRatio));
   const artifactReferences = activeItems.filter((item) => item.type === 'artifact').map((item) => ({ id: item.id, statement: item.statement, relatedArtifactIds: item.relatedArtifactIds }));
-  const artifacts = trimRecords(artifactReferences, Math.min(Math.floor(remaining * 0.15), Math.floor(effectiveLimit * 0.2)));
+  const artifacts = trimRecords(artifactReferences, Math.min(Math.floor(remaining * modeBudget.artifactRatio), Math.floor(effectiveLimit * 0.2)));
   const warnings = [];
   if (snapshot.status === 'stale') warnings.push({ code: 'state_stale', message: snapshot.error || 'Thread state is stale.' });
   const compiledAt = new Date().toISOString();
   const packet = {
     ...basePacket,
-    schemaVersion: 2,
+    schemaVersion,
     packetId: `context_packet_${randomUUID()}`,
     threadId: thread.id,
     runId,
@@ -297,27 +302,53 @@ export function compileThreadContextV2({ store, thread, agent, runtimeId, query 
     recentConversation: recent.records,
     relevantHistory: relevant.records,
     memory: basePacket.memory || [],
+    scenarioMemory: basePacket.scenarioMemory || [],
+    retrievalTrace: basePacket.retrievalTrace || { query, memory: null, scenarios: null },
+    deliveryPlan: schemaVersion >= 3 ? { strategy: 'semantic', mode, runtimeId, contextDelta: true } : undefined,
     knowledge: [...(basePacket.personalKnowledge || []), ...(basePacket.projectKnowledge || []), ...(basePacket.projectRules || []), ...(basePacket.companyKnowledge || []), ...(basePacket.companyRules || [])],
     artifactReferences: artifacts.records,
     conflicts: snapshot.state?.conflicts || [],
     missingContext: [],
     warnings,
     sourceReceiptIds: [basePacket.memorySelection?.receiptId].filter(Boolean),
-    budget: { contextWindow, outputReserve, effectiveLimit, softLimit, hardLimit, estimatedTokens: fixedTokens + recent.tokens + relevant.tokens + knowledge.tokens + artifacts.tokens, sections: { fixed: fixedTokens, recentConversation: recent.tokens, relevantHistory: relevant.tokens, memoryAndKnowledge: knowledge.tokens, artifacts: artifacts.tokens } },
+    budget: { mode, contextWindow, outputReserve, effectiveLimit, softLimit, hardLimit, estimatedTokens: fixedTokens + recent.tokens + relevant.tokens + knowledge.tokens + artifacts.tokens, sections: { fixed: fixedTokens, recentConversation: recent.tokens, relevantHistory: relevant.tokens, memoryAndKnowledge: knowledge.tokens, artifacts: artifacts.tokens } },
   };
   packet.packetHash = contextDigest({ ...packet, packetId: '', compiledAt: '', warnings: packet.warnings });
-  if (packet.budget.estimatedTokens > hardLimit) throw Object.assign(new Error('ContextPacket V2 exceeds the hard context budget.'), { code: 'CONTEXT_BUDGET_EXCEEDED', status: 409 });
+  if (packet.budget.estimatedTokens > hardLimit) throw Object.assign(new Error(`ContextPacket V${schemaVersion} exceeds the hard context budget.`), { code: 'CONTEXT_BUDGET_EXCEEDED', status: 409 });
   const included = [
     { kind: 'thread_state', count: activeItems.length },
+    { kind: 'working_state', count: packet.workingState?.length || 0 },
     { kind: 'recent_conversation', count: packet.recentConversation.length },
     { kind: 'relevant_history', count: packet.relevantHistory.length },
     { kind: 'memory', count: packet.memory.length },
+    { kind: 'scenario_memory', count: packet.scenarioMemory.length },
     { kind: 'knowledge', count: packet.knowledge.length },
     { kind: 'artifacts', count: packet.artifactReferences.length },
   ];
   const receipt = writeReceipt ? store.putContextReceipt({ packetId: packet.packetId, packetHash: packet.packetHash, threadId: thread.id, runId, runtimeId, agentId: agent.id, stateRevision: snapshot.revision, cursor: packet.cursor, deliveryMode: 'frakio_full', budget: packet.budget, included, excluded: [], conflicts: packet.conflicts, warnings, sourceReceiptIds: packet.sourceReceiptIds }) : null;
   if (receipt) packet.contextReceiptId = receipt.id;
   return { packet, receipt, snapshot };
+}
+
+export function compileThreadContextV2(input = {}) {
+  return compileThreadContext({ ...input, schemaVersion: 2, mode: input.mode || (input.thread?.threadKind === 'home' ? 'colleague' : 'workbench') });
+}
+
+export function compileThreadContextV3(input = {}) {
+  return compileThreadContext({ ...input, schemaVersion: 3, mode: input.mode || (input.thread?.threadKind === 'home' ? 'colleague' : 'workbench') });
+}
+
+export function validateContextPacketV3(packet, runtimeId = '') {
+  const requiredArrays = ['workingState', 'scenarioMemory', 'memory', 'recentConversation', 'relevantHistory'];
+  const missing = [
+    ...(packet?.schemaVersion === 3 ? [] : ['schemaVersion']),
+    ...requiredArrays.filter((key) => !Array.isArray(packet?.[key])),
+    ...(packet?.retrievalTrace && typeof packet.retrievalTrace === 'object' ? [] : ['retrievalTrace']),
+    ...(packet?.deliveryPlan && typeof packet.deliveryPlan === 'object' ? [] : ['deliveryPlan']),
+    ...(packet?.identity?.agentId ? [] : ['identity.agentId']),
+  ];
+  if (runtimeId && packet?.runtimeId !== runtimeId) missing.push('runtimeId');
+  return { valid: missing.length === 0, runtimeId: runtimeId || packet?.runtimeId || '', missing };
 }
 
 export function contextPacketPreview(packet) {
@@ -331,9 +362,11 @@ export function contextPacketPreview(packet) {
     budget: packet.budget,
     sources: [
       { kind: 'thread_state', label: '共享会话状态', count: Object.values(packet.sharedState || {}).flat().filter((item) => item.status === 'active').length },
+      { kind: 'working_state', label: '进行中操作', count: packet.workingState?.length || 0 },
       { kind: 'recent_conversation', label: '最近公开对话', count: packet.recentConversation?.length || 0 },
       { kind: 'relevant_history', label: '相关历史', count: packet.relevantHistory?.length || 0 },
       { kind: 'memory', label: '记忆', count: packet.memory?.length || 0 },
+      { kind: 'scenario_memory', label: '场景记忆', count: packet.scenarioMemory?.length || 0 },
       ...(packet.personalVault ? [{ kind: 'personal_vault', label: packet.personalVault.name, count: packet.personalKnowledge?.length || 0 }] : []),
       ...(packet.vault ? [{ kind: 'project_rules', label: `${packet.vault.name} · 受信任规则`, count: packet.projectRules?.length || 0 }, { kind: 'project_reference', label: `${packet.vault.name} · 检索资料`, count: packet.projectKnowledge?.length || 0 }] : []),
       ...(packet.companyVault ? [{ kind: 'company_rules', label: `${packet.companyVault.name} · 公司规则`, count: packet.companyRules?.length || 0 }, { kind: 'company_reference', label: `${packet.companyVault.name} · ${packet.companyProject?.title || '公司知识'}`, count: packet.companyKnowledge?.length || 0 }] : []),
@@ -348,11 +381,13 @@ export function contextPacketPreview(packet) {
 }
 
 export function renderContextPacketV2(packet) {
-  if (packet?.schemaVersion !== 2) return '';
+  if (![2, 3].includes(packet?.schemaVersion)) return '';
   const state = Object.entries(packet.sharedState || {}).flatMap(([kind, items]) => (items || []).filter((item) => item.status === 'active').map((item) => `- [${kind}/${item.authority}] ${item.statement} (sources: ${(item.sourceMessageIds || []).join(', ') || 'system'})`)).join('\n') || '- None';
   const handoff = packet.handoff ? `Objective: ${packet.handoff.objective}\nRequested output: ${packet.handoff.requestedOutput}\nSource message: ${packet.handoff.sourceMessageId}` : '- None';
   const history = [...(packet.relevantHistory || []), ...(packet.recentConversation || [])].map((item) => `- [${item.messageId} ${item.agentName || item.agentId}] ${item.content}`).join('\n') || '- None';
   const conflicts = (packet.conflicts || []).map((item) => `- ${item.reason} (${(item.stateItemIds || []).join(', ')})`).join('\n') || '- None';
+  const workingState = (packet.workingState || []).map((operation) => `- [${operation.type}/${operation.status}/revision:${operation.revision}] ${Object.entries(operation.slots || {}).map(([key, slot]) => `${key}=${JSON.stringify(slot.value)}`).join(', ')}`).join('\n') || '- None';
+  const scenarios = (packet.scenarioMemory || []).map((item) => `- [${item.scope}/${item.authority}] ${item.title}: ${item.response || item.summary}`).join('\n') || '- None';
   return `
 Shared thread state (original source events remain authoritative):
 ${state}
@@ -362,6 +397,12 @@ ${handoff}
 
 Relevant and recent public conversation:
 ${history}
+
+Active Working State (revision is authoritative):
+${workingState}
+
+Relevant scenario memory:
+${scenarios}
 
 Unresolved context conflicts:
 ${conflicts}
