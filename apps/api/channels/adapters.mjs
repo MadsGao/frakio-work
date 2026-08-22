@@ -1,16 +1,21 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import * as Lark from '@larksuiteoapi/node-sdk';
-import { QQBot, kvSessionPersistence } from '@tencent-connect/qqbot-nodejs';
-import { Client as DiscordClient, Events as DiscordEvents, GatewayIntentBits, Partials } from 'discord.js';
-import { App as SlackApp } from '@slack/bolt';
-import { ClientEvent as MatrixClientEvent, RoomEvent as MatrixRoomEvent, createClient as createMatrixClient } from 'matrix-js-sdk';
-import makeWASocket, { BufferJSON as WhatsAppBufferJSON, DisconnectReason as WhatsAppDisconnectReason, fetchLatestBaileysVersion, initAuthCreds } from 'baileys';
-import QRCode from 'qrcode';
-import { DWClient, TOPIC_ROBOT } from 'dingtalk-stream';
-import { WSClient as WeComWSClient, generateReqId as generateWeComReqId } from '@wecom/aibot-node-sdk';
 
 const DEFAULT_WEIXIN_BASE_URL = 'https://ilinkai.weixin.qq.com';
 const DEFAULT_CHANNEL_VERSION = 'frakio-work-channel/1';
+
+// Channel SDKs are optional at runtime. Loading them only when an account is
+// connected keeps a missing platform package from taking down Frakio sessions.
+async function loadChannelSdk(packageName) {
+  try {
+    return await import(packageName);
+  } catch (error) {
+    throw Object.assign(new Error(`频道 Adapter 依赖未安装：${packageName}`), {
+      code: 'CHANNEL_ADAPTER_DEPENDENCY_MISSING',
+      packageName,
+      cause: error,
+    });
+  }
+}
 
 function clean(value, limit = 2000) {
   return String(value ?? '').trim().slice(0, limit);
@@ -270,7 +275,8 @@ export class FeishuAdapter extends ChannelAdapter {
     this.appSecret = clean(options.appSecret);
     this.encryptKey = clean(options.encryptKey);
     this.verificationToken = clean(options.verificationToken);
-    this.domain = options.domain === 'lark' ? Lark.Domain.Lark : Lark.Domain.Feishu;
+    this.domainName = options.domain === 'lark' ? 'lark' : 'feishu';
+    this.domain = null;
     this.client = null;
     this.wsClient = null;
     this.running = false;
@@ -279,6 +285,8 @@ export class FeishuAdapter extends ChannelAdapter {
   async connect() {
     if (this.running) return { status: 'connected', adapter: 'feishu-websocket' };
     if (!this.appId || !this.appSecret) throw Object.assign(new Error('飞书 App ID 或 App Secret 为空。'), { code: 'CHANNEL_CREDENTIAL_MISSING' });
+    const Lark = await loadChannelSdk('@larksuiteoapi/node-sdk');
+    this.domain = this.domainName === 'lark' ? Lark.Domain.Lark : Lark.Domain.Feishu;
     this.client = new Lark.Client({ appId: this.appId, appSecret: this.appSecret, appType: Lark.AppType.SelfBuild, domain: this.domain });
     const dispatcher = new Lark.EventDispatcher({ encryptKey: this.encryptKey || undefined, verificationToken: this.verificationToken || undefined }).register({
       'im.message.receive_v1': async (event) => this.handleMessage(event),
@@ -356,6 +364,7 @@ export class QQBotAdapter extends ChannelAdapter {
   async connect() {
     if (this.running) return { status: 'connected', adapter: 'qqbot-official-gateway' };
     if (!this.appId || !this.appSecret) throw Object.assign(new Error('QQ Bot AppID 或 AppSecret 为空。'), { code: 'CHANNEL_CREDENTIAL_MISSING' });
+    const { QQBot, kvSessionPersistence } = await loadChannelSdk('@tencent-connect/qqbot-nodejs');
     this.abortController = new AbortController();
     this.bot = new QQBot({
       appId: this.appId,
@@ -425,6 +434,7 @@ export class DiscordAdapter extends ChannelAdapter {
   async connect() {
     if (this.running) return { status: 'connected', adapter: 'discord-gateway' };
     if (!this.token) throw Object.assign(new Error('Discord Bot Token 为空。'), { code: 'CHANNEL_CREDENTIAL_MISSING' });
+    const { Client: DiscordClient, Events: DiscordEvents, GatewayIntentBits, Partials } = await loadChannelSdk('discord.js');
     this.client = new DiscordClient({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.DirectMessages, GatewayIntentBits.MessageContent], partials: [Partials.Channel] });
     this.client.on(DiscordEvents.MessageCreate, async (message) => this.handleMessage(message));
     this.client.on(DiscordEvents.Error, (error) => {
@@ -477,6 +487,7 @@ export class SlackAdapter extends ChannelAdapter {
   async connect() {
     if (this.running) return { status: 'connected', adapter: 'slack-socket-mode' };
     if (!this.botToken || !this.appToken) throw Object.assign(new Error('Slack Bot Token 或 App Token 为空。'), { code: 'CHANNEL_CREDENTIAL_MISSING' });
+    const { App: SlackApp } = await loadChannelSdk('@slack/bolt');
     this.slack = new SlackApp({ token: this.botToken, appToken: this.appToken, socketMode: true });
     this.slack.message(async ({ message }) => this.handleMessage(message));
     await this.slack.start();
@@ -520,6 +531,7 @@ export class MatrixAdapter extends ChannelAdapter {
   async connect() {
     if (this.running) return { status: 'connected', adapter: 'matrix-sync' };
     if (!this.homeserver || !this.accessToken) throw Object.assign(new Error('Matrix Homeserver 或 Access Token 为空。'), { code: 'CHANNEL_CREDENTIAL_MISSING' });
+    const { ClientEvent: MatrixClientEvent, RoomEvent: MatrixRoomEvent, createClient: createMatrixClient } = await loadChannelSdk('matrix-js-sdk');
     this.client = createMatrixClient({ baseUrl: this.homeserver, accessToken: this.accessToken, userId: this.userId || undefined });
     this.client.on(MatrixRoomEvent.Timeline, async (event, room, toStartOfTimeline) => {
       if (!toStartOfTimeline) await this.handleMessage(event, room);
@@ -576,9 +588,13 @@ export class WhatsAppAdapter extends ChannelAdapter {
     this.running = false;
     this.qrCodeUrl = '';
     this.connectionStatus = 'disconnected';
+    this.baileys = null;
+    this.qrCode = null;
   }
 
   authState() {
+    const { BufferJSON: WhatsAppBufferJSON, initAuthCreds } = this.baileys || {};
+    if (!WhatsAppBufferJSON || !initAuthCreds) throw Object.assign(new Error('WhatsApp Adapter 尚未初始化。'), { code: 'CHANNEL_ADAPTER_NOT_READY' });
     const stored = this.runtimeStore.getChannelAccountState(this.account.id).waAuthJson;
     const data = stored ? JSON.parse(stored, WhatsAppBufferJSON.reviver) : { creds: initAuthCreds(), keys: {} };
     const save = () => this.runtimeStore.patchChannelAccountState(this.account.id, { waAuthJson: JSON.stringify(data, WhatsAppBufferJSON.replacer) });
@@ -603,6 +619,9 @@ export class WhatsAppAdapter extends ChannelAdapter {
 
   async connect() {
     if (this.running) return { status: this.connectionStatus, adapter: 'whatsapp-baileys', pairing: await this.pairing() };
+    this.baileys = await loadChannelSdk('baileys');
+    this.qrCode = await loadChannelSdk('qrcode');
+    const { default: makeWASocket, fetchLatestBaileysVersion, DisconnectReason: WhatsAppDisconnectReason } = this.baileys;
     const auth = this.authState();
     const { version } = await fetchLatestBaileysVersion();
     this.socket = makeWASocket({ auth: auth.state, version, printQRInTerminal: false, markOnlineOnConnect: false, syncFullHistory: false, generateHighQualityLinkPreview: false });
@@ -610,7 +629,7 @@ export class WhatsAppAdapter extends ChannelAdapter {
     this.connectionStatus = 'connecting';
     this.socket.ev.on('creds.update', async () => auth.save());
     this.socket.ev.on('connection.update', async (update) => {
-      if (update.qr) this.qrCodeUrl = await QRCode.toDataURL(update.qr, { margin: 1, width: 320 });
+      if (update.qr) this.qrCodeUrl = await this.qrCode.default.toDataURL(update.qr, { margin: 1, width: 320 });
       if (update.connection === 'open') {
         this.qrCodeUrl = '';
         this.connectionStatus = 'connected';
@@ -677,6 +696,7 @@ export class DingTalkAdapter extends ChannelAdapter {
   async connect() {
     if (this.running) return { status: 'connected', adapter: 'dingtalk-stream' };
     if (!this.clientId || !this.clientSecret) throw Object.assign(new Error('钉钉 Client ID 或 Client Secret 为空。'), { code: 'CHANNEL_CREDENTIAL_MISSING' });
+    const { DWClient, TOPIC_ROBOT } = await loadChannelSdk('dingtalk-stream');
     this.client = new DWClient({ clientId: this.clientId, clientSecret: this.clientSecret, keepAlive: true });
     this.client.registerCallbackListener(TOPIC_ROBOT, async (event) => {
       try {
@@ -769,6 +789,7 @@ export class WeComAdapter extends ChannelAdapter {
   async connect() {
     if (this.running) return { status: this.authenticated ? 'connected' : 'connecting', adapter: 'wecom-aibot-websocket' };
     if (!this.botId || !this.secret) throw Object.assign(new Error('企业微信 Bot ID 或 Secret 为空。'), { code: 'CHANNEL_CREDENTIAL_MISSING' });
+    const { WSClient: WeComWSClient } = await loadChannelSdk('@wecom/aibot-node-sdk');
     this.client = new WeComWSClient({ botId: this.botId, secret: this.secret, ...(this.websocketUrl ? { wsUrl: this.websocketUrl } : {}), scene: 1, plug_version: DEFAULT_CHANNEL_VERSION });
     this.client.on('authenticated', () => {
       if (!this.running) return;
@@ -822,8 +843,9 @@ export class WeComAdapter extends ChannelAdapter {
 
   async sendText(conversationId, text) {
     if (!this.client || !this.authenticated) throw Object.assign(new Error('企业微信 Bot 尚未连接。'), { code: 'CHANNEL_NOT_CONNECTED' });
+    const { generateReqId } = await loadChannelSdk('@wecom/aibot-node-sdk');
     const result = await this.client.sendMessage(conversationId, { msgtype: 'markdown', markdown: { content: String(text) } });
-    return clean(result?.headers?.req_id || generateWeComReqId('frakio'), 500);
+    return clean(result?.headers?.req_id || generateReqId('frakio'), 500);
   }
 }
 
@@ -858,7 +880,12 @@ export function createChannelAdapterRegistry({ runtimeStore, getCredentials, onM
       if (!account || !channel) throw Object.assign(new Error('频道账号不存在。'), { code: 'CHANNEL_ACCOUNT_NOT_FOUND', status: 404 });
       const adapter = createChannelAdapter({ account, channel, credentials: await getCredentials(account, channel), runtimeStore, onMessage, onStatus });
       adapters.set(account.id, adapter);
-      return adapter.connect();
+      try {
+        return await adapter.connect();
+      } catch (error) {
+        adapters.delete(account.id);
+        throw error;
+      }
     },
     async disconnect(accountId) {
       const adapter = adapters.get(accountId);

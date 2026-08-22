@@ -33,6 +33,7 @@ try {
       paths.modelGateway,
       paths.piRuntimeCatalog,
       paths.claudeSdkPackage,
+      ...paths.channelSdkPackages,
       paths.braceExpansionPackage,
     ].map((target) => mkdir(path.dirname(target), { recursive: true })),
   ]);
@@ -57,6 +58,7 @@ try {
     writeFile(paths.modelGateway, ''),
     writeFile(paths.piRuntimeCatalog, '{}'),
     writeFile(paths.claudeSdkPackage, '{}'),
+    ...paths.channelSdkPackages.map((target) => writeFile(target, '{}')),
     writeFile(paths.braceExpansionPackage, '{"version":"5.0.9"}'),
   ]);
   await assertDesktopPackageLayout(appPath);

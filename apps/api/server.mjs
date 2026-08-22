@@ -743,7 +743,7 @@ async function ingestNativeChannelMessage(body = {}) {
     direction: 'inbound',
     payload: { ...body, text },
   });
-  if (event.status === 'processed') return { accepted: true, duplicate: true, event };
+  if (['processing', 'processed'].includes(event.status)) return { accepted: true, duplicate: true, event };
   const state = await readState();
   const agent = (state.agents || []).find((item) => item.id === account.defaultAgentId);
   if (!agent) throw Object.assign(new Error('频道绑定的 Agent 不存在。'), { code: 'CHANNEL_AGENT_NOT_FOUND', status: 409 });
@@ -769,6 +769,11 @@ async function ingestNativeChannelMessage(body = {}) {
     state.threads.unshift(thread);
     await writeState(state);
   }
+  await updateState(async (latestState) => {
+    const current = latestState.threads.find((item) => item.id === thread.id);
+    if (current) current.activeChannelEventId = event.id;
+    return current;
+  });
   conversation = runtimeStore.upsertChannelConversation({ channelAccountId: account.id, externalConversationId, kind: body.conversationKind || 'direct', title: body.conversationTitle || '', threadId: thread.id });
   const internalReq = {
     params: { id: thread.id },
@@ -780,6 +785,7 @@ async function ingestNativeChannelMessage(body = {}) {
       channelId: channel.id,
       channelAccountId: account.id,
       externalConversationId,
+      channelEventId: event.id,
     },
   };
   const result = await new Promise((resolve) => {
@@ -796,7 +802,11 @@ async function ingestNativeChannelMessage(body = {}) {
     });
   });
   const processed = result.statusCode >= 200 && result.statusCode < 300;
-  runtimeStore.updateChannelEvent(event.id, { status: processed ? 'processed' : 'failed', processedAt: processed ? now() : null, lastError: processed ? '' : result.payload?.error || '频道消息执行失败。' });
+  runtimeStore.updateChannelEvent(event.id, {
+    status: processed ? 'processing' : 'failed',
+    processedAt: null,
+    lastError: processed ? '' : result.payload?.error || '频道消息执行失败。',
+  });
   captureTelemetry('feature_used', { feature: 'frakio_channel_message', channel: channel.type, outcome: processed ? 'accepted' : 'failed' });
   return { accepted: processed, event: runtimeStore.getChannelEventByIdempotencyKey(event.idempotencyKey), threadId: thread.id, run: result.payload, statusCode: processed ? 202 : result.statusCode || 500 };
 }
@@ -22403,6 +22413,17 @@ function clearHermesRunState(thread) {
   thread.activeRuntimeId = '';
 }
 
+function finishChannelInboundEvent(thread, status, error = '', eventIdOverride = '') {
+  const eventId = String(eventIdOverride || thread?.activeChannelEventId || '').trim();
+  if (!eventId) return;
+  runtimeStore.updateChannelEvent(eventId, {
+    status,
+    processedAt: status === 'processed' ? now() : null,
+    lastError: status === 'processed' ? '' : String(error || '').slice(0, 1000),
+  });
+  if (status !== 'processing') thread.activeChannelEventId = '';
+}
+
 function finishActiveRunGroupChild(thread, runId, status = 'completed') {
   if (!thread?.activeRunGroup) return;
   const activeRuns = { ...(thread.activeRunGroup.activeRuns || {}) };
@@ -22435,6 +22456,7 @@ function finishTerminalThreadRunProjection(thread, run) {
   } else {
     finishActiveRunGroupChild(thread, run.nativeRunId || run.id, run.status);
   }
+  finishChannelInboundEvent(thread, run.status === 'completed' ? 'processed' : run.status, run.error || '', run.metadata?.channelEventId || '');
   clearHermesRunState(thread);
   if (taskDispatch) {
     thread.workflowState = closeOpenWorkflowSteps(thread.workflowState || [], 'completed');
@@ -22898,6 +22920,7 @@ async function appendHermesRunResult(threadId, output, runId, usage = {}, conten
     )));
   } else {
     thread.runStatus = 'idle';
+    finishChannelInboundEvent(thread, 'processed', '', storedRuntimeRun?.metadata?.channelEventId || '');
     clearHermesRunState(thread);
     thread.activeAgentId = nextActiveAgent?.id || thread.defaultAgentId || agent.id;
     thread.collaboration = normalizeCollaboration({
@@ -23085,6 +23108,7 @@ async function failHermesRun(threadId, runId, errorMessage, title = 'Hermes Agen
     finalizeStoredRunTranscript(thread, runId, 'failed', options.partialOutput || '');
     finishStoredModelRun(state, { runId, threadId, status: 'failed', error: errorMessage });
     finishActiveRunGroupChild(thread, runId, 'failed');
+    finishChannelInboundEvent(thread, 'failed', errorMessage, runtimeStore.getRun(runId)?.metadata?.channelEventId || '');
     clearHermesRunState(thread);
     thread.workflowState = mergeWorkflowStep(closeOpenWorkflowSteps(thread.workflowState || [], 'failed'), { title, status: 'failed', source: 'run', detail: String(errorMessage || '').slice(0, 200), updatedAt: now() });
     thread.workflow = thread.workflowState.map((step) => step.title);
@@ -23117,6 +23141,7 @@ async function cancelHermesRun(threadId, runId, errorMessage = '', options = {})
     finalizeStoredRunTranscript(thread, runId, 'cancelled', options.partialOutput || '');
     finishStoredModelRun(state, { runId, threadId, status: 'cancelled', error: errorMessage });
     finishActiveRunGroupChild(thread, runId, 'cancelled');
+    finishChannelInboundEvent(thread, 'cancelled', errorMessage, runtimeStore.getRun(runId)?.metadata?.channelEventId || '');
     clearHermesRunState(thread);
     thread.workflowState = closeOpenWorkflowSteps(thread.workflowState || [], 'completed');
     thread.workflow = thread.workflowState.map((step) => step.title);
@@ -25307,6 +25332,7 @@ async function startPiRunRequest(req, res) {
         modelProfileId: model.modelProfileId,
         taskId: laneTaskId,
         taskDispatch,
+        channelEventId: String(req.body?.channelEventId || ''),
         leaseToken: String(req.body?.leaseToken || ''),
         exchangeId: String(req.body?.exchangeId || ''),
         exchangeSourceThreadId: String(req.body?.exchangeSourceThreadId || ''),
@@ -25578,6 +25604,7 @@ async function startExternalChannelRunRequest(req, res, { runtimeId: requestedRu
       metadata: {
         taskId: String(req.body?.taskId || ''),
         taskDispatch,
+        channelEventId: String(req.body?.channelEventId || ''),
         leaseToken: String(req.body?.leaseToken || ''),
         authMode: 'frakio-managed',
         modelProfileId: modelConfiguration.route.modelProfileId,
@@ -26104,6 +26131,7 @@ async function startHermesRunRequest(req, res) {
           activeRunHandoff: thread.activeRunHandoff,
           activeRunTurnId: thread.activeRunTurnId,
           activeRunGroup: thread.activeRunGroup,
+          activeChannelEventId: thread.activeChannelEventId,
           runtime: thread.runtime,
           profileName: thread.profileName,
           bridgeEndpoint: thread.bridgeEndpoint,
@@ -26164,7 +26192,7 @@ async function startHermesRunRequest(req, res) {
       turnId,
       companyProjectId: String(preparedThread.companyProjectId || ''),
       modelId: runModel.model || '',
-      metadata: { profileName, taskId: workRoot?.id || '', taskDispatch, leaseToken: String(req.body?.leaseToken || ''), worktreePath: workRoot?.worktreePath || '', exchangeId: String(req.body?.exchangeId || ''), exchangeSourceThreadId: String(req.body?.exchangeSourceThreadId || ''), exchangeSummary: Boolean(req.body?.exchangeSummary), notifyUser: false, ...companyOperationRunMetadata(req.body) },
+      metadata: { profileName, taskId: workRoot?.id || '', taskDispatch, channelEventId: String(req.body?.channelEventId || ''), leaseToken: String(req.body?.leaseToken || ''), worktreePath: workRoot?.worktreePath || '', exchangeId: String(req.body?.exchangeId || ''), exchangeSourceThreadId: String(req.body?.exchangeSourceThreadId || ''), exchangeSummary: Boolean(req.body?.exchangeSummary), notifyUser: false, ...companyOperationRunMetadata(req.body) },
     });
     const preparedHermesRun = hostedHermesRun.prepared;
     const hermesRun = hostedHermesRun.run;
@@ -26369,6 +26397,7 @@ async function startHermesRunRequest(req, res) {
         }
         thread.runStatus = 'failed';
         finishActiveRunGroupChild(thread, runDiagnosticId, 'failed');
+        finishChannelInboundEvent(thread, 'failed', enriched, req.body?.channelEventId || '');
         clearHermesRunState(thread);
         thread.workflowState = mergeWorkflowStep(closeOpenWorkflowSteps(thread.workflowState || [], 'failed'), { title: 'Hermes Agent 启动失败', status: 'failed', source: 'run', detail: enriched.slice(0, 200), updatedAt: now() });
         thread.workflow = thread.workflowState.map((step) => step.title);

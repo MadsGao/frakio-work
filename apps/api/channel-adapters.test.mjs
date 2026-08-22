@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createChannelAdapter, DingTalkAdapter, DiscordAdapter, FeishuAdapter, MatrixAdapter, QQBotAdapter, SlackAdapter, WeComAdapter, WhatsAppAdapter } from './channels/adapters.mjs';
+import { createChannelAdapter, createChannelAdapterRegistry, DingTalkAdapter, DiscordAdapter, FeishuAdapter, MatrixAdapter, QQBotAdapter, SlackAdapter, WeComAdapter, WhatsAppAdapter } from './channels/adapters.mjs';
 
 function response(payload) {
   return { ok: true, status: 200, async text() { return JSON.stringify(payload); } };
@@ -66,6 +66,20 @@ test('Weixin adapter stops immediately when the iLink session has expired', asyn
 test('unsupported native adapters fail explicitly instead of falling back to Hermes', async () => {
   const adapter = createChannelAdapter({ account: { id: 'account-unknown', channelType: 'unknown' }, channel: { type: 'unknown' }, runtimeStore: {}, credentials: {} });
   await assert.rejects(() => adapter.connect(), (error) => error.code === 'CHANNEL_ADAPTER_UNAVAILABLE');
+});
+
+test('adapter registry removes a half-initialized adapter after connect failure', async () => {
+  const account = { id: 'account-unsupported', channelId: 'channel-unsupported', channelType: 'unknown' };
+  const registry = createChannelAdapterRegistry({
+    runtimeStore: {
+      getChannelAccount() { return account; },
+      getChannel() { return { id: account.channelId, type: 'unknown', name: 'Unknown' }; },
+    },
+    getCredentials: async () => ({}),
+  });
+  await assert.rejects(() => registry.connect(account.id), (error) => error.code === 'CHANNEL_ADAPTER_UNAVAILABLE');
+  assert.deepEqual(registry.listConnectedAccountIds(), []);
+  assert.equal(registry.get(account.id), null);
 });
 
 test('Telegram adapter uses durable update offset and native sendMessage', async () => {
