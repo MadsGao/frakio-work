@@ -10,7 +10,9 @@ test('rich preview API streams allowed files and blocks other paths', async (t) 
   const data = path.join(home, 'data');
   await mkdir(data, { recursive: true });
   await writeFile(path.join(data, 'preview.md'), '# Preview');
-  const outside = '/etc/hosts';
+  const outside = process.platform === 'win32'
+    ? path.join(process.env.SystemRoot || 'C:\\Windows', 'win.ini')
+    : '/etc/hosts';
 
   process.env.FRAKIO_WORK_HOME = home;
   process.env.FRAKIO_WORK_DISABLE_AUTOSTART = '1';

@@ -9,7 +9,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 test('Linux installer only offers the Linux x64 package and verifies the release digest', async () => {
   const script = await readFile(path.join(root, 'scripts', 'install.sh'), 'utf8');
-  execFileSync('/bin/sh', ['-n', path.join(root, 'scripts', 'install.sh')]);
+  if (process.platform !== 'win32') execFileSync('/bin/sh', ['-n', path.join(root, 'scripts', 'install.sh')]);
   assert.match(script, /releases\/latest/);
   assert.match(script, /releases\/tags\/\$TAG/);
   assert.match(script, /Frakio\.Work\.Web-\$VERSION-\$PLATFORM\.tar\.gz/);

@@ -225,7 +225,7 @@ test('managed CLI packages keep a stable fingerprint after staging is moved', as
     execFile: async (command, _args, options = {}) => {
       if (command === 'npm') {
         const cwd = options.cwd;
-        const binary = path.join(cwd, 'node_modules', '@anthropic-ai', `claude-agent-sdk-${process.platform}-${process.arch}`, 'claude');
+        const binary = path.join(cwd, 'node_modules', '@anthropic-ai', `claude-agent-sdk-${process.platform}-${process.arch}`, process.platform === 'win32' ? 'claude.exe' : 'claude');
         await mkdir(path.dirname(binary), { recursive: true });
         await mkdir(path.join(cwd, 'node_modules', '@anthropic-ai', 'claude-agent-sdk'), { recursive: true });
         await writeFile(binary, 'managed-cli-build');
@@ -275,7 +275,7 @@ test('managed Codex packages revalidate after staging is moved', async (t) => {
     execFile: async (command, _args, options = {}) => {
       if (command === 'npm') {
         const cwd = options.cwd;
-        const binary = path.join(cwd, 'node_modules', '.bin', 'codex');
+        const binary = path.join(cwd, 'node_modules', '.bin', process.platform === 'win32' ? 'codex.cmd' : 'codex');
         await mkdir(path.dirname(binary), { recursive: true });
         await mkdir(path.join(cwd, 'node_modules', '@openai', 'codex'), { recursive: true });
         await writeFile(binary, 'managed-codex-build');

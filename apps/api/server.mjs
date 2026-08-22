@@ -26457,6 +26457,16 @@ export async function createApp() {
   }
   await telemetry.setEnabled(initialTelemetryState.ui?.telemetryEnabled === true && Boolean(initialTelemetryState.ui?.telemetryNoticeSeenAt));
   appInitialized = true;
+  const listen = app.listen.bind(app);
+  app.listen = (...args) => {
+    const server = listen(...args);
+    server.once('close', () => {
+      companyOperations.stop();
+      runtimeModelGateway.close();
+      try { runtimeStore.close(); } catch {}
+    });
+    return server;
+  };
   if (process.env.FRAKIO_WORK_DISABLE_AUTOSTART !== '1') companyOperations.start();
   if (process.env.FRAKIO_WORK_DISABLE_AUTOSTART !== '1' && nativeWorkflowRecovery.resumableWorkflowIds.length) {
     setTimeout(() => {
