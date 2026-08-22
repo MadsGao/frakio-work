@@ -1,8 +1,61 @@
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+
+async function startFakeHermesBridge(t, output) {
+  const runs = new Map();
+  let sequence = 0;
+  const server = net.createServer((socket) => {
+    let input = '';
+    socket.on('data', (chunk) => {
+      input += chunk.toString('utf8');
+      const lineEnd = input.indexOf('\n');
+      if (lineEnd < 0) return;
+      const request = JSON.parse(input.slice(0, lineEnd));
+      const action = request.action;
+      let response = { ok: true };
+      if (action === 'ping') {
+        response = { ok: true, broker: { pid: process.pid }, workers: {}, worker_details: {} };
+      } else if (action === 'chat') {
+        const runId = `channel-run-${++sequence}`;
+        runs.set(runId, true);
+        response = { ok: true, run_id: runId, session_id: request.session_id, status: 'started' };
+      } else if (action === 'get_output') {
+        const runId = String(request.run_id || '');
+        response = {
+          ok: true,
+          run_id: runId,
+          status: 'complete',
+          done: Boolean(runs.get(runId)),
+          cursor: 1,
+          event_cursor: 1,
+          delta: '',
+          output,
+          events: [{ event: 'run.completed', run_id: runId, output }],
+          result: { final_response: output },
+        };
+      }
+      socket.end(`${JSON.stringify(response)}\n`);
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  server.unref();
+  t.after(() => new Promise((resolve) => server.close(() => resolve())));
+  return `tcp://127.0.0.1:${server.address().port}`;
+}
+
+async function waitFor(predicate, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = await predicate();
+    if (value) return value;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error('Timed out waiting for native channel run.');
+}
 
 async function startApp(t) {
   const parent = await mkdtemp(path.join(os.tmpdir(), 'frakio-channel-native-api-'));
@@ -138,6 +191,74 @@ test('external messages create one visible Frakio Thread and reuse it for the sa
   assert.equal(externalThreads[0].defaultAgentId, agentId);
   const conversations = await request(ctx, '/api/conversations');
   assert.equal(conversations.data.conversations.some((thread) => thread.id === externalThreads[0].id), true);
+});
+
+test('native Weixin inbound messages complete through a Frakio Thread and deliver the reply', async (t) => {
+  const previousEndpoint = process.env.HERMES_AGENT_BRIDGE_ENDPOINT;
+  const bridgeEndpoint = await startFakeHermesBridge(t, 'Frakio 频道回复');
+  process.env.HERMES_AGENT_BRIDGE_ENDPOINT = bridgeEndpoint;
+  t.after(() => {
+    if (previousEndpoint === undefined) delete process.env.HERMES_AGENT_BRIDGE_ENDPOINT;
+    else process.env.HERMES_AGENT_BRIDGE_ENDPOINT = previousEndpoint;
+  });
+
+  const ctx = await startApp(t);
+  const nativeFetch = globalThis.fetch;
+  let pollCount = 0;
+  let outbound = null;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url.endsWith('/ilink/bot/getupdates')) {
+      pollCount += 1;
+      const body = pollCount === 1
+        ? { ret: 0, get_updates_buf: '', msgs: [{ from_user_id: 'wx-user', message_id: 'wx-in-1', context_token: 'ctx-1', item_list: [{ type: 1, text_item: { text: '来自微信的测试消息' } }] }] }
+        : { ret: 0, get_updates_buf: '', msgs: [] };
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (url.endsWith('/ilink/bot/sendmessage')) {
+      outbound = JSON.parse(String(init?.body || '{}'));
+      return new Response(JSON.stringify({ ret: 0 }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return nativeFetch(input, init);
+  };
+  t.after(() => { globalThis.fetch = nativeFetch; });
+
+  const agents = await request(ctx, '/api/agents');
+  const agentId = agents.data.agents[0].id;
+  const model = (await request(ctx, '/api/models', {
+    method: 'POST',
+    body: { name: 'Channel integration model', provider: 'Local', kind: 'local', protocol: 'OpenAI Compatible', apiMode: 'chat_completions', baseUrl: 'http://127.0.0.1:1234/v1', model: 'test-model', models: ['test-model'] },
+  })).data.model;
+  const patched = await request(ctx, `/api/agents/${agentId}`, {
+    method: 'PATCH',
+    body: { model: `${model.id}::test-model`, runtimePolicy: { defaultRuntimeId: 'hermes', allowedRuntimeIds: ['hermes'], defaultHarnessId: 'hermes' } },
+  });
+  assert.equal(patched.response.status, 200);
+
+  const connected = await request(ctx, '/api/channel-auth/weixin/connect', {
+    method: 'POST',
+    body: { accountId: 'wx-integration', token: 'test-token', defaultAgentId: agentId },
+  });
+  assert.equal(connected.response.status, 201, JSON.stringify(connected.data));
+  assert.equal(connected.data.pairing.verification, 'none');
+  const accountId = connected.data.account.id;
+  const thread = await waitFor(async () => {
+    const state = JSON.parse(await readFile(path.join(ctx.home, 'data', 'workbench-state.json'), 'utf8'));
+    return state.threads.find((item) => item.source === 'external_channel' && item.channelAccountId === accountId && item.externalConversationId === 'wx-user');
+  });
+  const completed = await waitFor(async () => {
+    const state = JSON.parse(await readFile(path.join(ctx.home, 'data', 'workbench-state.json'), 'utf8'));
+    const current = state.threads.find((item) => item.id === thread.id);
+    return current?.messages.some((message) => message.content === 'Frakio 频道回复') ? current : null;
+  });
+  assert.equal(completed.defaultAgentId, agentId);
+  assert.ok(outbound);
+  assert.equal(outbound.msg.to_user_id, 'wx-user');
+  assert.equal(outbound.msg.context_token, 'ctx-1');
+  assert.equal(outbound.msg.item_list[0].text_item.text, 'Frakio 频道回复');
+
+  const disconnected = await request(ctx, `/api/channels/${connected.data.account.channelId}/accounts/${accountId}/disconnect`, { method: 'POST' });
+  assert.equal(disconnected.response.status, 200);
 });
 
 test('Hermes channel credentials migrate once and are never used as a runtime fallback', async (t) => {
