@@ -37,6 +37,24 @@ export function resolveModelSelection(modelValue, models = []) {
     };
   }
 
+  // Provider records can be recreated during an upgrade while the concrete
+  // model name remains valid. Preserve that user choice instead of rejecting
+  // every existing Agent whose persisted value contains the old profile ID.
+  // The first matching profile is deterministic because `models` is ordered
+  // by the Model Center's current preference order.
+  const byStaleProfileModelName = modelName
+    ? normalized.find((model) => modelNames(model).includes(modelName))
+    : null;
+  if (byStaleProfileModelName) {
+    return {
+      selectedModel: byStaleProfileModelName,
+      selectedName: modelName,
+      selectionValue: modelSelectionValue(byStaleProfileModelName, modelName),
+      requestedValue: raw,
+      recoveredFromStaleProfile: true,
+    };
+  }
+
   const byConcreteModel = normalized.find((model) => modelNames(model).includes(raw));
   if (byConcreteModel) {
     return {

@@ -23,6 +23,14 @@ test('model selection supports canonical profile and model values', () => {
   assert.equal(resolved.selectedName, 'deepseek-v4-flash');
 });
 
+test('model selection recovers a concrete model when its persisted profile ID was replaced', () => {
+  const resolved = resolveModelSelection('model_old_provider::deepseek-v4-flash', models);
+  assert.equal(resolved.selectedModel.id, 'model_deepseek');
+  assert.equal(resolved.selectedName, 'deepseek-v4-flash');
+  assert.equal(resolved.selectionValue, 'model_deepseek::deepseek-v4-flash');
+  assert.equal(resolved.recoveredFromStaleProfile, true);
+});
+
 test('thread selection wins over Agent and global defaults', () => {
   const resolved = resolveModelSelectionByPrecedence({
     threadModel: 'model_deepseek::deepseek-v4-flash',
