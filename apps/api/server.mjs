@@ -26461,9 +26461,13 @@ export async function createApp() {
   app.listen = (...args) => {
     const server = listen(...args);
     server.once('close', () => {
-      companyOperations.stop();
-      runtimeModelGateway.close();
-      try { runtimeStore.close(); } catch {}
+      // Terminal runtime events may still be flushing when an embedded server
+      // stops accepting requests. Keep its store alive through that final turn.
+      setTimeout(() => {
+        companyOperations.stop();
+        runtimeModelGateway.close();
+        try { runtimeStore.close(); } catch {}
+      }, 750);
     });
     return server;
   };
