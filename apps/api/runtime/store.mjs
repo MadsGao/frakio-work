@@ -131,6 +131,71 @@ export function createRuntimeStore(filePath) {
       updated_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS outbox_events_queue_idx ON outbox_events(status, available_at, created_at);
+    CREATE TABLE IF NOT EXISTS channels (
+      id TEXT PRIMARY KEY,
+      type TEXT NOT NULL,
+      name TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'disconnected',
+      capabilities_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS channels_type_idx ON channels(type, updated_at DESC);
+    CREATE TABLE IF NOT EXISTS channel_accounts (
+      id TEXT PRIMARY KEY,
+      channel_id TEXT NOT NULL,
+      account_key TEXT NOT NULL,
+      display_name TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'draft',
+      default_agent_id TEXT NOT NULL DEFAULT '',
+      credential_ref TEXT NOT NULL DEFAULT '',
+      capabilities_json TEXT NOT NULL DEFAULT '{}',
+      last_connected_at TEXT,
+      last_error TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(channel_id, account_key),
+      FOREIGN KEY(channel_id) REFERENCES channels(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS channel_accounts_agent_idx ON channel_accounts(default_agent_id, status);
+    CREATE TABLE IF NOT EXISTS channel_conversations (
+      id TEXT PRIMARY KEY,
+      channel_account_id TEXT NOT NULL,
+      external_conversation_id TEXT NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'direct',
+      title TEXT NOT NULL DEFAULT '',
+      thread_id TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(channel_account_id, external_conversation_id),
+      FOREIGN KEY(channel_account_id) REFERENCES channel_accounts(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS channel_conversations_thread_idx ON channel_conversations(thread_id);
+    CREATE TABLE IF NOT EXISTS channel_events (
+      id TEXT PRIMARY KEY,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      channel_account_id TEXT NOT NULL,
+      external_conversation_id TEXT NOT NULL,
+      external_message_id TEXT NOT NULL DEFAULT '',
+      direction TEXT NOT NULL DEFAULT 'inbound',
+      payload_json TEXT NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL DEFAULT 'queued',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      available_at TEXT NOT NULL,
+      processed_at TEXT,
+      last_error TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY(channel_account_id) REFERENCES channel_accounts(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS channel_events_queue_idx ON channel_events(status, available_at, created_at);
+    CREATE INDEX IF NOT EXISTS channel_events_conversation_idx ON channel_events(channel_account_id, external_conversation_id, created_at);
+    CREATE TABLE IF NOT EXISTS channel_account_state (
+      channel_account_id TEXT PRIMARY KEY,
+      state_json TEXT NOT NULL DEFAULT '{}',
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY(channel_account_id) REFERENCES channel_accounts(id) ON DELETE CASCADE
+    );
     CREATE TABLE IF NOT EXISTS companies (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -1759,6 +1824,59 @@ export function createRuntimeStore(filePath) {
     updatedAt: row.updated_at,
   });
 
+  const mapChannel = (row) => row && ({
+    id: row.id,
+    type: row.type,
+    name: row.name,
+    status: row.status,
+    capabilities: json(row.capabilities_json),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  });
+
+  const mapChannelAccount = (row) => row && ({
+    id: row.id,
+    channelId: row.channel_id,
+    accountKey: row.account_key,
+    displayName: row.display_name,
+    status: row.status,
+    defaultAgentId: row.default_agent_id,
+    credentialRef: row.credential_ref,
+    capabilities: json(row.capabilities_json),
+    lastConnectedAt: row.last_connected_at,
+    lastError: row.last_error || '',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  });
+
+  const mapChannelConversation = (row) => row && ({
+    id: row.id,
+    channelAccountId: row.channel_account_id,
+    externalConversationId: row.external_conversation_id,
+    kind: row.kind,
+    title: row.title,
+    threadId: row.thread_id,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  });
+
+  const mapChannelEvent = (row) => row && ({
+    id: row.id,
+    idempotencyKey: row.idempotency_key,
+    channelAccountId: row.channel_account_id,
+    externalConversationId: row.external_conversation_id,
+    externalMessageId: row.external_message_id,
+    direction: row.direction,
+    payload: json(row.payload_json),
+    status: row.status,
+    attempts: Number(row.attempts || 0),
+    availableAt: row.available_at,
+    processedAt: row.processed_at,
+    lastError: row.last_error || '',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  });
+
   const mapKnowledgeSource = (row) => row && ({
     id: row.id,
     vaultId: row.vault_id,
@@ -2006,6 +2124,133 @@ export function createRuntimeStore(filePath) {
         db.exec('ROLLBACK');
         throw error;
       }
+    },
+    getChannel(id) {
+      return mapChannel(db.prepare('SELECT * FROM channels WHERE id=?').get(String(id || '')));
+    },
+    listChannels({ type = '', status = '' } = {}) {
+      const clauses = [];
+      const args = [];
+      if (type) { clauses.push('type=?'); args.push(String(type)); }
+      if (status) { clauses.push('status=?'); args.push(String(status)); }
+      return db.prepare(`SELECT * FROM channels${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY updated_at DESC`).all(...args).map(mapChannel);
+    },
+    upsertChannel(input = {}) {
+      const id = String(input.id || `channel_${randomUUID()}`).trim();
+      const type = String(input.type || '').trim().toLowerCase();
+      const name = String(input.name || type || id).trim();
+      if (!type) throw Object.assign(new Error('Channel type is required.'), { code: 'CHANNEL_TYPE_REQUIRED', status: 400 });
+      const current = timestamp();
+      db.prepare(`INSERT INTO channels(id,type,name,status,capabilities_json,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET type=excluded.type,name=excluded.name,status=excluded.status,capabilities_json=excluded.capabilities_json,updated_at=excluded.updated_at`)
+        .run(id, type, name, String(input.status || 'disconnected'), encode(input.capabilities || {}), input.createdAt || current, current);
+      db.prepare('UPDATE channel_accounts SET capabilities_json=?,updated_at=? WHERE channel_id=?')
+        .run(encode(input.capabilities || {}), current, id);
+      return api.getChannel(id);
+    },
+    getChannelAccount(id) {
+      return mapChannelAccount(db.prepare('SELECT * FROM channel_accounts WHERE id=?').get(String(id || '')));
+    },
+    listChannelAccounts({ channelId = '', agentId = '', status = '' } = {}) {
+      const clauses = [];
+      const args = [];
+      if (channelId) { clauses.push('channel_id=?'); args.push(String(channelId)); }
+      if (agentId) { clauses.push('default_agent_id=?'); args.push(String(agentId)); }
+      if (status) { clauses.push('status=?'); args.push(String(status)); }
+      return db.prepare(`SELECT * FROM channel_accounts${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY updated_at DESC`).all(...args).map(mapChannelAccount);
+    },
+    getChannelAccountByKey(channelId, accountKey) {
+      return mapChannelAccount(db.prepare('SELECT * FROM channel_accounts WHERE channel_id=? AND account_key=?').get(String(channelId || ''), String(accountKey || '')));
+    },
+    upsertChannelAccount(input = {}) {
+      const channelId = String(input.channelId || '').trim();
+      const channel = api.getChannel(channelId);
+      if (!channel) throw Object.assign(new Error('Channel not found.'), { code: 'CHANNEL_NOT_FOUND', status: 404 });
+      const accountKey = String(input.accountKey || '').trim();
+      if (!accountKey) throw Object.assign(new Error('Channel account key is required.'), { code: 'CHANNEL_ACCOUNT_KEY_REQUIRED', status: 400 });
+      const capabilities = channel.capabilities || {};
+      const existingById = input.id ? api.getChannelAccount(input.id) : null;
+      if (capabilities.accountMultiplicity === 'single' && !api.getChannelAccountByKey(channelId, accountKey) && existingById?.channelId !== channelId) {
+        const count = db.prepare('SELECT COUNT(*) AS count FROM channel_accounts WHERE channel_id=?').get(channelId)?.count || 0;
+        if (Number(count) > 0) throw Object.assign(new Error('这个通道只允许连接一个账号。'), { code: 'CHANNEL_ACCOUNT_LIMIT', status: 409 });
+      }
+      const id = String(input.id || `channel_account_${randomUUID()}`).trim();
+      const current = timestamp();
+      db.prepare(`INSERT INTO channel_accounts(id,channel_id,account_key,display_name,status,default_agent_id,credential_ref,capabilities_json,last_connected_at,last_error,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET account_key=excluded.account_key,display_name=excluded.display_name,status=excluded.status,default_agent_id=excluded.default_agent_id,credential_ref=excluded.credential_ref,capabilities_json=excluded.capabilities_json,last_connected_at=excluded.last_connected_at,last_error=excluded.last_error,updated_at=excluded.updated_at`)
+        .run(id, channelId, accountKey, String(input.displayName || accountKey), String(input.status || 'draft'), String(input.defaultAgentId || ''), String(input.credentialRef || ''), encode(capabilities), input.lastConnectedAt || null, String(input.lastError || ''), input.createdAt || current, current);
+      return api.getChannelAccount(id);
+    },
+    updateChannelAccountStatus(id, status, patch = {}) {
+      const account = api.getChannelAccount(id);
+      if (!account) return null;
+      const current = timestamp();
+      db.prepare('UPDATE channel_accounts SET status=?,last_connected_at=?,last_error=?,updated_at=? WHERE id=?')
+        .run(String(status || account.status), patch.lastConnectedAt === undefined ? account.lastConnectedAt : patch.lastConnectedAt, String(patch.lastError === undefined ? account.lastError || '' : patch.lastError), current, account.id);
+      return api.getChannelAccount(account.id);
+    },
+    deleteChannelAccount(id) {
+      const account = api.getChannelAccount(id);
+      if (!account) return null;
+      db.prepare('DELETE FROM channel_accounts WHERE id=?').run(account.id);
+      return account;
+    },
+    getChannelAccountState(channelAccountId) {
+      const row = db.prepare('SELECT state_json FROM channel_account_state WHERE channel_account_id=?').get(String(channelAccountId || ''));
+      return row ? json(row.state_json) : {};
+    },
+    patchChannelAccountState(channelAccountId, patch = {}) {
+      const id = String(channelAccountId || '').trim();
+      if (!id) return {};
+      const current = api.getChannelAccountState(id);
+      const next = { ...current, ...patch };
+      db.prepare(`INSERT INTO channel_account_state(channel_account_id,state_json,updated_at) VALUES(?,?,?)
+        ON CONFLICT(channel_account_id) DO UPDATE SET state_json=excluded.state_json,updated_at=excluded.updated_at`)
+        .run(id, encode(next), timestamp());
+      return next;
+    },
+    getChannelConversation(channelAccountId, externalConversationId) {
+      return mapChannelConversation(db.prepare('SELECT * FROM channel_conversations WHERE channel_account_id=? AND external_conversation_id=?').get(String(channelAccountId || ''), String(externalConversationId || '')));
+    },
+    upsertChannelConversation(input = {}) {
+      const id = String(input.id || `channel_conversation_${randomUUID()}`).trim();
+      const current = timestamp();
+      db.prepare(`INSERT INTO channel_conversations(id,channel_account_id,external_conversation_id,kind,title,thread_id,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?)
+        ON CONFLICT(channel_account_id,external_conversation_id) DO UPDATE SET kind=excluded.kind,title=excluded.title,thread_id=CASE WHEN excluded.thread_id != '' THEN excluded.thread_id ELSE channel_conversations.thread_id END,updated_at=excluded.updated_at`)
+        .run(id, String(input.channelAccountId || ''), String(input.externalConversationId || ''), String(input.kind || 'direct'), String(input.title || ''), String(input.threadId || ''), input.createdAt || current, current);
+      return api.getChannelConversation(input.channelAccountId, input.externalConversationId);
+    },
+    getChannelEventByIdempotencyKey(key) {
+      return mapChannelEvent(db.prepare('SELECT * FROM channel_events WHERE idempotency_key=?').get(String(key || '')));
+    },
+    enqueueChannelEvent(input = {}) {
+      const idempotencyKey = String(input.idempotencyKey || `${input.channelAccountId}:${input.externalMessageId || randomUUID()}`).trim();
+      const existing = api.getChannelEventByIdempotencyKey(idempotencyKey);
+      if (existing) return existing;
+      const current = timestamp();
+      const id = String(input.id || `channel_event_${randomUUID()}`).trim();
+      db.prepare(`INSERT INTO channel_events(id,idempotency_key,channel_account_id,external_conversation_id,external_message_id,direction,payload_json,status,attempts,available_at,processed_at,last_error,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, idempotencyKey, String(input.channelAccountId || ''), String(input.externalConversationId || ''), String(input.externalMessageId || ''), String(input.direction || 'inbound'), encode(input.payload || {}), String(input.status || 'queued'), Number(input.attempts || 0), input.availableAt || current, input.processedAt || null, String(input.lastError || ''), input.createdAt || current, current);
+      return mapChannelEvent(db.prepare('SELECT * FROM channel_events WHERE id=?').get(id));
+    },
+    updateChannelEvent(id, patch = {}) {
+      const event = mapChannelEvent(db.prepare('SELECT * FROM channel_events WHERE id=?').get(String(id || '')));
+      if (!event) return null;
+      const current = timestamp();
+      db.prepare('UPDATE channel_events SET status=?,attempts=?,processed_at=?,last_error=?,available_at=?,updated_at=? WHERE id=?')
+        .run(String(patch.status || event.status), Number(patch.attempts === undefined ? event.attempts : patch.attempts), patch.processedAt === undefined ? event.processedAt : patch.processedAt, String(patch.lastError === undefined ? event.lastError : patch.lastError), patch.availableAt || event.availableAt, current, event.id);
+      return mapChannelEvent(db.prepare('SELECT * FROM channel_events WHERE id=?').get(event.id));
+    },
+    listChannelEvents({ channelAccountId = '', status = '', limit = 200 } = {}) {
+      const clauses = [];
+      const args = [];
+      if (channelAccountId) { clauses.push('channel_account_id=?'); args.push(String(channelAccountId)); }
+      if (status) { clauses.push('status=?'); args.push(String(status)); }
+      args.push(Math.max(1, Math.min(1000, Number(limit || 200))));
+      return db.prepare(`SELECT * FROM channel_events${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY created_at DESC LIMIT ?`).all(...args).map(mapChannelEvent);
     },
     appendCompanyEvent(input = {}) {
       const idempotencyKey = String(input.idempotencyKey || '').trim();

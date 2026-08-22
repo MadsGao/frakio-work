@@ -114,6 +114,8 @@ import { recoverCompanyKnowledge } from './company/knowledge-recovery.mjs';
 import { assertBillingAllowed, billingContext, mountBillingRoutes, pricingSnapshot, recordBillingBlock, recordBillingUsage } from './company/billing.mjs';
 import { createCompanyOperations, mountCompanyOperationsRoutes, scheduleCompanyOperationRecovery } from './company/operations.mjs';
 import { createCompanyAgent, mountCompanyAgentRoutes } from './company/agents.mjs';
+import { channelPlatformCapabilities, mountChannelRoutes } from './channels.mjs';
+import { createChannelAdapterRegistry } from './channels/adapters.mjs';
 import { createNetworkService, NetworkServiceError } from './network/service.mjs';
 import { createPlatformRouter } from './network/platform-router.mjs';
 import { BrowserClientError, createBrowserClient } from './browser/client.mjs';
@@ -224,6 +226,19 @@ let modelAvailabilityPersistence = Promise.resolve();
 const maxConcurrentModelAvailabilityChecks = 2;
 const modelAvailabilitySessionTtlMs = 15 * 60 * 1000;
 const runtimeStore = createRuntimeStore(runtimeDatabasePath);
+for (const channel of runtimeStore.listChannels()) {
+  const capabilities = channelPlatformCapabilities[channel.type];
+  if (capabilities) runtimeStore.upsertChannel({ ...channel, capabilities });
+}
+const channelAdapterRegistry = createChannelAdapterRegistry({
+  runtimeStore,
+  getCredentials: async (account) => {
+    const secrets = await readSecrets();
+    return secrets.channels?.[account.credentialRef] || {};
+  },
+  onMessage: (event) => ingestNativeChannelMessage(event),
+  onStatus: (status, error) => captureTelemetry('feature_used', { feature: 'frakio_channel_adapter_status', status, error: String(error || '').slice(0, 240) }),
+});
 const runtimeModelGateway = createRuntimeModelGateway({ origin: () => `${tlsEnabled ? 'https' : 'http'}://127.0.0.1:${port}` });
 const knowledgeGateway = createKnowledgeGateway({ store: runtimeStore });
 const memoryLedger = createMemoryLedger({ store: runtimeStore });
@@ -509,6 +524,7 @@ const hermesPlatformEnvMap = {
   DISCORD_BOT_TOKEN: ['discord', 'token'],
   DISCORD_PROXY: ['discord', 'proxy'],
   SLACK_BOT_TOKEN: ['slack', 'token'],
+  SLACK_APP_TOKEN: ['slack', 'extra.app_token'],
   MATRIX_ACCESS_TOKEN: ['matrix', 'token'],
   MATRIX_PROXY: ['matrix', 'proxy'],
   MATRIX_HOMESERVER: ['matrix', 'extra.homeserver'],
@@ -540,6 +556,7 @@ const hermesPlatformEnvByPlatform = Object.entries(hermesPlatformEnvMap).reduce(
   acc[platform][cfgPath] = envKey;
   return acc;
 }, {});
+const channelLabelsByType = { weixin: '微信', feishu: '飞书', telegram: 'Telegram', qqbot: 'QQ Bot', discord: 'Discord', slack: 'Slack', whatsapp: 'WhatsApp', matrix: 'Matrix', dingtalk: '钉钉', wecom: '企业微信' };
 const weixinIlinkBase = 'https://ilinkai.weixin.qq.com';
 const hermesProxyEnvKeys = ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY'];
 const hermesConfigSections = new Set(['display', 'agent', 'memory', 'skills', 'compression', 'session_reset', 'approvals', 'tts', 'stt', 'telegram', 'discord', 'slack', 'whatsapp', 'matrix', 'weixin', 'wecom', 'feishu', 'dingtalk', 'qqbot']);
@@ -707,6 +724,291 @@ mountDiscussionRoutes(app, { runtimeStore, readState });
 mountCompanyKnowledgeRoutes(app, { runtimeStore, readState, writeState, memoryService, knowledgeGateway, ensureCompanyKnowledge });
 mountBillingRoutes(app, { runtimeStore });
 mountCompanyOperationsRoutes(app, { operations: companyOperations });
+mountChannelRoutes(app, { runtimeStore, readState, onDeleteAccount: async (account) => deleteChannelCredentials(account?.credentialRef) });
+
+async function ingestNativeChannelMessage(body = {}) {
+  const account = runtimeStore.getChannelAccount(body.channelAccountId);
+  const channel = account ? runtimeStore.getChannel(account.channelId) : null;
+  if (!channel || !account) throw Object.assign(new Error('频道账号不存在。'), { code: 'CHANNEL_ACCOUNT_NOT_FOUND', status: 404 });
+  if (!account.defaultAgentId) throw Object.assign(new Error('频道账号尚未绑定 Agent。'), { code: 'CHANNEL_AGENT_REQUIRED', status: 409 });
+  const externalConversationId = String(body.externalConversationId || body.conversationId || '').trim();
+  const externalMessageId = String(body.externalMessageId || body.messageId || '').trim();
+  const text = String(body.text || body.message || body.payload?.text || '').trim();
+  if (!externalConversationId || !externalMessageId || !text) throw Object.assign(new Error('外部会话、消息 ID 和文本不能为空。'), { code: 'CHANNEL_EVENT_INVALID', status: 400 });
+  const event = runtimeStore.enqueueChannelEvent({
+    idempotencyKey: String(body.idempotencyKey || `${account.id}:${externalMessageId}`),
+    channelAccountId: account.id,
+    externalConversationId,
+    externalMessageId,
+    direction: 'inbound',
+    payload: { ...body, text },
+  });
+  if (event.status === 'processed') return { accepted: true, duplicate: true, event };
+  const state = await readState();
+  const agent = (state.agents || []).find((item) => item.id === account.defaultAgentId);
+  if (!agent) throw Object.assign(new Error('频道绑定的 Agent 不存在。'), { code: 'CHANNEL_AGENT_NOT_FOUND', status: 409 });
+  let conversation = runtimeStore.getChannelConversation(account.id, externalConversationId);
+  let thread = conversation?.threadId ? state.threads.find((item) => item.id === conversation.threadId) : null;
+  if (!thread) {
+    thread = createThreadRecord({
+      spaceId: state.ui?.activeSpaceId || state.spaces?.[0]?.id || null,
+      workspaceId: null,
+      title: String(body.conversationTitle || `${channel.name} · ${externalConversationId}`).slice(0, 160),
+      vaultId: null,
+      selectedAgents: [agent.id],
+      agentHarnessDefaults: agentHarnessDefaultsFor(state, [agent.id]),
+      mode: 'direct',
+      executionMode: 'chat',
+      primaryAgentId: agent.id,
+      defaultAgentId: agent.id,
+      threadKind: 'workspace',
+    });
+    thread.source = 'external_channel';
+    thread.channelAccountId = account.id;
+    thread.externalConversationId = externalConversationId;
+    state.threads.unshift(thread);
+    await writeState(state);
+  }
+  conversation = runtimeStore.upsertChannelConversation({ channelAccountId: account.id, externalConversationId, kind: body.conversationKind || 'direct', title: body.conversationTitle || '', threadId: thread.id });
+  const internalReq = {
+    params: { id: thread.id },
+    body: {
+      message: text,
+      targetAgentId: agent.id,
+      selectedAgents: [agent.id],
+      clientMessageId: `channel:${event.id}`,
+      channelId: channel.id,
+      channelAccountId: account.id,
+      externalConversationId,
+    },
+  };
+  const result = await new Promise((resolve) => {
+    const internalRes = {
+      statusCode: 200,
+      payload: null,
+      status(code) { this.statusCode = code; return this; },
+      json(payload) { this.payload = payload; resolve(this); return this; },
+    };
+    Promise.resolve(startRuntimeRunRequest(internalReq, internalRes)).catch((error) => {
+      internalRes.statusCode = error.status || 500;
+      internalRes.payload = { error: error.message || '频道消息执行失败。', code: error.code || 'CHANNEL_RUNTIME_ERROR' };
+      resolve(internalRes);
+    });
+  });
+  const processed = result.statusCode >= 200 && result.statusCode < 300;
+  runtimeStore.updateChannelEvent(event.id, { status: processed ? 'processed' : 'failed', processedAt: processed ? now() : null, lastError: processed ? '' : result.payload?.error || '频道消息执行失败。' });
+  captureTelemetry('feature_used', { feature: 'frakio_channel_message', channel: channel.type, outcome: processed ? 'accepted' : 'failed' });
+  return { accepted: processed, event: runtimeStore.getChannelEventByIdempotencyKey(event.idempotencyKey), threadId: thread.id, run: result.payload, statusCode: processed ? 202 : result.statusCode || 500 };
+}
+
+// External channel ingress is normalized here before entering the regular
+// Frakio Runtime Router. Adapters only need to POST a canonical event.
+app.post('/api/channels/:id/accounts/:accountId/events', async (req, res) => {
+  try {
+    const channel = runtimeStore.getChannel(req.params.id);
+    const account = runtimeStore.getChannelAccount(req.params.accountId);
+    if (!channel || !account || account.channelId !== channel.id) return res.status(404).json({ error: '频道账号不存在。', code: 'CHANNEL_ACCOUNT_NOT_FOUND' });
+    const result = await ingestNativeChannelMessage({ ...(req.body || {}), channelAccountId: account.id });
+    return res.status(result.statusCode || 200).json(result);
+  } catch (error) {
+    res.status(error.status || 500).json({ error: error.message || '频道消息接收失败。', code: error.code || 'CHANNEL_RECEIVE_ERROR' });
+  }
+});
+
+app.get('/api/channel-auth/weixin/qrcode', async (_req, res) => {
+  try {
+    const url = new URL('/ilink/bot/get_bot_qrcode', weixinIlinkBase);
+    url.searchParams.set('bot_type', '3');
+    const response = await fetchExternalJson(url, { timeoutMs: 15000 });
+    if (!response.ok) return res.status(response.status || 502).json({ error: response.body?.error || '微信二维码获取失败。', code: 'CHANNEL_QR_ERROR' });
+    const data = response.body || {};
+    if (!data.qrcode) return res.status(502).json({ error: '微信二维码内容为空。', code: 'CHANNEL_QR_EMPTY' });
+    res.json({ qrcode: data.qrcode, qrcodeUrl: data.qrcode_img_content || data.qrcode_url || '' });
+  } catch (error) {
+    res.status(500).json({ error: error.message || '微信二维码获取失败。', code: 'CHANNEL_QR_ERROR' });
+  }
+});
+
+app.get('/api/channel-auth/weixin/qrcode/status', async (req, res) => {
+  const qrcode = String(req.query?.qrcode || '').trim();
+  if (!qrcode) return res.status(400).json({ error: '二维码标识不能为空。', code: 'CHANNEL_QR_REQUIRED' });
+  try {
+    const url = new URL('/ilink/bot/get_qrcode_status', weixinIlinkBase);
+    url.searchParams.set('qrcode', qrcode);
+    const response = await fetchExternalJson(url, { timeoutMs: 35000, headers: { 'iLink-App-ClientVersion': '1' } });
+    if (!response.ok) return res.status(response.status || 502).json({ error: response.body?.error || '微信扫码状态读取失败。', code: 'CHANNEL_QR_STATUS_ERROR' });
+    const data = response.body || {};
+    const status = data.status || 'wait';
+    if (status === 'confirmed') return res.json({ status, accountId: data.ilink_bot_id, token: data.bot_token, baseUrl: data.baseurl });
+    res.json({ status });
+  } catch (error) {
+    res.status(500).json({ error: error.message || '微信扫码状态读取失败。', code: 'CHANNEL_QR_STATUS_ERROR' });
+  }
+});
+
+app.post('/api/channel-auth/weixin/connect', async (req, res) => {
+  try {
+    const accountId = String(req.body?.accountId || '').trim();
+    const token = String(req.body?.token || '').trim();
+    const baseUrl = String(req.body?.baseUrl || '').trim();
+    const defaultAgentId = String(req.body?.defaultAgentId || '').trim();
+    if (!accountId || !token || !defaultAgentId) return res.status(400).json({ error: '微信账号、扫码凭据和 Agent 不能为空。', code: 'CHANNEL_WEIXIN_ACCOUNT_INVALID' });
+    const state = await readState();
+    const agent = state.agents.find((item) => item.id === defaultAgentId);
+    if (!agent) return res.status(404).json({ error: '未找到要绑定的 Frakio Agent。', code: 'CHANNEL_AGENT_NOT_FOUND' });
+    const channel = runtimeStore.upsertChannel({ id: 'channel_weixin', type: 'weixin', name: '微信', status: 'disconnected', capabilities: channelPlatformCapabilities.weixin });
+    const existingAccount = runtimeStore.getChannelAccountByKey(channel.id, accountId) || runtimeStore.listChannelAccounts({ channelId: channel.id })[0] || null;
+    if (existingAccount) await channelAdapterRegistry.disconnect(existingAccount.id);
+    const credentialRef = `weixin:${accountId}`;
+    await writeChannelCredentials(credentialRef, { type: 'weixin', accountId, token, baseUrl: baseUrl || weixinIlinkBase });
+    const draftAccount = runtimeStore.upsertChannelAccount({ ...(existingAccount ? { id: existingAccount.id, createdAt: existingAccount.createdAt } : {}), channelId: channel.id, accountKey: accountId, displayName: agent.name ? `${agent.name} · ${accountId}` : accountId, status: 'connecting', defaultAgentId, credentialRef, capabilities: channel.capabilities });
+    if (existingAccount?.credentialRef && existingAccount.credentialRef !== credentialRef) await deleteChannelCredentials(existingAccount.credentialRef);
+    let adapter = null;
+    try {
+      adapter = await channelAdapterRegistry.connect(draftAccount.id);
+    } catch (error) {
+      const account = runtimeStore.upsertChannelAccount({ id: draftAccount.id, createdAt: draftAccount.createdAt, channelId: channel.id, accountKey: accountId, displayName: agent.name ? `${agent.name} · ${accountId}` : accountId, status: 'error', defaultAgentId, credentialRef, capabilities: channel.capabilities, lastError: error.message || '连接启动失败。' });
+      return res.status(503).json({ error: error.message || '微信连接启动失败。', code: 'CHANNEL_CONNECTION_ERROR', channel, account });
+    }
+    const connected = adapter?.status === 'connected';
+    const account = runtimeStore.upsertChannelAccount({ id: draftAccount.id, createdAt: draftAccount.createdAt, channelId: channel.id, accountKey: accountId, displayName: agent.name ? `${agent.name} · ${accountId}` : accountId, status: connected ? 'connected' : 'degraded', defaultAgentId, credentialRef, capabilities: channel.capabilities, lastConnectedAt: connected ? now() : null, lastError: connected ? '' : 'Adapter 未确认运行。' });
+    captureTelemetry('feature_used', { feature: 'frakio_channel_connected', channel: 'weixin', outcome: connected ? 'completed' : 'degraded' });
+    res.status(201).json({ channel, account, adapter, pairing: { method: 'qr', verification: 'none' } });
+  } catch (error) {
+    res.status(error.status || 500).json({ error: error.message || '微信账号保存失败。', code: error.code || 'CHANNEL_WEIXIN_SAVE_ERROR' });
+  }
+});
+
+app.post('/api/channel-accounts', async (req, res) => {
+  try {
+    const type = String(req.body?.type || '').trim().toLowerCase();
+    const defaultAgentId = String(req.body?.defaultAgentId || '').trim();
+    const credentials = req.body?.credentials && typeof req.body.credentials === 'object' ? req.body.credentials : {};
+    if (!['telegram', 'feishu', 'qqbot', 'discord', 'slack', 'matrix', 'whatsapp', 'dingtalk', 'wecom'].includes(type)) return res.status(400).json({ error: '该平台尚未开放原生账号配置。', code: 'CHANNEL_ADAPTER_UNAVAILABLE' });
+    const state = await readState();
+    const agent = (state.agents || []).find((item) => item.id === defaultAgentId);
+    if (!agent) return res.status(404).json({ error: '未找到要绑定的 Frakio Agent。', code: 'CHANNEL_AGENT_NOT_FOUND' });
+    const normalized = type === 'whatsapp'
+      ? { type }
+      : ['telegram', 'discord'].includes(type)
+      ? { type, token: String(credentials.token || '').trim() }
+      : type === 'slack'
+        ? { type, botToken: String(credentials.botToken || '').trim(), appToken: String(credentials.appToken || '').trim() }
+      : type === 'matrix'
+        ? { type, homeserver: String(credentials.homeserver || '').trim(), accessToken: String(credentials.accessToken || '').trim(), userId: String(credentials.userId || '').trim() }
+      : type === 'feishu'
+        ? { type, appId: String(credentials.appId || '').trim(), appSecret: String(credentials.appSecret || '').trim(), domain: credentials.domain === 'lark' ? 'lark' : 'feishu', encryptKey: String(credentials.encryptKey || '').trim(), verificationToken: String(credentials.verificationToken || '').trim() }
+      : type === 'dingtalk'
+        ? { type, clientId: String(credentials.clientId || '').trim(), clientSecret: String(credentials.clientSecret || '').trim() }
+      : type === 'wecom'
+        ? { type, botId: String(credentials.botId || '').trim(), secret: String(credentials.secret || '').trim(), websocketUrl: String(credentials.websocketUrl || '').trim() }
+        : { type, appId: String(credentials.appId || '').trim(), appSecret: String(credentials.appSecret || '').trim() };
+    const missingCredentials = type === 'whatsapp' ? false : ['telegram', 'discord'].includes(type) ? !normalized.token : type === 'slack' ? !normalized.botToken || !normalized.appToken : type === 'matrix' ? !normalized.homeserver || !normalized.accessToken : type === 'dingtalk' ? !normalized.clientId || !normalized.clientSecret : type === 'wecom' ? !normalized.botId || !normalized.secret : !normalized.appId || !normalized.appSecret;
+    if (missingCredentials) return res.status(400).json({ error: '频道凭据不完整。', code: 'CHANNEL_CREDENTIAL_MISSING' });
+    const identity = type === 'whatsapp' ? `wa-${randomUUID()}` : ['telegram', 'discord'].includes(type) ? createHash('sha256').update(normalized.token).digest('hex').slice(0, 16) : type === 'slack' ? createHash('sha256').update(normalized.botToken).digest('hex').slice(0, 16) : type === 'matrix' ? normalized.userId || createHash('sha256').update(normalized.accessToken).digest('hex').slice(0, 16) : type === 'dingtalk' ? normalized.clientId : type === 'wecom' ? normalized.botId : normalized.appId;
+    const channel = runtimeStore.upsertChannel({ id: `channel_${type}`, type, name: channelLabelsByType[type] || type, status: 'disconnected', capabilities: channelPlatformCapabilities[type] });
+    const credentialRef = `${type}:${identity}`;
+    await writeChannelCredentials(credentialRef, { ...normalized, accountId: identity });
+    const displayName = String(req.body?.displayName || '').trim() || `${agent.name || agent.id} · ${identity}`;
+    const existingAccount = runtimeStore.getChannelAccountByKey(channel.id, identity);
+    let account = runtimeStore.upsertChannelAccount({ ...(existingAccount ? { id: existingAccount.id } : {}), channelId: channel.id, accountKey: identity, displayName, status: 'connecting', defaultAgentId, credentialRef, capabilities: channel.capabilities });
+    try {
+      const adapter = await channelAdapterRegistry.connect(account.id);
+      const nextStatus = adapter?.status === 'connected' ? 'connected' : adapter?.status === 'connecting' ? 'connecting' : 'degraded';
+      account = runtimeStore.updateChannelAccountStatus(account.id, nextStatus, { lastConnectedAt: adapter?.status === 'connected' ? now() : null, lastError: '' });
+      return res.status(201).json({ channel, account, adapter, pairing: { verification: 'none' } });
+    } catch (error) {
+      account = runtimeStore.updateChannelAccountStatus(account.id, 'error', { lastError: String(error.message || error).slice(0, 500) });
+      return res.status(503).json({ error: error.message || '频道连接失败。', code: error.code || 'CHANNEL_CONNECTION_ERROR', channel, account });
+    }
+  } catch (error) {
+    res.status(error.status || 500).json({ error: error.message || '频道账号创建失败。', code: error.code || 'CHANNEL_ACCOUNT_CREATE_ERROR' });
+  }
+});
+
+app.get('/api/channel-accounts/:accountId/pairing', async (req, res) => {
+  try {
+    const account = runtimeStore.getChannelAccount(req.params.accountId);
+    if (!account) return res.status(404).json({ error: '频道账号不存在。', code: 'CHANNEL_ACCOUNT_NOT_FOUND' });
+    res.json({ account, pairing: await channelAdapterRegistry.pairing(account.id) });
+  } catch (error) {
+    res.status(error.status || 500).json({ error: error.message || '配对状态读取失败。', code: error.code || 'CHANNEL_PAIRING_ERROR' });
+  }
+});
+
+app.post('/api/channels/:id/accounts/:accountId/connect', async (req, res) => {
+  try {
+    const channel = runtimeStore.getChannel(req.params.id);
+    const account = runtimeStore.getChannelAccount(req.params.accountId);
+    if (!channel || !account || account.channelId !== channel.id) return res.status(404).json({ error: '频道账号不存在。', code: 'CHANNEL_ACCOUNT_NOT_FOUND' });
+    const state = await readState();
+    const agent = state.agents.find((item) => item.id === account.defaultAgentId);
+    if (!agent) return res.status(409).json({ error: '频道绑定的 Agent 不存在。', code: 'CHANNEL_AGENT_NOT_FOUND' });
+    runtimeStore.updateChannelAccountStatus(account.id, 'connecting', { lastError: '' });
+    const adapter = await channelAdapterRegistry.connect(account.id);
+    const connected = adapter?.status === 'connected';
+    const nextStatus = connected ? 'connected' : adapter?.status === 'connecting' ? 'connecting' : 'degraded';
+    const updated = runtimeStore.updateChannelAccountStatus(account.id, nextStatus, { lastConnectedAt: connected ? now() : account.lastConnectedAt, lastError: nextStatus === 'degraded' ? 'Adapter 未确认运行。' : '' });
+    res.json({ account: updated, adapter });
+  } catch (error) {
+    const account = runtimeStore.getChannelAccount(req.params.accountId);
+    if (account) runtimeStore.updateChannelAccountStatus(account.id, 'error', { lastError: error.message || '连接失败。' });
+    res.status(error.status || 500).json({ error: error.message || '频道连接失败。', code: error.code || 'CHANNEL_CONNECTION_ERROR' });
+  }
+});
+
+app.post('/api/channels/:id/accounts/:accountId/disconnect', async (req, res) => {
+  try {
+    const channel = runtimeStore.getChannel(req.params.id);
+    const account = runtimeStore.getChannelAccount(req.params.accountId);
+    if (!channel || !account || account.channelId !== channel.id) return res.status(404).json({ error: '频道账号不存在。', code: 'CHANNEL_ACCOUNT_NOT_FOUND' });
+    const adapter = await channelAdapterRegistry.disconnect(account.id);
+    const updated = runtimeStore.updateChannelAccountStatus(account.id, 'disconnected', { lastError: '' });
+    res.json({ account: updated, adapter });
+  } catch (error) {
+    res.status(error.status || 500).json({ error: error.message || '频道断开失败。', code: error.code || 'CHANNEL_DISCONNECT_ERROR' });
+  }
+});
+
+app.post('/api/channels/migrate/hermes', async (_req, res) => {
+  try {
+    const channelSecrets = await readSecrets();
+    if (Number(channelSecrets.channelMigrationVersion || 0) >= 1) return res.json({ accounts: [], imported: 0, alreadyMigrated: true });
+    const state = await readState();
+    const migrated = [];
+    for (const agent of state.agents || []) {
+      const profileName = String(agent.profileName || '').trim();
+      if (!profileName) continue;
+      const env = await readEnvValues(profileEnvPath(profileName));
+      for (const [type, capabilities] of Object.entries(channelPlatformCapabilities)) {
+        const envMap = hermesPlatformEnvByPlatform[type] || {};
+        const configuredValues = Object.entries(envMap).map(([configPath, envKey]) => [configPath, String(env[envKey] || '').trim()]).filter(([, value]) => value);
+        if (!configuredValues.length) continue;
+        const identity = configuredValues.find(([configPath]) => /account_id|app_id|client_id|bot_id|user_id/.test(configPath))?.[1] || createHash('sha256').update(configuredValues.map(([, value]) => value).join('|')).digest('hex').slice(0, 16);
+        const channel = runtimeStore.upsertChannel({ id: `channel_${type}`, type, name: channelLabelsByType[type] || type, status: 'disconnected', capabilities });
+        const existing = runtimeStore.getChannelAccountByKey(channel.id, identity);
+        const account = runtimeStore.upsertChannelAccount({ ...(existing ? { id: existing.id } : {}), channelId: channel.id, accountKey: identity, displayName: existing?.displayName || `${agent.name || profileName} · ${identity}`, status: existing?.status || 'disconnected', defaultAgentId: existing?.defaultAgentId || agent.id, credentialRef: `${type}:${identity}`, capabilities, lastConnectedAt: existing?.lastConnectedAt || null, lastError: existing?.lastError || '' });
+        const nativeCredentials = Object.fromEntries(configuredValues.map(([configPath, value]) => [configPath.split('.').at(-1), value]));
+        if (type === 'weixin') await writeChannelCredentials(account.credentialRef, { type, accountId: identity, token: nativeCredentials.token || '', baseUrl: nativeCredentials.base_url || weixinIlinkBase });
+        if (type === 'telegram') await writeChannelCredentials(account.credentialRef, { type, accountId: identity, token: nativeCredentials.token || '' });
+        if (type === 'feishu') await writeChannelCredentials(account.credentialRef, { type, accountId: identity, appId: nativeCredentials.app_id || '', appSecret: nativeCredentials.app_secret || '', encryptKey: nativeCredentials.encrypt_key || '', verificationToken: nativeCredentials.verification_token || '' });
+        if (type === 'qqbot') await writeChannelCredentials(account.credentialRef, { type, accountId: identity, appId: nativeCredentials.app_id || '', appSecret: nativeCredentials.client_secret || '' });
+        if (type === 'discord') await writeChannelCredentials(account.credentialRef, { type, accountId: identity, token: nativeCredentials.token || '' });
+        if (type === 'slack') await writeChannelCredentials(account.credentialRef, { type, accountId: identity, botToken: nativeCredentials.token || '', appToken: nativeCredentials.app_token || '' });
+        if (type === 'matrix') await writeChannelCredentials(account.credentialRef, { type, accountId: identity, homeserver: nativeCredentials.homeserver || '', accessToken: nativeCredentials.token || '', userId: nativeCredentials.user_id || '' });
+        if (type === 'dingtalk') await writeChannelCredentials(account.credentialRef, { type, accountId: identity, clientId: nativeCredentials.client_id || nativeCredentials.app_key || '', clientSecret: nativeCredentials.client_secret || '' });
+        if (type === 'wecom') await writeChannelCredentials(account.credentialRef, { type, accountId: identity, botId: nativeCredentials.bot_id || '', secret: nativeCredentials.secret || '' });
+        migrated.push(account);
+      }
+    }
+    const migratedSecrets = await readSecrets();
+    migratedSecrets.channelMigrationVersion = 1;
+    await writeSecrets(migratedSecrets);
+    res.json({ accounts: migrated, imported: migrated.length, alreadyMigrated: false });
+  } catch (error) {
+    res.status(error.status || 500).json({ error: error.message || 'Hermes 频道迁移失败。', code: 'CHANNEL_MIGRATION_ERROR' });
+  }
+});
 
 app.post('/api/attachments', express.raw({ type: () => true, limit: MAX_ATTACHMENT_BYTES }), async (req, res) => {
   try {
@@ -1672,7 +1974,7 @@ function withCloudModels(state) {
 }
 
 async function readSecrets() {
-  const secrets = await readJsonWithRecovery(secretsPath, () => ({ models: {}, oauth: {}, oauthAccounts: {}, oauthMigrationVersion: 0 }));
+  const secrets = await readJsonWithRecovery(secretsPath, () => ({ models: {}, oauth: {}, oauthAccounts: {}, channels: {}, oauthMigrationVersion: 0 }));
   let changed = false;
   if (!secrets.oauth?.[geminiProviderKey] && secrets.oauth?.[legacyGeminiProviderKey]) {
     secrets.oauth = { ...(secrets.oauth || {}), [geminiProviderKey]: secrets.oauth[legacyGeminiProviderKey] };
@@ -1691,8 +1993,25 @@ async function writeSecrets(secrets) {
     models: secrets.models || {},
     oauth: secrets.oauth || {},
     oauthAccounts: secrets.oauthAccounts || {},
+    channels: secrets.channels || {},
     oauthMigrationVersion: Number(secrets.oauthMigrationVersion || 0),
+    channelMigrationVersion: Number(secrets.channelMigrationVersion || 0),
   });
+}
+
+async function writeChannelCredentials(credentialRef, credentials = {}) {
+  const secrets = await readSecrets();
+  secrets.channels = { ...(secrets.channels || {}), [credentialRef]: { ...credentials, updatedAt: now() } };
+  await writeSecrets(secrets);
+}
+
+async function deleteChannelCredentials(credentialRef) {
+  const key = String(credentialRef || '').trim();
+  if (!key) return;
+  const secrets = await readSecrets();
+  if (!secrets.channels?.[key]) return;
+  delete secrets.channels[key];
+  await writeSecrets(secrets);
 }
 
 function normalizeOAuthCredential(value = {}) {
@@ -13111,7 +13430,7 @@ app.get('/api/hermes/weixin/qrcode/status', async (req, res) => {
   try {
     const url = new URL('/ilink/bot/get_qrcode_status', weixinIlinkBase);
     url.searchParams.set('qrcode', qrcode);
-    const response = await fetchExternalJson(url, { timeoutMs: 35000 });
+    const response = await fetchExternalJson(url, { timeoutMs: 35000, headers: { 'iLink-App-ClientVersion': '1' } });
     if (!response.ok) return res.status(response.status || 502).json({ error: response.body?.error || 'Failed to poll Weixin QR status.' });
     const data = response.body || {};
     const status = data.status || 'wait';
@@ -18297,6 +18616,10 @@ async function deleteAgentLifecycle(agentId) {
   const initialState = await readState();
   const agent = initialState.agents.find((item) => item.id === agentId);
   if (!agent) throw Object.assign(new Error('Agent 不存在。'), { status: 404 });
+  const boundChannels = runtimeStore.listChannelAccounts({ agentId }).filter((account) => !['disconnected', 'error'].includes(account.status));
+  if (boundChannels.length) {
+    throw Object.assign(new Error('这个 Agent 仍绑定着活动频道，请先转移或断开频道。'), { status: 409, code: 'CHANNEL_AGENT_BOUND', details: { accountIds: boundChannels.map((account) => account.id) } });
+  }
   if (initialState.agents.length <= 1) throw Object.assign(new Error('至少需要保留一个 Agent。'), { status: 409, code: 'last_agent_protected' });
   const profileName = agent.profileName || '';
   if (isSystemHermesProfile(profileName, agent.id)) {
@@ -22213,6 +22536,35 @@ async function repairRichContentFinalOutput(threadId, runId, output) {
   return { output, repaired: false, issues: validation.issues };
 }
 
+async function deliverExternalChannelReply(thread, output, runId = '') {
+  const accountId = String(thread?.channelAccountId || '').trim();
+  const conversationId = String(thread?.externalConversationId || '').trim();
+  if (!accountId || !conversationId || !String(output || '').trim()) return { skipped: true };
+  const account = runtimeStore.getChannelAccount(accountId);
+  const channel = account ? runtimeStore.getChannel(account.channelId) : null;
+  if (!account || !channel || !['weixin', 'telegram', 'feishu', 'qqbot', 'discord', 'slack', 'matrix', 'whatsapp', 'dingtalk', 'wecom'].includes(channel.type)) return { skipped: true };
+  const event = runtimeStore.enqueueChannelEvent({
+    idempotencyKey: `outbound:${accountId}:${runId || thread.id}:${conversationId}`,
+    channelAccountId: accountId,
+    externalConversationId: conversationId,
+    externalMessageId: runId || `thread:${thread.id}`,
+    direction: 'outbound',
+    payload: { text: String(output), threadId: thread.id, runId },
+  });
+  try {
+    if (!channelAdapterRegistry.get(accountId)) await channelAdapterRegistry.connect(accountId);
+    const clientId = await channelAdapterRegistry.sendText(accountId, conversationId, String(output));
+    const payload = { channel: channel.type, clientId };
+    runtimeStore.updateChannelEvent(event.id, { status: 'processed', processedAt: now(), lastError: '' });
+    runtimeStore.updateChannelAccountStatus(accountId, 'connected', { lastError: '' });
+    return { delivered: true, payload };
+  } catch (error) {
+    runtimeStore.updateChannelEvent(event.id, { status: 'failed', lastError: String(error?.stderr || error?.message || error).slice(0, 1000), attempts: event.attempts + 1 });
+    runtimeStore.updateChannelAccountStatus(accountId, 'degraded', { lastError: String(error?.stderr || error?.message || error).slice(0, 500) });
+    throw Object.assign(new Error(`${channelLabelsByType[channel.type] || channel.type}回复发送失败：${String(error?.stderr || error?.message || error).trim().slice(0, 500)}`), { code: 'CHANNEL_SEND_ERROR' });
+  }
+}
+
 async function completeHermesRunFromOutput(threadId, runId, output, usage, res, outputState = {}, options = {}) {
   const telemetryState = await readState().catch(() => null);
   const telemetryThread = telemetryState?.threads?.find((item) => item.id === threadId);
@@ -22229,6 +22581,18 @@ async function completeHermesRunFromOutput(threadId, runId, output, usage, res, 
   const streamedText = String(outputState.text || '');
   const contentOffsetShift = streamedText.length - trimLeadingBlankLines(streamedText).length;
   const thread = await appendHermesRunResult(threadId, finalOutput, runId, usage || {}, contentOffsetShift);
+  if (thread?.channelAccountId && thread?.externalConversationId) {
+    try {
+      await deliverExternalChannelReply(thread, finalOutput, runId);
+    } catch (error) {
+      appendThreadCollaborationEvent(thread, { type: 'channel.delivery_failed', actorAgentId: thread.activeAgentId || thread.defaultAgentId || 'system', title: '外部频道回复发送失败', detail: error.message || String(error), payload: { code: error.code || 'CHANNEL_SEND_ERROR', channelAccountId: thread.channelAccountId, externalConversationId: thread.externalConversationId, runId } });
+      await updateState(async (state) => {
+        const current = state.threads.find((item) => item.id === thread.id);
+        if (current) current.updatedAt = now();
+        return current;
+      }).catch(() => null);
+    }
+  }
   const hostRun = resolveHostRun(runId);
   if (hostRun) {
     runtimeHostController.finish(hostRun.id, 'completed', { nativeTerminal: Boolean(options.nativeTerminal) });
@@ -24724,6 +25088,17 @@ export async function processCanonicalRuntimeEvent(runId, event, options = {}) {
         run.modelId,
         run.profileRevision,
       );
+    if (runtimeId !== 'hermes' && thread?.channelAccountId && thread?.externalConversationId && completedOutput && !run.metadata?.taskDispatch) {
+      try {
+        await deliverExternalChannelReply(thread, completedOutput, runId);
+      } catch (error) {
+        await updateState(async (state) => {
+          const current = state.threads.find((item) => item.id === thread.id);
+          if (current) appendThreadCollaborationEvent(current, { type: 'channel.delivery_failed', actorAgentId: run.agentId || current.activeAgentId || current.defaultAgentId || 'system', title: '外部频道回复发送失败', detail: error.message || String(error), payload: { code: error.code || 'CHANNEL_SEND_ERROR', channelAccountId: current.channelAccountId, externalConversationId: current.externalConversationId, runId } });
+          return current;
+        }).catch(() => null);
+      }
+    }
     if (!run.metadata?.taskDispatch) {
       const exchangeId = String(run.metadata?.exchangeId || '').trim();
       const exchangeSummary = Boolean(run.metadata?.exchangeSummary);
@@ -26535,6 +26910,12 @@ export async function startServer() {
         console.warn('Hermes runtime auto-start failed:', error?.message || error);
       });
     }, 100);
+    if (process.env.FRAKIO_WORK_DISABLE_AUTOSTART !== '1') setTimeout(() => {
+      const resumable = runtimeStore.listChannelAccounts().filter((account) => ['connected', 'connecting', 'degraded'].includes(account.status));
+      for (const account of resumable) void channelAdapterRegistry.connect(account.id).catch((error) => {
+        runtimeStore.updateChannelAccountStatus(account.id, 'error', { lastError: String(error.message || error).slice(0, 500) });
+      });
+    }, 250);
     setTimeout(() => void refreshStaleProviderCatalogs().catch(() => {}), 400);
   };
   if (tlsEnabled) {
@@ -26589,6 +26970,7 @@ async function shutdownApi() {
   telemetryShutdownStarted = true;
   await Promise.all([
     stopOwnedRuntimeProcesses(),
+    channelAdapterRegistry.disconnectAll(),
     piBridge.close(),
     codexBridge.close(),
     claudeBridge.close(),
