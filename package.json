@@ -1,7 +1,7 @@
 {
   "name": "frakio-work",
   "productName": "Frakio Work",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "private": true,
   "license": "SEE LICENSE IN LICENSE",
   "description": "Frakio Work — a multi-runtime, multi-agent collaboration workspace.",
@@ -62,10 +62,20 @@
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.220",
+    "@larksuiteoapi/node-sdk": "^1.71.1",
+    "@slack/bolt": "^4.6.0",
+    "@tencent-connect/qqbot-nodejs": "^1.0.4",
+    "@wecom/aibot-node-sdk": "^1.0.7",
+    "baileys": "^7.0.0-rc13",
     "brace-expansion": "5.0.9",
     "beautiful-mermaid": "^1.1.3",
     "cors": "^2.8.5",
+    "dingtalk-stream": "^2.1.6-beta.1",
+    "discord.js": "^14.27.0",
     "express": "^5.1.0",
+    "matrix-js-sdk": "^39.3.0",
+    "qrcode": "^1.5.4",
+    "ws": "^8.18.3",
     "yaml": "^2.9.0"
   },
   "devDependencies": {

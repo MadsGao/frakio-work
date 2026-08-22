@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.3 — Frakio Work 桌面包启动修复
+
+修复 2.0.2 桌面安装包未携带频道 Adapter 运行时依赖的问题。频道 API 现在可以在打包环境中正常启动。
+
 ## 2.0.2 — Frakio Work 频道系统升级
 
 Frakio Work 频道从 Hermes Agent 内核中抽离，改由 Frakio 自有频道系统统一管理。十个平台通过原生 Adapter 接入，每个频道账号可以绑定指定的 Frakio Agent，外部消息会进入对应的 Frakio Thread 并在桌面端持续展示。
