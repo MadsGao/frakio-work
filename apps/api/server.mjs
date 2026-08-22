@@ -26460,6 +26460,13 @@ export async function createApp() {
   const listen = app.listen.bind(app);
   app.listen = (...args) => {
     const server = listen(...args);
+    const close = server.close.bind(server);
+    server.close = (callback) => {
+      const result = close(callback);
+      server.closeIdleConnections?.();
+      server.closeAllConnections?.();
+      return result;
+    };
     server.once('close', () => {
       // Terminal runtime events may still be flushing when an embedded server
       // stops accepting requests. Keep its store alive through that final turn.
