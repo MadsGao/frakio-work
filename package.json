@@ -1,7 +1,7 @@
 {
   "name": "frakio-work",
   "productName": "Frakio Work",
-  "version": "2.0.0-beta.1",
+  "version": "2.0.1",
   "private": true,
   "license": "SEE LICENSE IN LICENSE",
   "description": "Frakio Work — a multi-runtime, multi-agent collaboration workspace.",
@@ -61,7 +61,7 @@
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.220",
-    "brace-expansion": "5.0.8",
+    "brace-expansion": "5.0.9",
     "beautiful-mermaid": "^1.1.3",
     "cors": "^2.8.5",
     "express": "^5.1.0",
@@ -72,13 +72,13 @@
     "@types/react": "^19.1.12",
     "@types/react-dom": "^19.1.9",
     "concurrently": "^9.2.1",
-    "electron": "^39.2.7",
+    "electron": "^43.4.1",
     "electron-builder": "^26.0.12",
     "playwright": "^1.61.1",
     "typescript": "^5.9.2"
   },
   "overrides": {
-    "brace-expansion": "5.0.8",
+    "brace-expansion": "5.0.9",
     "postcss": "8.5.23",
     "tar": "7.5.22"
   },

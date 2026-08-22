@@ -338,7 +338,7 @@ try {
 
     await page.getByRole('button', { name: /首次会话，参与 Agent/ }).click();
     await Promise.race([firstThreadRequest, new Promise((_, reject) => setTimeout(() => reject(new Error('首次会话未请求活动运行快照。')), 5000))]);
-    await page.locator('.thread-opening-skeleton').waitFor({ state: 'visible', timeout: 5000 });
+    await page.waitForFunction(() => document.querySelector('.thread-content [role="status"]')?.textContent === '正在加载会话');
     assert.equal(await shell.evaluate((element) => element.classList.contains('mac-conversation-shell')), true, 'macOS conversation shell disappeared while the first thread was loading');
     const pendingFirstBox = await main.boundingBox();
     assert.ok(pendingFirstBox, 'main card disappeared while the first thread was loading');

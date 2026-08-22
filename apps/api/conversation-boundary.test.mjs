@@ -76,7 +76,7 @@ test('user message bubbles keep the avatar top-aligned and render one continuous
   assert.match(stylesSource, /\[data-appearance='light'\] \.message\.user \.message-body,[\s\S]*?--user-message-bubble:\s*#fff;[\s\S]*?background:\s*var\(--user-message-bubble\);/);
   assert.match(stylesSource, /\[data-appearance='dark'\] \.message\.user \.message-body,[\s\S]*?--user-message-bubble:\s*#343434;[\s\S]*?background:\s*var\(--user-message-bubble\);/);
   assert.match(stylesSource, /\[data-appearance='dark'\] \.message\.user \.message-body::after\s*\{[\s\S]*?background:\s*var\(--user-message-bubble\);[\s\S]*?box-shadow:\s*none;/);
-  assert.match(mainSource, /<div className="message-body">[\s\S]*?\{message\.agentId === 'user' && <MessageAvatar/);
+  assert.match(mainSource, /\{message\.agentId === 'user' && \(isColleagueGroup[\s\S]*?: <MessageAvatar message=\{message\} agents=\{agents\} userProfile=\{userProfile\} \/>\)\}/);
 });
 
 test('scrolling rails and settings content share alpha boundary masks without overlay elements', () => {
