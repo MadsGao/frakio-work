@@ -36,6 +36,17 @@ export function desktopPackagePaths(appPath) {
     modelGateway: path.join(appRoot, 'apps', 'api', 'runtime', 'model-gateway.mjs'),
     piRuntimeCatalog: path.join(appRoot, 'runtime-catalog', 'pi.json'),
     claudeSdkPackage: path.join(appRoot, 'node_modules', '@anthropic-ai', 'claude-agent-sdk', 'package.json'),
+    channelSdkPackages: [
+      '@larksuiteoapi/node-sdk',
+      '@slack/bolt',
+      '@tencent-connect/qqbot-nodejs',
+      '@wecom/aibot-node-sdk',
+      'baileys',
+      'dingtalk-stream',
+      'discord.js',
+      'matrix-js-sdk',
+      'qrcode',
+    ].map((name) => path.join(appRoot, 'node_modules', name, 'package.json')),
     claudePlatformPackage: path.join(appRoot, 'node_modules', '@anthropic-ai', `claude-agent-sdk-${process.platform}-${process.arch}`, 'package.json'),
     piPackageScope: path.join(appRoot, 'node_modules', '@earendil-works'),
     acpSdkPackage: path.join(appRoot, 'node_modules', '@agentclientprotocol', 'sdk', 'package.json'),
@@ -67,6 +78,7 @@ export async function assertDesktopPackageLayout(appPath) {
     access(paths.modelGateway),
     access(paths.piRuntimeCatalog),
     access(paths.claudeSdkPackage),
+    ...paths.channelSdkPackages.map((packagePath) => access(packagePath)),
     access(paths.braceExpansionPackage),
   ]);
   const braceExpansion = JSON.parse(await readFile(paths.braceExpansionPackage, 'utf8'));

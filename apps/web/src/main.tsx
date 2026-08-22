@@ -8949,7 +8949,6 @@ function FrakioChannelsPage({ agents, embedded = false }: { agents: Agent[]; emb
   async function loadChannels() {
     setLoading(true);
     try {
-      await requestJson('/api/channels/migrate/hermes', { method: 'POST' }).catch(() => null);
       const [channelData, capabilityData] = await Promise.all([
         requestJson<{ channels: FrakioChannel[] }>('/api/channels'),
         requestJson<{ capabilities: Record<string, Record<string, any>> }>('/api/channels/capabilities'),

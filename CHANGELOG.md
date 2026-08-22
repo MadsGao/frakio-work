@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.4 — 频道隔离与桌面启动修复
+
+本版本以 2.0.1 的稳定代码为基础，修复 2.0.2/2.0.3 频道升级造成的 API 启动失败和普通会话不可用问题。频道 SDK 改为按账号连接时动态加载，缺少单个平台依赖不会再拖垮 Frakio Runtime；桌面包增加频道依赖完整性检查。频道 Adapter 连接失败会清理半初始化实例，事件继续保留失败状态并支持后续重试。频道消息继续进入 Frakio Thread，由绑定的 Frakio Agent 处理；微信保持官方单账号限制，扫码直连不要求验证码。页面加载不再自动触发 Hermes 频道迁移，Hermes 频道配置不再作为运行时回退。
+
 ## 2.0.2 — Frakio Work 频道系统升级
 
 Frakio Work 频道从 Hermes Agent 内核中抽离，改由 Frakio 自有频道系统统一管理。十个平台通过原生 Adapter 接入，每个频道账号可以绑定指定的 Frakio Agent，外部消息会进入对应的 Frakio Thread 并在桌面端持续展示。
