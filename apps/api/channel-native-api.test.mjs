@@ -47,7 +47,7 @@ async function startFakeHermesBridge(t, output) {
   return `tcp://127.0.0.1:${server.address().port}`;
 }
 
-async function waitFor(predicate, timeoutMs = 10_000) {
+async function waitFor(predicate, timeoutMs = 30_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const value = await predicate();

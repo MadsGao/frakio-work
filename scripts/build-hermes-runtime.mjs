@@ -21,6 +21,7 @@ const aiohttpVersion = '3.14.1';
 const mcpVersion = '1.26.0';
 const starletteVersion = '1.0.1';
 const ddgsVersion = '9.14.4';
+const pinnedHermesArchiveSha256 = '285f3fc134ff466a90065e1517801a68993733b807158ee8f32aa01613786990';
 
 const targetArch = process.env.FRAKIO_WORK_TARGET_ARCH || process.arch;
 const buildTarget = runtimeBuildTarget(process.platform, targetArch, nodeVersion);
@@ -164,7 +165,26 @@ async function checkoutHermes(sourceDir) {
     await command('git', ['-C', sourceDir, 'fetch', 'origin', '--tags', '--prune'], { timeout: 4 * 60 * 1000 });
   } catch {
     await rm(sourceDir, { recursive: true, force: true });
-    await command('git', ['clone', '--filter=blob:none', '--no-checkout', officialRepo, sourceDir], { timeout: 4 * 60 * 1000 });
+    try {
+      await command('git', ['clone', '--filter=blob:none', '--no-checkout', officialRepo, sourceDir], { timeout: 4 * 60 * 1000 });
+    } catch (cloneError) {
+      // GitHub can rate-limit several parallel release runners. The codeload
+      // endpoint is immutable for a tag and avoids another Git RPC retry storm.
+      const archivePath = path.join(downloadsRoot, `${pinnedHermesTag}.tar.gz`);
+      const extractedRoot = path.join(buildRoot, `hermes-agent-${pinnedHermesTag.replace(/^v/, '')}`);
+      await rm(extractedRoot, { recursive: true, force: true });
+      await download(`https://codeload.github.com/NousResearch/hermes-agent/tar.gz/refs/tags/${pinnedHermesTag}`, archivePath);
+      if (!process.env.HERMES_AGENT_TAG) {
+        const actual = await sha256(archivePath);
+        if (actual !== pinnedHermesArchiveSha256) {
+          throw new Error(`Hermes Agent archive checksum mismatch: expected ${pinnedHermesArchiveSha256}, got ${actual}.`);
+        }
+      }
+      await command('tar', ['-xzf', archivePath, '-C', buildRoot], { timeout: 4 * 60 * 1000 });
+      await rename(extractedRoot, sourceDir);
+      console.warn(`Hermes Agent Git clone failed (${cloneError.message}); using verified codeload archive.`);
+      return process.env.HERMES_AGENT_COMMIT || pinnedHermesRelease.commit;
+    }
   }
   await command('git', ['-C', sourceDir, 'checkout', '--detach', '--force', pinnedHermesTag], { timeout: 2 * 60 * 1000 });
   return command('git', ['-C', sourceDir, 'rev-parse', 'HEAD']);
