@@ -80,7 +80,7 @@ async function startApp(t) {
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
   const session = await fetch(`${baseUrl}/api/session`);
   const cookie = session.headers.get('set-cookie')?.split(';')[0] || '';
-  return { baseUrl, home, hermesHome, headers: { cookie, 'x-frakio-request': '1', 'content-type': 'application/json' } };
+  return { baseUrl, home, hermesHome, module, headers: { cookie, 'x-frakio-request': '1', 'content-type': 'application/json' } };
 }
 
 async function request(ctx, route, { method = 'GET', body } = {}) {
@@ -171,6 +171,97 @@ test('Weixin QR confirmation uses a route outside the dynamic channel resource',
   const weixin = channels.data.channels.find((channel) => channel.type === 'weixin');
   assert.equal(weixin.accounts.length, 1);
   assert.equal(weixin.accounts[0].defaultAgentId, agentId);
+});
+
+test('closing runtime services stops native channel polling', async (t) => {
+  const ctx = await startApp(t);
+  const agents = await request(ctx, '/api/agents');
+  const agentId = agents.data.agents[0].id;
+  const nativeFetch = globalThis.fetch;
+  let pollingStarted = false;
+  let pollingAborted = false;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url.endsWith('/ilink/bot/getupdates')) {
+      pollingStarted = true;
+      await new Promise((resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          pollingAborted = true;
+          reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+        }, { once: true });
+      });
+      return new Response(JSON.stringify({ ret: 0, msgs: [] }), { status: 200 });
+    }
+    return nativeFetch(input, init);
+  };
+  t.after(() => { globalThis.fetch = nativeFetch; });
+
+  const connected = await request(ctx, '/api/channel-auth/weixin/connect', {
+    method: 'POST',
+    body: { accountId: 'wx-close-runtime', token: 'test-token', defaultAgentId: agentId },
+  });
+  assert.equal(connected.response.status, 201, JSON.stringify(connected.data));
+  await waitFor(() => pollingStarted);
+  await Promise.race([
+    ctx.module.closeRuntimeServices(),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('channel polling did not stop')), 5000)),
+  ]);
+  assert.equal(pollingAborted, true);
+});
+
+test('a failed native channel does not block an ordinary Thread reply', async (t) => {
+  const previousEndpoint = process.env.HERMES_AGENT_BRIDGE_ENDPOINT;
+  const bridgeEndpoint = await startFakeHermesBridge(t, '普通会话仍然可用');
+  process.env.HERMES_AGENT_BRIDGE_ENDPOINT = bridgeEndpoint;
+  t.after(() => {
+    if (previousEndpoint === undefined) delete process.env.HERMES_AGENT_BRIDGE_ENDPOINT;
+    else process.env.HERMES_AGENT_BRIDGE_ENDPOINT = previousEndpoint;
+  });
+
+  const ctx = await startApp(t);
+  const nativeFetch = globalThis.fetch;
+  let channelPollObserved = false;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url.endsWith('/ilink/bot/getupdates')) {
+      channelPollObserved = true;
+      return new Response(JSON.stringify({ ret: -14 }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return nativeFetch(input, init);
+  };
+  t.after(() => { globalThis.fetch = nativeFetch; });
+
+  const agents = await request(ctx, '/api/agents');
+  const agentId = agents.data.agents[0].id;
+  const model = (await request(ctx, '/api/models', {
+    method: 'POST',
+    body: { name: 'Channel isolation model', provider: 'Local', kind: 'local', protocol: 'OpenAI Compatible', apiMode: 'chat_completions', baseUrl: 'http://127.0.0.1:1234/v1', model: 'test-model', models: ['test-model'] },
+  })).data.model;
+  const patched = await request(ctx, `/api/agents/${agentId}`, {
+    method: 'PATCH',
+    body: { model: `${model.id}::test-model`, runtimePolicy: { defaultRuntimeId: 'hermes', allowedRuntimeIds: ['hermes'], defaultHarnessId: 'hermes' } },
+  });
+  assert.equal(patched.response.status, 200);
+
+  const connected = await request(ctx, '/api/channel-auth/weixin/connect', {
+    method: 'POST',
+    body: { accountId: 'wx-failed-channel', token: 'test-token', defaultAgentId: agentId },
+  });
+  assert.equal(connected.response.status, 201, JSON.stringify(connected.data));
+  await waitFor(() => channelPollObserved);
+
+  const created = await request(ctx, '/api/conversations', { method: 'POST', body: { title: '普通会话隔离', primaryAgentId: agentId } });
+  assert.equal(created.response.status, 200, JSON.stringify(created.data));
+  const run = await request(ctx, `/api/threads/${created.data.thread.id}/runs`, {
+    method: 'POST',
+    body: { message: '频道失败后请继续回复', selectedAgents: [agentId], targetAgentId: agentId, turnId: 'channel-failure-isolation' },
+  });
+  assert.equal(run.response.status, 202, JSON.stringify(run.data));
+  await waitFor(async () => {
+    const state = JSON.parse(await readFile(path.join(ctx.home, 'data', 'workbench-state.json'), 'utf8'));
+    const thread = state.threads.find((item) => item.id === created.data.thread.id);
+    return thread?.messages.some((message) => message.content === '普通会话仍然可用') ? thread : null;
+  });
 });
 
 test('external messages create one visible Frakio Thread and reuse it for the same conversation', async (t) => {

@@ -32,9 +32,12 @@ function wechatUin() {
   return Buffer.from(String(randomBytes(4).readUInt32BE(0))).toString('base64');
 }
 
-async function requestJson(url, { method = 'GET', body, token, timeoutMs = 15000 } = {}) {
+async function requestJson(url, { method = 'GET', body, token, timeoutMs = 15000, signal } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const abortParent = () => controller.abort();
+  if (signal?.aborted) controller.abort();
+  else signal?.addEventListener('abort', abortParent, { once: true });
   const headers = {};
   if (body !== undefined) headers['content-type'] = 'application/json';
   if (token) {
@@ -51,6 +54,7 @@ async function requestJson(url, { method = 'GET', body, token, timeoutMs = 15000
     return data;
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener('abort', abortParent);
   }
 }
 
@@ -121,7 +125,7 @@ export class WeixinAdapter extends ChannelAdapter {
     while (!signal.aborted) {
       try {
         const payload = await requestJson(this.endpoint('ilink/bot/getupdates'), {
-          method: 'POST', token: this.token, timeoutMs: 40000,
+          method: 'POST', token: this.token, timeoutMs: 40000, signal,
           body: { get_updates_buf: cursor, base_info: { channel_version: DEFAULT_CHANNEL_VERSION } },
         });
         if (payload.ret && payload.ret !== 0 || payload.errcode && payload.errcode !== 0) {
@@ -202,8 +206,8 @@ export class TelegramAdapter extends ChannelAdapter {
 
   endpoint(method) { return `https://api.telegram.org/bot${this.token}/${method}`; }
 
-  async telegram(method, body, timeoutMs = 15000) {
-    const result = await requestJson(this.endpoint(method), { method: 'POST', body, timeoutMs });
+  async telegram(method, body, timeoutMs = 15000, signal) {
+    const result = await requestJson(this.endpoint(method), { method: 'POST', body, timeoutMs, signal });
     if (!result.ok) throw new Error(result.description || `Telegram ${method} failed.`);
     return result.result;
   }
@@ -232,7 +236,7 @@ export class TelegramAdapter extends ChannelAdapter {
     let failures = 0;
     while (!signal.aborted) {
       try {
-        const updates = await this.telegram('getUpdates', { offset, timeout: 30, allowed_updates: ['message'] }, 40000);
+        const updates = await this.telegram('getUpdates', { offset, timeout: 30, allowed_updates: ['message'] }, 40000, signal);
         failures = 0;
         for (const update of updates || []) {
           offset = Math.max(offset, Number(update.update_id || 0) + 1);

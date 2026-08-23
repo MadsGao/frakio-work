@@ -26960,7 +26960,15 @@ export async function startServer() {
 
 export async function closeRuntimeServices() {
   companyOperations.stop();
-  await Promise.all([piBridge.close(), codexBridge.close(), claudeBridge.close()]);
+  // Channel adapters own long-polling sockets and SDK workers. They must be
+  // stopped before the shared runtime services so tests and desktop restarts
+  // cannot retain a platform connection after the API is closed.
+  await Promise.all([
+    channelAdapterRegistry.disconnectAll(),
+    piBridge.close(),
+    codexBridge.close(),
+    claudeBridge.close(),
+  ]);
   runtimeModelGateway.close();
 }
 

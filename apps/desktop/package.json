@@ -1,6 +1,6 @@
 {
   "name": "@frakio/desktop",
-  "version": "2.0.4",
+  "version": "2.0.5",
   "private": true,
   "main": "main.cjs"
 }
