@@ -19,6 +19,7 @@ const { createBrowserBroker, registerBrowserBrokerIpc } = require('./browser-bro
 const { authPromptForMode, authRevocationTarget, buildLogoutUrl, callbackKey, callbackState, canRestoreAuthSession, createAuthSessionRefreshCoordinator, createPkce, findAuthCallback, isLogoutCallback, isPendingAuthValid, parseAuthCallback, parseLogoutCallback, toPublicAuthState } = require('./desktop-auth.cjs');
 const { createAuthLoopbackServer } = require('./desktop-auth-loopback.cjs');
 const { cloudAuthorizationParams, cloudTokenResourceParams, createCloudClient, createPublicCloudClient, createCloudProxy } = require('./desktop-cloud.cjs');
+const { createPublicCloudCatalog } = require('./public-cloud-catalog.cjs');
 
 const APP_NAME = 'Frakio Work';
 const DEFAULT_PORT = 8787;
@@ -65,6 +66,7 @@ const AUTH_SESSION_PATH = path.join(userHome, 'runtime', 'auth-session.bin');
 const AUTH_PENDING_PATH = path.join(userHome, 'runtime', 'auth-pending.bin');
 const CLOUD_BASE_URL = String(process.env.FRAKIO_CLOUD_API_URL || 'https://api.frakio.com').replace(/\/$/, '');
 const CLOUD_SESSION_PATH = path.join(userHome, 'runtime', 'cloud-session.json');
+const PUBLIC_CLOUD_MODELS_PATH = path.join(userHome, 'runtime', 'public-cloud-models.json');
 let authSession = null;
 let authPending = null;
 let authError = '';
@@ -375,6 +377,11 @@ async function cloudAccessToken() {
 
 const cloudClient = createCloudClient({ baseUrl: CLOUD_BASE_URL, getAccessToken: cloudAccessToken, getIdentityToken: async () => String(authSession?.idToken || '') });
 const publicCloudClient = createPublicCloudClient({ baseUrl: CLOUD_BASE_URL });
+const publicCloudCatalog = createPublicCloudCatalog({
+  path: PUBLIC_CLOUD_MODELS_PATH,
+  fetchModels: () => publicCloudClient.models(),
+  onFallback: (error) => writeDesktopLog(`Frakio Cloud public model catalog failed; using cached catalog: ${error?.message || error}`),
+});
 
 async function writeCloudSession() {
   fs.mkdirSync(path.dirname(CLOUD_SESSION_PATH), { recursive: true });
@@ -1176,7 +1183,7 @@ ipcMain.handle('frakio:cloud-usage', async (_event, input) => {
   return { ...result, userSub: authSession?.user?.sub || null };
 });
 ipcMain.handle('frakio:cloud-models', async () => {
-  return publicCloudClient.models();
+  return publicCloudCatalog.load();
 });
 ipcMain.handle('frakio:cloud-voucher-redeem', async (_event, code) => {
   if (!authSession?.user?.sub) throw Object.assign(new Error('请先登录 Frakio 账号。'), { status: 401 });

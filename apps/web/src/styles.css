@@ -1012,6 +1012,7 @@ button:disabled { cursor: not-allowed; opacity: .58; }
 }
 .user-card-line { display: flex; min-width: 0; max-width: 320px; align-items: center; justify-content: space-between; gap: 8px; opacity: 1; transform: translateX(0); visibility: visible; transition: max-width .28s cubic-bezier(.2, .8, .2, 1), opacity .14s ease, transform .28s cubic-bezier(.2, .8, .2, 1), visibility 0s linear; }
 .user-card-line strong { min-width: 0; flex: 1; }
+.user-card-status { flex: 0 0 auto; color: #89938f; font-size: 11px; font-weight: 500; }
 .cloud-balance { flex: 0 0 auto; color: #51605a; font: 700 11px/1.2 var(--ui-font-mono); }
 .cloud-balance.low { color: #b6631d; }
 .cloud-balance.empty { color: #b43f36; }
@@ -3503,6 +3504,18 @@ button:disabled { cursor: not-allowed; opacity: .58; }
   color: var(--overlay-text, #202927);
   font-size: 12px;
   font-weight: 720;
+}
+.provider-model-cloud-label small {
+  color: var(--overlay-muted, #89938f);
+  font-size: 10px;
+  font-weight: 500;
+}
+.provider-model-group.is-cloud-locked .provider-model-cloud-label strong,
+.provider-model-group.is-cloud-locked button {
+  color: var(--overlay-muted, #89938f);
+}
+.provider-model-group.is-cloud-locked button {
+  cursor: not-allowed;
 }
 .provider-model-cloud-label img {
   width: 18px;

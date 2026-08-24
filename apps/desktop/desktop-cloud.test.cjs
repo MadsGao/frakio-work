@@ -4,6 +4,7 @@ const http = require('node:http');
 const path = require('node:path');
 const test = require('node:test');
 const { cloudAuthorizationParams, cloudTokenResourceParams, createCloudClient, createPublicCloudClient, createCloudProxy, isCloudAuthorizationError } = require('./desktop-cloud.cjs');
+const { createPublicCloudCatalog } = require('./public-cloud-catalog.cjs');
 
 const desktopMain = fs.readFileSync(path.join(__dirname, 'main.cjs'), 'utf8');
 const preload = fs.readFileSync(path.join(__dirname, 'preload.cjs'), 'utf8');
@@ -42,6 +43,24 @@ test('public model catalog uses the fixed models path without authorization', as
   assert.deepEqual(await client.models(), [{ id: 'gpt-5.6-terra' }]);
   assert.equal(calls[0].url, 'https://api.frakio.com/v1/models');
   assert.equal(calls[0].init, undefined);
+});
+
+test('public model catalog caches successful results and survives a temporary outage', async () => {
+  const files = new Map();
+  const fsImpl = {
+    readFileSync: (file) => {
+      if (!files.has(file)) throw new Error('missing');
+      return files.get(file);
+    },
+    mkdirSync: () => {},
+    writeFileSync: (file, value) => files.set(file, value),
+  };
+  const first = createPublicCloudCatalog({ path: '/tmp/public-models.json', fetchModels: async () => [{ id: 'gpt-5.6-terra', enabled: true }], fsImpl });
+  assert.deepEqual(await first.load(), [{ id: 'gpt-5.6-terra', enabled: true }]);
+  const errors = [];
+  const second = createPublicCloudCatalog({ path: '/tmp/public-models.json', fetchModels: async () => { throw new Error('offline'); }, fsImpl, onFallback: (error) => errors.push(error.message) });
+  assert.deepEqual(await second.load(), [{ id: 'gpt-5.6-terra', enabled: true }]);
+  assert.deepEqual(errors, ['offline']);
 });
 
 test('desktop Cloud bridge exposes voucher redemption without test recharge IPC', () => {

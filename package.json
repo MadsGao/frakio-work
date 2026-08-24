@@ -1,7 +1,7 @@
 {
   "name": "frakio-work",
   "productName": "Frakio Work",
-  "version": "2.0.6",
+  "version": "2.0.7",
   "private": true,
   "license": "SEE LICENSE IN LICENSE",
   "description": "Frakio Work — a multi-runtime, multi-agent collaboration workspace.",

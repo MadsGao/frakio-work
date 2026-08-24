@@ -504,7 +504,7 @@ type ModelConnection = { status: 'unknown' | 'available' | 'unavailable' | 'queu
 type CapabilityProbeResult = { kind: 'connection' | 'reasoning' | 'service_tier'; option: string; mappedValue: string; status: 'accepted' | 'unsupported' | 'unknown'; error?: string };
 type CatalogInfo = { source: string; rich: boolean; modelIds?: string[]; url?: string; lastRefreshAt?: string | null; lastSuccessAt?: string | null; refreshError?: string; stale?: boolean };
 type ModelPayload = { name: string; provider: string; kind: ModelKind; protocol: ModelProtocol; model: string; models: string[]; baseUrl: string; apiKey: string; pricing: ModelPricing; pricingByModel: Record<string, ModelPricing>; modelConnections?: Record<string, ModelConnection>; availabilitySessionId?: string; providerKey?: string; oauthAccountId?: string; apiMode?: ProviderApiMode; apiModePreference?: ProviderApiModePreference; modelsUrl?: string; modelApiModes?: Record<string, ProviderApiMode>; compat?: ModelCompat; modelCompat?: Record<string, ModelCompat>; contextLimit?: number | null; capabilityMode: 'auto' | 'manual'; capabilityOverrides: Record<string, ModelCapabilityOverride>; runtimeRevision?: string };
-type ModelProfile = Omit<ModelPayload, 'apiKey'> & { id: string; hasApiKey: boolean; oauthAccountBindingRequired?: boolean; source?: 'demo' | 'hermes-studio' | 'hermes-profile' | 'manual' | 'cloud'; profileName?: string; providerKey?: string; apiMode?: ProviderApiMode; apiModePreference?: ProviderApiModePreference; contextLimit?: number | null; runtimeRevision?: string };
+type ModelProfile = Omit<ModelPayload, 'apiKey'> & { id: string; hasApiKey: boolean; oauthAccountBindingRequired?: boolean; source?: 'demo' | 'hermes-studio' | 'hermes-profile' | 'manual' | 'cloud' | 'cloud-catalog'; profileName?: string; providerKey?: string; apiMode?: ProviderApiMode; apiModePreference?: ProviderApiModePreference; contextLimit?: number | null; runtimeRevision?: string };
 type ModelFetchResult = { models: string[]; capabilities: Record<string, ModelCapability>; catalog?: CatalogInfo; baseUrl?: string; availabilitySessionId?: string; availability?: { id: string; active: boolean; counts: Record<string, number>; models: Record<string, ModelConnection> } };
 type ModelFetchContext = Partial<ModelPayload> & { modelId?: string };
 type FetchAvailableModels = (baseUrl: string, apiKey: string, context?: ModelFetchContext) => Promise<ModelFetchResult>;
@@ -2623,7 +2623,7 @@ function App() {
       });
     }
   }
-  const hermesProfileModelOptions = hermesProfileModels(models);
+  const hermesProfileModelOptions = hermesProfileModels(mergeCloudCatalogModels(models, cloudModels));
   const activeVault = vaults.find((vault) => vault.id === activeThread?.vaultId) || null;
   const activeSection = navItems.find((item) => item.id === activeNav);
   const isManagementSection = managementNavIds.has(activeNav);
@@ -7207,11 +7207,11 @@ function App() {
                 <AppMenuTrigger asChild>
                   <button className={userMenuOpen ? 'user-card active' : 'user-card'} aria-expanded={userMenuOpen} aria-label="打开用户菜单">
                     <span className={`user-avatar auth-avatar-${authState.status}`}>{authState.user?.avatar || userProfile.avatarUrl ? <img src={authState.user?.avatar || userProfile.avatarUrl} alt="" /> : (authState.user?.name || userProfile.nickname || 'MG').slice(0, 2).toUpperCase()}<i className="auth-status-dot" aria-hidden="true" /></span>
-                    <span className="user-card-line"><strong>{authState.user?.name || authState.user?.username || userProfile.nickname || 'Frakio User'}</strong>{cloudAccount.wallet && <span className={`cloud-balance ${BigInt(cloudAccount.wallet.availableMicroyuan) <= 0n ? 'empty' : BigInt(cloudAccount.wallet.availableMicroyuan) < 10_000_000n ? 'low' : ''}`} role="button" tabIndex={0} title="打开钱包" onClick={(event) => { event.stopPropagation(); setUserMenuOpen(false); openSettingsSection('cloudWallet'); }} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setUserMenuOpen(false); openSettingsSection('cloudWallet'); } }}>¥{formatCloudYuanCompact(cloudAccount.wallet.availableMicroyuan)}</span>}</span>
+                    <span className="user-card-line"><strong>{authState.status === 'authenticated' ? (authState.user?.name || authState.user?.username || userProfile.nickname || 'Frakio User') : (userProfile.nickname || 'Frakio User')}</strong>{authState.status === 'connecting' ? <span className="user-card-status">登录中</span> : authState.status !== 'authenticated' ? <span className="user-card-status">游客</span> : null}{cloudAccount.wallet && <span className={`cloud-balance ${BigInt(cloudAccount.wallet.availableMicroyuan) <= 0n ? 'empty' : BigInt(cloudAccount.wallet.availableMicroyuan) < 10_000_000n ? 'low' : ''}`} role="button" tabIndex={0} title="打开钱包" onClick={(event) => { event.stopPropagation(); setUserMenuOpen(false); openSettingsSection('cloudWallet'); }} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setUserMenuOpen(false); openSettingsSection('cloudWallet'); } }}>¥{formatCloudYuanCompact(cloudAccount.wallet.availableMicroyuan)}</span>}</span>
                   </button>
                 </AppMenuTrigger>
                 <AppMenuContent side="top" align="start" className="user-menu-popover-v2">
-                  {authState.status !== 'authenticated' ? <AppMenuItem disabled={authState.status === 'connecting'} onSelect={() => void window.frakioDesktop?.auth?.login?.().catch(() => {})}><LogIn /><span>{authState.status === 'connecting' ? '等待浏览器授权' : '登录 Frakio 账号'}</span></AppMenuItem> : <><AppMenuItem onSelect={() => void window.frakioDesktop?.auth?.login?.('switch').catch(() => {})}><LogIn /><span>切换账号</span></AppMenuItem><AppMenuItem onSelect={() => void window.frakioDesktop?.auth?.logout?.()}><LogOut /><span>退出登录</span></AppMenuItem></>}
+                  {authState.status !== 'authenticated' ? <AppMenuItem disabled={authState.status === 'connecting'} onSelect={() => void window.frakioDesktop?.auth?.login?.().catch(() => {})}><LogIn /><span>{authState.status === 'connecting' ? '等待浏览器授权' : '登录 Frakio 账号'}</span></AppMenuItem> : <AppMenuItem onSelect={() => void window.frakioDesktop?.auth?.logout?.()}><LogOut /><span>退出登录</span></AppMenuItem>}
                   {authState.error && <div className="user-menu-auth-error" role="alert">{authState.error}</div>}
                   <AppMenuItem onSelect={() => openSettingsSection('profile')}><UserCircle /><span>个人资料</span></AppMenuItem>
                   <AppMenuItem onSelect={() => openSettingsSection('workbench')}><Settings /><span>设置</span></AppMenuItem>
@@ -7817,7 +7817,7 @@ function App() {
             }}
           />
         ) : activeNav === 'models' ? (
-          <ModelConfigPage models={models} profiles={localProfilesForComposer} defaultProfile={defaultAgentProfileName || uiSettings.defaultProfile || 'default'} modelError={modelError} saveModel={saveModel} deleteModel={deleteModel} fetchAvailableModels={fetchAvailableModels} onCapabilityChanged={(modelId, modelName, capability) => setModelCapabilities((current) => ({ ...current, [`${modelId}::${modelName}`]: capability }))} />
+          <ModelConfigPage models={models} profiles={localProfilesForComposer} defaultProfile={defaultAgentProfileName || uiSettings.defaultProfile || 'default'} modelError={modelError} saveModel={saveModel} deleteModel={deleteModel} fetchAvailableModels={fetchAvailableModels} onCapabilityChanged={(modelId, modelName, capability) => setModelCapabilities((current) => ({ ...current, [`${modelId}::${modelName}`]: capability }))} cloudModels={cloudModels} authenticated={authState.status === 'authenticated'} />
         ) : activeNav === 'channels' ? (
           <FrakioChannelsPage agents={agents} />
         ) : activeNav === 'plugins' ? (
@@ -15524,7 +15524,7 @@ function SettingsPage({ vaults, models, modelCapabilities, agents, hermesStatus,
           {activeSection === 'cloudWallet' && <CloudWalletPage account={cloudAccount} usage={cloudUsage} models={cloudModels} onRefresh={onRefreshCloud} view="wallet" />}
           {activeSection === 'cloudModels' && <CloudWalletPage account={cloudAccount} usage={cloudUsage} models={cloudModels} onRefresh={onRefreshCloud} view="models" />}
 
-          {activeSection === 'models' && <ModelCenter models={models} profiles={localProfiles} defaultProfile={defaultAgentProfile || uiSettings.defaultProfile || 'default'} modelError={modelError} saveModel={saveModel} deleteModel={deleteModel} fetchAvailableModels={fetchAvailableModels} onCapabilityChanged={onCapabilityChanged} />}
+          {activeSection === 'models' && <ModelCenter models={models} profiles={localProfiles} defaultProfile={defaultAgentProfile || uiSettings.defaultProfile || 'default'} modelError={modelError} saveModel={saveModel} deleteModel={deleteModel} fetchAvailableModels={fetchAvailableModels} onCapabilityChanged={onCapabilityChanged} cloudModels={cloudModels} authenticated={authState.status === 'authenticated'} />}
           {activeSection === 'skills' && <HermesModulesPage kind="skill" onStartProfileGateway={onStartProfileGateway} />}
           {activeSection === 'archivedThreads' && <ArchivedThreadsPanel threads={archivedThreads} onRefresh={onRefreshArchivedThreads} onRestore={onRestoreThread} onDelete={onDeleteThread} />}
           {activeSection === 'mcp' && <McpSettingsPage profiles={localProfiles} defaultProfile={defaultAgentProfile || uiSettings.defaultProfile || hermesBootstrap?.approval.profileName || 'default'} />}
@@ -16034,6 +16034,61 @@ function modelChoiceValue(model: ModelProfile, modelName = model.model) {
   return `${model.id}::${modelName || model.model}`;
 }
 
+function cloudCatalogCapabilityOverrides(modelNames: string[]): Record<string, ModelCapabilityOverride> {
+  const reasoningMap = Object.fromEntries(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].map((level) => [level, level === 'off' ? 'none' : level]));
+  return Object.fromEntries(modelNames.map((modelName) => [modelName, {
+    reasoning: true,
+    reasoningEfforts: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    reasoningMap,
+    defaultReasoning: 'low',
+    serviceTiers: [{ id: 'standard', name: '标准', description: 'Frakio Work 官方标准速度', requestValue: 'standard' }],
+    apiMode: 'openai_responses',
+    fastMode: 'none',
+  }]));
+}
+
+function createCloudCatalogProfile(models: CloudOfficialModel[]): ModelProfile | null {
+  const catalog = models.filter((model) => model?.enabled !== false && model?.id);
+  const modelNames = catalog.map((model) => String(model.id)).filter(Boolean);
+  if (!modelNames.length) return null;
+  const first = catalog[0];
+  const price = (value: string | null | undefined) => value == null ? null : Number(value) / 1_000_000;
+  const pricingFor = (model: CloudOfficialModel): ModelPricing => ({
+    currency: 'CNY',
+    input: price(model.prices.inputMicroyuanPerMillion),
+    output: price(model.prices.outputMicroyuanPerMillion),
+    cacheRead: price(model.prices.cacheReadMicroyuanPerMillion),
+    cacheCreation: price(model.prices.cacheCreationMicroyuanPerMillion),
+  });
+  return {
+    id: 'model_frakio_cloud_catalog',
+    name: 'Frakio Work 官方',
+    provider: 'Frakio Work 官方',
+    kind: 'official',
+    protocol: 'OpenAI Compatible',
+    model: modelNames[0],
+    models: modelNames,
+    baseUrl: 'cloud-catalog://official',
+    pricing: pricingFor(first),
+    pricingByModel: Object.fromEntries(catalog.map((model) => [model.id, pricingFor(model)])),
+    capabilityMode: 'manual',
+    capabilityOverrides: cloudCatalogCapabilityOverrides(modelNames),
+    providerKey: 'frakio-cloud',
+    apiMode: 'openai_responses',
+    apiModePreference: 'openai_responses',
+    modelApiModes: Object.fromEntries(modelNames.map((modelName) => [modelName, 'openai_responses'])),
+    contextLimit: 400000,
+    hasApiKey: false,
+    source: 'cloud-catalog',
+  };
+}
+
+function mergeCloudCatalogModels(models: ModelProfile[], cloudModels: CloudOfficialModel[]): ModelProfile[] {
+  if (models.some((model) => model.source === 'cloud')) return models;
+  const catalogProfile = createCloudCatalogProfile(cloudModels);
+  return catalogProfile ? [catalogProfile, ...models] : models;
+}
+
 function formatCloudYuan(microyuan: string | bigint) {
   const value = BigInt(microyuan || 0);
   const sign = value < 0n ? '-' : '';
@@ -16355,6 +16410,12 @@ function ProviderModelPicker({ models, value, onChange, runtimeId = 'hermes', ag
   }
 
   function chooseModel(nextValue: string) {
+    const nextModel = resolveModelChoice(nextValue, providers).model;
+    if (nextModel?.source === 'cloud-catalog') {
+      setOpen(false);
+      void window.frakioDesktop?.auth?.login?.().catch(() => {});
+      return;
+    }
     void commitChoice(() => onChange(nextValue), !advanced);
   }
 
@@ -16373,19 +16434,22 @@ function ProviderModelPicker({ models, value, onChange, runtimeId = 'hermes', ag
           </button>
         )}
         {providers.length ? providers.map((provider) => (
-          <section className={`provider-model-group${provider.source === 'cloud' ? ' is-cloud' : ''}`} key={provider.id}>
-            {provider.source === 'cloud' ? <div className="provider-model-cloud-label"><img src={frakioBrandLogoUrl} alt="" /><strong>Frakio Work 官方</strong></div> : <strong>{provider.name || provider.provider}</strong>}
+          <section className={`provider-model-group${provider.source === 'cloud' || provider.source === 'cloud-catalog' ? ' is-cloud' : ''}${provider.source === 'cloud-catalog' ? ' is-cloud-locked' : ''}`} key={provider.id}>
+            {provider.source === 'cloud' || provider.source === 'cloud-catalog' ? <div className="provider-model-cloud-label"><img src={frakioBrandLogoUrl} alt="" /><strong>Frakio Work 官方</strong>{provider.source === 'cloud-catalog' && <small>登录可体验</small>}</div> : <strong>{provider.name || provider.provider}</strong>}
             <div>{modelNamesForProvider(provider).map((modelName) => {
               const itemValue = modelChoiceValue(provider, modelName);
               const isSelected = selected.value === itemValue;
               const catalogEntry = runtimeCatalog?.models.find((entry) => entry.id === provider.id);
               const compatibility = catalogEntry?.modelCompatibilities?.[modelName] || catalogEntry?.compatibility;
-              const usable = provider.source === 'cloud' && !runtimeCatalog
+              const locked = provider.source === 'cloud-catalog';
+              const usable = locked
+                ? false
+                : provider.source === 'cloud' && !runtimeCatalog
                 ? true
                 : Boolean(compatibility?.usableModelIds.includes(modelName));
               const compatibilityLabel = compatibility?.compatibility === 'bridged' ? '通过 Frakio 兼容桥使用' : '可由当前 Runtime 直接使用';
-              const unavailable = Boolean(runtimeCatalog && !usable);
-              return <button type="button" className={`${isSelected ? 'selected' : ''}${unavailable ? ' incompatible' : ''}`} key={itemValue} onClick={() => chooseModel(itemValue)} disabled={saving || unavailable} title={usable ? compatibilityLabel : compatibility?.reason || '当前 Runtime 不支持该模型'}><span>{modelName}{usable && compatibility?.compatibility === 'bridged' ? ' · 兼容桥' : ''}</span>{isSelected && <Check size={14} aria-hidden="true" />}</button>;
+              const unavailable = Boolean(runtimeCatalog && !usable && !locked);
+              return <button type="button" className={`${isSelected ? 'selected' : ''}${unavailable ? ' incompatible' : ''}${locked ? ' locked' : ''}`} key={itemValue} onClick={() => chooseModel(itemValue)} disabled={saving || unavailable || locked} title={locked ? '登录 Frakio 账号后体验官方模型' : usable ? compatibilityLabel : compatibility?.reason || '当前 Runtime 不支持该模型'}><span>{modelName}{usable && compatibility?.compatibility === 'bridged' ? ' · 兼容桥' : ''}</span>{isSelected && <Check size={14} aria-hidden="true" />}</button>;
             })}</div>
           </section>
         )) : <span className="provider-model-empty">{emptyLabel}</span>}
@@ -16673,15 +16737,15 @@ function MemoryReviewModelSettings({ models, compact = false, onOpenModels }: { 
   </section>;
 }
 
-function ModelConfigPage({ models, profiles, defaultProfile, modelError, saveModel, deleteModel, fetchAvailableModels, onCapabilityChanged }: { models: ModelProfile[]; profiles: HermesProfile[]; defaultProfile: string; modelError: string; saveModel: SaveModel; deleteModel: (modelId: string) => Promise<boolean>; fetchAvailableModels: FetchAvailableModels; onCapabilityChanged: (modelId: string, modelName: string, capability: ModelCapability) => void }) {
+function ModelConfigPage({ models, profiles, defaultProfile, modelError, saveModel, deleteModel, fetchAvailableModels, onCapabilityChanged, cloudModels, authenticated }: { models: ModelProfile[]; profiles: HermesProfile[]; defaultProfile: string; modelError: string; saveModel: SaveModel; deleteModel: (modelId: string) => Promise<boolean>; fetchAvailableModels: FetchAvailableModels; onCapabilityChanged: (modelId: string, modelName: string, capability: ModelCapability) => void; cloudModels: CloudOfficialModel[]; authenticated: boolean }) {
   return (
     <section className="settings-page">
-      <ModelCenter models={models} profiles={profiles} defaultProfile={defaultProfile} modelError={modelError} saveModel={saveModel} deleteModel={deleteModel} fetchAvailableModels={fetchAvailableModels} onCapabilityChanged={onCapabilityChanged} />
+      <ModelCenter models={models} profiles={profiles} defaultProfile={defaultProfile} modelError={modelError} saveModel={saveModel} deleteModel={deleteModel} fetchAvailableModels={fetchAvailableModels} onCapabilityChanged={onCapabilityChanged} cloudModels={cloudModels} authenticated={authenticated} />
     </section>
   );
 }
 
-function ModelCenter({ models, profiles, defaultProfile, modelError, saveModel, deleteModel, fetchAvailableModels, onCapabilityChanged }: { models: ModelProfile[]; profiles: HermesProfile[]; defaultProfile: string; modelError: string; saveModel: SaveModel; deleteModel: (modelId: string) => Promise<boolean>; fetchAvailableModels: FetchAvailableModels; onCapabilityChanged: (modelId: string, modelName: string, capability: ModelCapability) => void }) {
+function ModelCenter({ models, profiles, defaultProfile, modelError, saveModel, deleteModel, fetchAvailableModels, onCapabilityChanged, cloudModels, authenticated }: { models: ModelProfile[]; profiles: HermesProfile[]; defaultProfile: string; modelError: string; saveModel: SaveModel; deleteModel: (modelId: string) => Promise<boolean>; fetchAvailableModels: FetchAvailableModels; onCapabilityChanged: (modelId: string, modelName: string, capability: ModelCapability) => void; cloudModels: CloudOfficialModel[]; authenticated: boolean }) {
   const [activeTab, setActiveTab] = useState<'general' | 'accounts' | 'auxiliary'>('general');
   const [editingModel, setEditingModel] = useState<ModelProfile | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
@@ -16745,6 +16809,7 @@ function ModelCenter({ models, profiles, defaultProfile, modelError, saveModel, 
       <div className="module-matrix-tabs model-center-tabs"><button className={activeTab === 'general' ? 'selected' : ''} onClick={() => setActiveTab('general')}>模型配置</button><button className={activeTab === 'accounts' ? 'selected' : ''} onClick={() => setActiveTab('accounts')}>授权账户</button><button className={activeTab === 'auxiliary' ? 'selected' : ''} onClick={() => setActiveTab('auxiliary')}>辅助模型</button></div>
       {modelError && <div className="form-error">{modelError}</div>}
       {activeTab === 'auxiliary' ? <><MemoryReviewModelSettings models={models} /><AuxiliaryModelsPanel groups={slotGroups} /></> : activeTab === 'accounts' ? <><p className="settings-description">全局授权账户。任意 Agent 的模型配置绑定后，Hermes、Pi、Codex 与 Claude 都能使用同一账户。</p>{oauthAccountsApiError ? <div className="form-error">{oauthAccountsApiError}</div> : <OAuthAccountsPanel accounts={oauthAccounts} onChanged={refreshAccounts} />}</> : <div className="model-grid">
+        <OfficialCloudModelCard models={cloudModels} authenticated={authenticated} />
         {models.map((model) => {
           const runtimeCompatibility = ['hermes', 'pi', 'codex', 'claude'].map((runtimeId) => ({
             runtimeId,
@@ -16785,6 +16850,17 @@ function ModelCenter({ models, profiles, defaultProfile, modelError, saveModel, 
       {modalOpen && <ModelEditorModal model={editingModel} oauthAccounts={oauthAccounts} onAccountsChanged={refreshAccounts} onClose={() => { setModalOpen(false); setEditingModel(null); }} onSave={handleSave} fetchAvailableModels={fetchAvailableModels} onCapabilityChanged={onCapabilityChanged} />}
     </>
   );
+}
+
+function OfficialCloudModelCard({ models, authenticated }: { models: CloudOfficialModel[]; authenticated: boolean }) {
+  const catalog = models.filter((model) => model?.enabled !== false && model?.id);
+  return <div className="model-card model-card-cloud" aria-label="Frakio Work 官方">
+    <img src={frakioBrandLogoUrl} alt="" />
+    <strong>Frakio Work 官方</strong>
+    <p>{authenticated ? '已登录，可直接使用账户额度' : '登录后可体验官方模型'}</p>
+    <div className="model-tags model-tags-models">{catalog.map((model, index) => <span key={model.id} className={index === 0 ? 'default' : ''}>{model.id}{index === 0 ? ' 默认' : ''}</span>)}</div>
+    {!authenticated && <button type="button" className="secondary-btn compact" onClick={() => void window.frakioDesktop?.auth?.login?.().catch(() => {})}>登录体验</button>}
+  </div>;
 }
 
 function OAuthAccountsPanel({ accounts, onChanged }: { accounts: OAuthAccount[]; onChanged: () => Promise<void> }) {
