@@ -60,6 +60,31 @@ function mentionCandidates(agents) {
   return candidates.sort((a, b) => b.alias.length - a.alias.length);
 }
 
+// A direct-contact instruction is intentionally narrower than a normal
+// mention. It only recognizes imperative phrases such as “请联系 Kai” or
+// “你叫一下 Max”, so ordinary statements like “我联系过 Kai 了” do not
+// create an unsolicited Agent exchange.
+export function resolveDirectContactAgents(content, agents, options = {}) {
+  const raw = maskQuotedMessageBlocks(content);
+  const senderAgentId = String(options.senderAgentId || '');
+  const candidates = mentionCandidates(agents);
+  const matches = [];
+  const seen = new Set();
+  const lead = '(?:(?:请|麻烦|帮我|你)\\s*){0,2}';
+  const prefix = `${lead}(?:联系|联络|叫|找|问问|询问)(?:一下|下)?\\s*`;
+  for (const { agent, alias } of candidates) {
+    if (agent.id === senderAgentId || seen.has(agent.id)) continue;
+    const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const suffix = ASCII_WORD_RE.test(alias.at(-1) || '') ? '(?=$|[^A-Za-z0-9_])' : '';
+    const pattern = new RegExp(`(?:^|[\\s,，。；：:、])${prefix}${escaped}${suffix}`, 'iu');
+    const match = pattern.exec(raw);
+    if (!match) continue;
+    seen.add(agent.id);
+    matches.push({ agent, index: match.index });
+  }
+  return matches.sort((left, right) => left.index - right.index).map(({ agent }) => agent);
+}
+
 export function resolveMentionedAgents(content, agents, options = {}) {
   const raw = maskQuotedMessageBlocks(content);
   const lower = raw.toLowerCase();

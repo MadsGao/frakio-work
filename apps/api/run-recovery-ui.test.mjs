@@ -87,6 +87,15 @@ test('new chat keeps its optimistic message and startup lock until Host Run acce
   assert.match(source, /Host Run terminal events own composer unlock/);
 });
 
+test('composer send clears immediately and restores only the failed source transaction', () => {
+  const sendMessage = source.match(/async function sendMessage\(\)[\s\S]*?(?=\n  function clearAttachmentDrafts)/)?.[0] || '';
+  assert.match(sendMessage, /pendingComposerSendRef\.current\.set\(clientMessageId, \{ threadId, text, attachments: \[\.\.\.attachments\], context: runContext \}\)/);
+  assert.match(sendMessage, /setInput\(''\);[\s\S]*?writeThreadDraft\(sourceThread, ''\);[\s\S]*?setAttachments\(\[\]\);[\s\S]*?setDraftContext\(\{ browserAnnotations: \[\], reviewComments: \[\] \}\)/);
+  assert.match(sendMessage, /if \(activeThreadIdRef\.current === threadId\) \{[\s\S]*?setInput\(\(current\) => current \|\| pending\.text\)/);
+  assert.match(sendMessage, /\} else writeThreadDraft\(sourceThread, pending\.text\);/);
+  assert.match(sendMessage, /if \(!inputValueRef\.current\.trim\(\)\) \{[\s\S]*?setAttachments\(pending\.attachments\);[\s\S]*?setDraftContext\(pending\.context\)/);
+});
+
 test('new chat publishes its rail entry immediately after thread creation', () => {
   const startNewChat = source.match(/async function startNewChat\(\)[\s\S]*?(?=\n  async function importHermesProfiles)/)?.[0] || '';
   const createdIndex = startNewChat.indexOf('const thread = created.thread as Thread;');

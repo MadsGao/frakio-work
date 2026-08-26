@@ -1405,10 +1405,13 @@ test('native finalization persists one first-class delivery and hides completion
   assert.ok(notification);
   assert.equal(notification.actionRequired, false);
   assert.equal(notification.readAt, null);
+  assert.equal(inbox.latestUnreadCount, 1);
   const readResponse = await fetch(`${ctx.baseUrl}/api/inbox/${notification.id}`, { method: 'PATCH', headers: ctx.headers, body: JSON.stringify({ read: true }) });
   const readResult = await readResponse.json();
   assert.equal(readResponse.status, 200, JSON.stringify(readResult));
   assert.ok(readResult.item.readAt);
+  const afterRead = await fetch(`${ctx.baseUrl}/api/inbox`).then((response) => response.json());
+  assert.equal(afterRead.latestUnreadCount, 0);
 });
 
 test('a failed native finalization can be retried without rerunning completed execution tasks', async t => {

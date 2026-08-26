@@ -1,5 +1,11 @@
 const approvalChoices = new Set(['once', 'session', 'always', 'deny']);
 
+export const ACTIVE_RUN_STATUSES = new Set(['queued', 'starting', 'running', 'waiting_approval', 'interrupting']);
+
+export function isActiveRunStatus(status) {
+  return ACTIVE_RUN_STATUSES.has(String(status || ''));
+}
+
 function firstString(...values) {
   return values.map((value) => String(value || '').trim()).find(Boolean) || '';
 }
@@ -69,8 +75,11 @@ export function dedupeThreadMessages(messages = []) {
   const result = [];
   for (const message of messages) {
     const externalRunId = String(message?.externalRunId || '').trim();
+    const exchangeId = String(message?.exchangeId || '').trim();
     const content = String(message?.content || '').trim();
-    const key = externalRunId && message?.agentId !== 'user'
+    const key = exchangeId
+      ? `exchange:${exchangeId}:${message?.messageKind || ''}:${message?.id || ''}`
+      : externalRunId && message?.agentId !== 'user'
       ? `run:${externalRunId}`
       : content && message?.agentId !== 'user'
         ? `body:${message.agentId || ''}:${message.turnId || ''}:${content}`

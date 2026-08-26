@@ -1,6 +1,6 @@
 {
   "name": "@frakio/web",
-  "version": "2.0.7",
+  "version": "2.0.8",
   "private": true,
   "type": "module",
   "scripts": {
@@ -13,7 +13,7 @@
     "@dnd-kit/sortable": "^10.0.0",
     "@dnd-kit/utilities": "^3.2.2",
     "@fontsource/doto": "^5.2.8",
-    "@frakio/contracts": "2.0.7",
+    "@frakio/contracts": "2.0.8",
     "@lobehub/webfont-geist": "1.0.0",
     "@lobehub/webfont-geist-mono": "1.0.0",
     "@lobehub/webfont-harmony-sans-sc": "1.0.0",

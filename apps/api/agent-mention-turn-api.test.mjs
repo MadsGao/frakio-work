@@ -30,13 +30,14 @@ async function startMentionBridge(t, profiles = {}) {
       } else if (request.action === 'chat') {
         runSequence += 1;
         const runId = `mention-run-${runSequence}`;
-        chats.push({ runId, profile: request.profile, message: request.message, sessionId: request.session_id });
+        chats.push({ runId, profile: request.profile, message: request.message, sessionId: request.session_id, conversationHistory: request.conversation_history || [] });
         const profile = profiles[request.profile] || {};
         const callIndex = profileCalls.get(request.profile) || 0;
         profileCalls.set(request.profile, callIndex + 1);
         const output = Array.isArray(profile.output) ? profile.output[Math.min(callIndex, profile.output.length - 1)] : profile.output;
         const delayPolls = Array.isArray(profile.delayPolls) ? profile.delayPolls[Math.min(callIndex, profile.delayPolls.length - 1)] : profile.delayPolls;
-        runs.set(runId, { profile: request.profile, output: output || (request.profile === 'iris' ? '@Victor 请接着说明。' : '收到，我是 Victor。'), delayPolls: Number(delayPolls || 0), polls: 0 });
+        const fallbackOutput = request.profile === 'iris' ? '@Victor 请接着说明。' : '收到，我是 Victor。';
+        runs.set(runId, { profile: request.profile, output: Object.hasOwn(profile, 'output') ? output : fallbackOutput, delayPolls: Number(delayPolls || 0), polls: 0 });
         response = { ok: true, run_id: runId, session_id: request.session_id, status: 'started' };
       } else if (request.action === 'get_output') {
         const run = runs.get(request.run_id);
@@ -257,10 +258,10 @@ test('home handoff runs in the target home and returns a source-owned summary', 
     await writeFile(path.join(profileHome, 'config.yaml'), '{}\n');
   }
   const bridge = await startMentionBridge(t, {
-    iris: { output: ['Iris 已收到任务。', 'Iris 总结：Max 已确认双视图方案可以落地。'], delayPolls: [8, 0] },
-    'iris-2': { output: ['Iris 已收到任务。', 'Iris 总结：Max 已确认双视图方案可以落地。'], delayPolls: [8, 0] },
-    max: { output: 'Max 的内部决策：双视图方案可以落地。' },
-    'max-2': { output: 'Max 的内部决策：双视图方案可以落地。' },
+    iris: { output: ['Iris 已收到任务。', 'Iris 总结：Max 已确认双视图方案可以落地。', 'Iris 已发起失败链路验收。', 'Iris 已发起用户通知验收。', 'Iris 总结：Max 已直接通知用户。'], delayPolls: [8, 0, 8, 8, 0] },
+    'iris-2': { output: ['Iris 已收到任务。', 'Iris 总结：Max 已确认双视图方案可以落地。', 'Iris 已发起失败链路验收。', 'Iris 已发起用户通知验收。', 'Iris 总结：Max 已直接通知用户。'], delayPolls: [8, 0, 8, 8, 0] },
+    max: { output: ['Max 的内部决策：双视图方案可以落地。', '', 'Max 面向用户的通知。'], delayPolls: [0, 0, 8] },
+    'max-2': { output: ['Max 的内部决策：双视图方案可以落地。', '', 'Max 面向用户的通知。'], delayPolls: [0, 0, 8] },
   });
   process.env.FRAKIO_WORK_HOME = home;
   process.env.HERMES_HOME = hermesHome;
@@ -306,6 +307,11 @@ test('home handoff runs in the target home and returns a source-owned summary', 
     body: JSON.stringify({ runId: active.activeRunId, sourceAgentId: 'iris', targetAgentId: 'max', objective: '评估双视图方案。', reason: '需要 Max 做最终判断。' }),
   });
   assert.equal(handoffResponse.status, 202, await handoffResponse.text());
+  const startedSnapshot = await waitFor(async () => {
+    const snapshot = await fetch(`${baseUrl}/api/threads/${irisHome.id}`).then((response) => response.json());
+    return snapshot.thread?.messages?.some((message) => message.messageKind === 'exchange_started') ? snapshot.thread : null;
+  });
+  assert.ok(startedSnapshot.messages.some((message) => message.messageKind === 'exchange_started'));
   const completed = await waitFor(async () => {
     const snapshot = await fetch(`${baseUrl}/api/threads/${irisHome.id}`).then((response) => response.json());
     const exchanges = await fetch(`${baseUrl}/api/agent-exchanges`).then((response) => response.json());
@@ -318,17 +324,80 @@ test('home handoff runs in the target home and returns a source-owned summary', 
   const targetMessages = maxSnapshot.thread.messages.filter((message) => message.exchangeId);
   assert.ok(targetMessages.some((message) => message.messageKind === 'exchange_received' && message.content === 'Message from Iris'));
   assert.equal(targetMessages.some((message) => message.content.includes('评估双视图方案')), false);
-  assert.ok(targetMessages.some((message) => message.agentId === 'max' && message.content.includes('Max 的内部决策')));
+  assert.equal(targetMessages.some((message) => message.agentId === 'max' && message.content.includes('Max 的内部决策')), false);
   const exchange = (await (await fetch(`${baseUrl}/api/agent-exchanges`)).json()).exchanges[0];
   assert.equal(exchange.sourceHomeThreadId, irisHome.id);
   assert.equal(exchange.targetHomeThreadId, maxHome.id);
   assert.equal(exchange.status, 'completed');
   assert.ok(exchange.messages.some((message) => message.fromAgentId === 'iris' && message.toAgentId === 'max'));
   assert.ok(exchange.messages.some((message) => message.fromAgentId === 'max' && message.toAgentId === 'iris' && message.content.includes('Max 的内部决策')));
-  const summary = completed.messages.find((message) => message.messageKind === 'exchange_result' && message.agentId === 'iris');
+  const summary = completed.messages.find((message) => message.routeReason === 'agent_exchange_summary' && message.agentId === 'iris');
   assert.equal(summary.agentId, 'iris');
+  assert.equal(summary.messageKind, 'normal');
   assert.equal(summary.content, 'Iris 总结：Max 已确认双视图方案可以落地。');
+  const summaryChat = bridge.chats.find((chat) => chat.message.includes('正在向用户汇报一次已经完成的内部通讯'));
+  assert.match(summaryChat.sessionId, /^exchange-summary-/);
+  assert.deepEqual(summaryChat.conversationHistory, []);
+  assert.match(summaryChat.message, /目标 Agent 只有：Max/);
   assert.equal(completed.messages.some((message) => message.content === 'Max 的内部决策：双视图方案可以落地。'), false);
   const events = await (await fetch(`${baseUrl}/api/agent-exchanges/${exchange.id}/events`)).json();
   assert.equal(events.events.length, 2);
+
+  const failedRoot = await fetch(`${baseUrl}/api/threads/${irisHome.id}/runs`, {
+    method: 'POST', headers,
+    body: JSON.stringify({ message: '请联系 Max 验收空回复失败链路。', targetAgentId: 'iris', selectedAgents: ['iris'], turnId: 'home-exchange-failure-turn' }),
+  });
+  assert.equal(failedRoot.status, 202, JSON.stringify(await failedRoot.clone().json().catch(() => ({}))));
+  const failedActive = await waitFor(async () => {
+    const snapshot = await fetch(`${baseUrl}/api/threads/${irisHome.id}`).then((response) => response.json());
+    return snapshot.thread?.runStatus === 'running' && snapshot.thread.activeRunTurnId === 'home-exchange-failure-turn' ? snapshot.thread : null;
+  });
+  const failedHandoff = await fetch(`${baseUrl}/api/agent-handoffs`, {
+    method: 'POST', headers,
+    body: JSON.stringify({ runId: failedActive.activeRunId, sourceAgentId: 'iris', targetAgentId: 'max', objective: '只测试空回复。', reason: '验证通讯失败状态。' }),
+  });
+  assert.equal(failedHandoff.status, 202, await failedHandoff.text());
+  const failedExchange = await waitFor(async () => {
+    const exchanges = await fetch(`${baseUrl}/api/agent-exchanges`).then((response) => response.json());
+    return exchanges.exchanges?.find((item) => item.id !== exchange.id && item.status === 'failed') || null;
+  }, 10000);
+  assert.match(failedExchange.error, /没有返回有效回复/);
+  assert.equal(failedExchange.messages.length, 1);
+  const failedSource = await fetch(`${baseUrl}/api/threads/${irisHome.id}`).then((response) => response.json());
+  assert.ok(failedSource.thread.messages.some((message) => message.exchangeId === failedExchange.id && message.messageKind === 'exchange_started'));
+  assert.ok(failedSource.thread.messages.some((message) => message.exchangeId === failedExchange.id && message.messageKind === 'exchange_result' && /没有返回有效回复/.test(message.content)));
+
+  await waitFor(async () => {
+    const snapshot = await fetch(`${baseUrl}/api/threads/${irisHome.id}`).then((response) => response.json());
+    return snapshot.thread?.runStatus === 'idle' ? snapshot.thread : null;
+  });
+  const notifyRoot = await fetch(`${baseUrl}/api/threads/${irisHome.id}/runs`, {
+    method: 'POST', headers,
+    body: JSON.stringify({ message: '请联系 Max 验收主动通知用户。', targetAgentId: 'iris', selectedAgents: ['iris'], turnId: 'home-exchange-notify-turn' }),
+  });
+  assert.equal(notifyRoot.status, 202, JSON.stringify(await notifyRoot.clone().json().catch(() => ({}))));
+  const notifyActive = await waitFor(async () => {
+    const snapshot = await fetch(`${baseUrl}/api/threads/${irisHome.id}`).then((response) => response.json());
+    return snapshot.thread?.runStatus === 'running' && snapshot.thread.activeRunTurnId === 'home-exchange-notify-turn' ? snapshot.thread : null;
+  });
+  const notifyHandoff = await fetch(`${baseUrl}/api/agent-handoffs`, {
+    method: 'POST', headers,
+    body: JSON.stringify({ runId: notifyActive.activeRunId, sourceAgentId: 'iris', targetAgentId: 'max', objective: '请直接通知用户。', reason: '验证主动通知能力。' }),
+  });
+  assert.equal(notifyHandoff.status, 202, await notifyHandoff.text());
+  const notifyExchange = await waitFor(async () => {
+    const exchanges = await fetch(`${baseUrl}/api/agent-exchanges`).then((response) => response.json());
+    return exchanges.exchanges?.find((item) => item.id !== exchange.id && item.id !== failedExchange.id && item.status === 'running') || null;
+  });
+  const notifyResponse = await waitFor(async () => {
+    const response = await fetch(`${baseUrl}/api/agent-exchanges/${notifyExchange.id}/notify`, { method: 'POST', headers, body: '{}' });
+    return response.status === 202 ? response : null;
+  });
+  assert.equal(notifyResponse.status, 202);
+  await waitFor(async () => {
+    const exchanges = await fetch(`${baseUrl}/api/agent-exchanges`).then((response) => response.json());
+    return exchanges.exchanges?.find((item) => item.id === notifyExchange.id && item.status === 'completed') || null;
+  }, 10000);
+  const notifiedTarget = await fetch(`${baseUrl}/api/threads/${maxHome.id}`).then((response) => response.json());
+  assert.ok(notifiedTarget.thread.messages.some((message) => message.exchangeId === notifyExchange.id && message.messageKind === 'agent_user_notification' && message.content === 'Max 面向用户的通知。'));
 });

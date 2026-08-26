@@ -122,12 +122,26 @@
   margin-bottom: 26px;
 }
 
-.app.workspace-surface-mode .inbox-page > header button,
+.app.workspace-surface-mode .inbox-page > header > button,
 .app.workspace-surface-mode .collaboration-center-hero .icon-btn {
   color: var(--settings-title);
   border-color: var(--settings-control-border);
   background: var(--settings-field-bg);
   box-shadow: none;
+}
+
+.app.workspace-surface-mode .inbox-group-tabs {
+  border-color: var(--settings-border-weak);
+  background: color-mix(in srgb, var(--settings-border-weak) 55%, transparent);
+}
+
+.app.workspace-surface-mode .inbox-group-tabs button.active {
+  color: var(--settings-title);
+  background: var(--settings-surface-base);
+}
+
+.app.workspace-surface-mode .inbox-group-tabs button.active::after {
+  background: var(--space-accent, #38735b);
 }
 
 .app.workspace-surface-mode .inbox-item,
@@ -145,6 +159,24 @@
 
 .app.workspace-surface-mode .inbox-item.action-required {
   border-color: var(--settings-danger-border);
+}
+
+.app.workspace-surface-mode .inbox-item-main:hover {
+  background: color-mix(in srgb, var(--settings-title) 4%, transparent);
+}
+
+.app.workspace-surface-mode .inbox-item-resolve {
+  border-left-color: var(--settings-border-weak);
+}
+
+.app.workspace-surface-mode .inbox-item-resolve:hover {
+  color: var(--settings-accent, #2f7653);
+  background: color-mix(in srgb, var(--settings-accent, #2f7653) 10%, transparent);
+}
+
+.app.workspace-surface-mode .inbox-undo {
+  border-color: var(--settings-border-weak);
+  background: color-mix(in srgb, var(--space-accent) 9%, var(--settings-surface-base));
 }
 
 .app.workspace-surface-mode .inbox-item-copy small,

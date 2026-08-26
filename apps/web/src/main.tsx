@@ -69,15 +69,17 @@ import { contrastForegroundForTint, workspaceTintAlpha } from './theme-contrast.
 import { buildProfileActivity } from './profile-activity.mjs';
 import type { ProfileActivityCell, ProfileActivityMode } from './profile-activity.mjs';
 import { formatColleagueTime } from './colleague-time.mjs';
+import { resolveColleagueComposerAgentId } from './colleague-target.mjs';
 import { cloneColleagueSections, placeColleagueItem, sectionIdForColleagueItem } from './colleague-sort.mjs';
 import { buildColleagueBubblePositions, isColleagueTextBubble, shouldStartColleagueNewBoundary } from './colleague-bubbles.mjs';
 import type { ColleagueBubblePosition } from './colleague-bubbles.mjs';
-import { resolveAgentExchangeMarker } from './agent-exchange-marker.mjs';
+import { resolveAgentExchangeMarker, resolveAgentExchangePresentation, selectAgentExchangeMarkerMessageIds } from './agent-exchange-marker.mjs';
 import {
   canApplyPresentation,
   canApplyRunSnapshot,
   canApplyRuntimeCursor,
   dedupeThreadMessages,
+  isActiveRunStatus,
   mergeThreadWithPendingMessages,
   normalizeApprovalPresentation,
   normalizeClarificationPresentation,
@@ -172,6 +174,7 @@ import {
   GitBranch,
   GitCompareArrows,
   Globe2,
+  GripVertical,
   Hand,
   Image,
   Info,
@@ -686,7 +689,7 @@ type ThreadRunState = {
   turnId: string;
   agentId?: string;
   runtimeId?: string;
-  status: 'queued' | 'running' | 'interrupting' | 'completed' | 'failed' | 'cancelled';
+  status: 'queued' | 'starting' | 'running' | 'waiting_approval' | 'interrupting' | 'completed' | 'failed' | 'cancelled';
   phase?: 'opening' | 'model' | 'tool' | 'approval' | 'compaction';
   startedAt?: string | null;
   finishedAt?: string | null;
@@ -898,6 +901,7 @@ type WorkbenchUiSettings = {
   sidebarCollapsed?: boolean;
   colleagueSidebarCompact?: boolean;
   colleagueLastThreadId?: string;
+  workbenchLastThreadId?: string;
   sidebarWidth?: number;
   macSidebarWidth?: number;
   macSidebarWidthVersion?: number;
@@ -1427,14 +1431,18 @@ function AgentExchangeView({ exchange, agents, onClose }: { exchange: AgentExcha
   );
 }
 
-function AgentExchangeMarker({ message, agents, messages = [], onOpen }: { message: ChatEvent; agents: Agent[]; messages?: ChatEvent[]; onOpen: () => void }) {
-  const marker = resolveAgentExchangeMarker(message, agents, messages);
-  return <div className="agent-exchange-marker" data-exchange-marker="true">
-    <span className="agent-exchange-marker-prefix">{marker.prefix}</span>
-    {marker.agent ? <button type="button" className="agent-exchange-marker-agent" onClick={onOpen} aria-label={`查看与 ${marker.name} 的通讯`}>
-      <AgentAvatar agent={marker.agent as Agent} size="sm" />
-      <span className="agent-exchange-marker-name">{marker.name}</span>
-    </button> : <span className="agent-exchange-marker-name">{marker.name}</span>}
+function AgentExchangeMarker({ message, exchange, agents, messages = [], viewerAgentId, onOpen }: { message: ChatEvent; exchange?: AgentExchange; agents: Agent[]; messages?: ChatEvent[]; viewerAgentId?: string | null; onOpen: () => void }) {
+  const fallback = resolveAgentExchangeMarker(message, agents, messages);
+  const presentation = resolveAgentExchangePresentation(exchange, viewerAgentId, agents, { ...fallback, status: message.messageKind === 'exchange_result' ? 'completed' : 'running' });
+  const { agent, name, status, active, prefix, showAgentName: showAgent } = presentation;
+  return <div className={`agent-exchange-marker${active ? ' is-active' : ''}${status === 'failed' || status === 'cancelled' ? ' is-failed' : ''}`} data-exchange-marker="true" data-exchange-status={status}>
+    <span className="agent-exchange-marker-prefix">{prefix}</span>
+    {showAgent && agent ? <button type="button" className="agent-exchange-marker-agent" onClick={onOpen} aria-label={`查看与 ${name} 的通讯`}>
+      <AgentAvatar agent={agent as Agent} size="sm" />
+      <span className="agent-exchange-marker-name">{name}</span>
+    </button> : agent ? <button type="button" className={`agent-exchange-marker-agent${active ? ' is-active' : ''}`} onClick={onOpen} aria-label={`查看与 ${name} 的通讯`}>
+      <AgentAvatar agent={agent as Agent} size="sm" />
+    </button> : null}
   </div>;
 }
 
@@ -1491,11 +1499,16 @@ function App() {
   const [threadOpenError, setThreadOpenError] = useState('');
   const activeThreadIdRef = useRef('');
   const openThreadRequestRef = useRef(0);
+  const navigationModeRef = useRef<'workbench' | 'colleagues'>('workbench');
+  const threadPositionIntentRef = useRef<'latest' | 'message'>('latest');
   const openThreadAbortRef = useRef<AbortController | null>(null);
   const pendingMessageIdsByThreadRef = useRef<Map<string, Set<string>>>(new Map());
   const [workspaceArtifacts, setWorkspaceArtifacts] = useState<WorkArtifact[]>([]);
   const [activeView, setActiveView] = useState<'thread' | 'new-chat'>('new-chat');
   const [input, setInput] = useState('');
+  const inputValueRef = useRef('');
+  const pendingComposerSendRef = useRef<Map<string, { threadId: string; text: string; attachments: AttachmentDraft[]; context: MessageContext }>>(new Map());
+  const uiPersistQueueRef = useRef<Promise<void>>(Promise.resolve());
   const [newChatInput, setNewChatInput] = useState('');
   const newChatInputRef = useRef('');
   const [newChatAgentId, setNewChatAgentId] = useState('');
@@ -1530,6 +1543,8 @@ function App() {
   const threadScrollFrameRef = useRef<number | null>(null);
   const threadProgrammaticScrollRef = useRef(false);
   const threadProgrammaticScrollTimerRef = useRef<number | null>(null);
+  const threadInitialLatestSettlingRef = useRef(false);
+  const threadInitialLatestTimerRef = useRef<number | null>(null);
   const threadUserScrollIntentRef = useRef(false);
   const threadUserScrollIntentTimerRef = useRef<number | null>(null);
   const isFollowingLatestRef = useRef(true);
@@ -1572,10 +1587,14 @@ function App() {
   const [archivedThreads, setArchivedThreads] = useState<ThreadSummary[]>([]);
   const [inboxItems, setInboxItems] = useState<InboxItem[]>([]);
   const [inboxUnreadCount, setInboxUnreadCount] = useState(0);
+  const [inboxLatestUnreadCount, setInboxLatestUnreadCount] = useState(0);
   const [inboxActionCount, setInboxActionCount] = useState(0);
   const [inboxLoading, setInboxLoading] = useState(true);
   const [inboxError, setInboxError] = useState('');
+  const [inboxUndoItem, setInboxUndoItem] = useState<InboxItem | null>(null);
+  const inboxUndoTimerRef = useRef<number | null>(null);
   const [exchangePreview, setExchangePreview] = useState<AgentExchange | null>(null);
+  const [agentExchangesById, setAgentExchangesById] = useState<Record<string, AgentExchange>>({});
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('workbench');
@@ -1595,6 +1614,7 @@ function App() {
   const [collaborationTaskRequest, setCollaborationTaskRequest] = useState<{ id: string; threadId: string; workflowId?: string; taskId?: string } | null>(null);
   const [newTabMenuOpen, setNewTabMenuOpen] = useState(false);
   const [draftContext, setDraftContext] = useState<MessageContext>({ browserAnnotations: [], reviewComments: [] });
+  useEffect(() => { inputValueRef.current = input; }, [input]);
   const [overviewOpen, setOverviewOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [colleagueSidebarCompact, setColleagueSidebarCompact] = useState(false);
@@ -1645,11 +1665,61 @@ function App() {
       const response = await fetch(`/api/agent-exchanges/${encodeURIComponent(exchangePreview.id)}`).catch(() => null);
       if (!response?.ok || cancelled) return;
       const data = await response.json().catch(() => ({}));
-      if (data.exchange && !cancelled) setExchangePreview(data.exchange);
+      if (data.exchange && !cancelled) {
+        setExchangePreview(data.exchange);
+        setAgentExchangesById((current) => ({ ...current, [data.exchange.id]: data.exchange }));
+      }
     };
     const timer = window.setInterval(() => void refresh(), 1200);
     return () => { cancelled = true; window.clearInterval(timer); };
   }, [exchangePreview?.id, exchangePreview?.status]);
+
+  useEffect(() => {
+    const exchangeIds = [...new Set((activeThread?.messages || []).map((message) => String(message.exchangeId || '')).filter(Boolean))];
+    const missingIds = exchangeIds.filter((id) => !agentExchangesById[id]);
+    if (!missingIds.length) return;
+    let cancelled = false;
+    void Promise.all(missingIds.map(async (id) => {
+      const response = await fetch(`/api/agent-exchanges/${encodeURIComponent(id)}`).catch(() => null);
+      if (!response?.ok) return null;
+      const data = await response.json().catch(() => ({}));
+      return data.exchange as AgentExchange | undefined;
+    })).then((items) => {
+      if (cancelled) return;
+      setAgentExchangesById((current) => ({
+        ...current,
+        ...Object.fromEntries(items.filter((item): item is AgentExchange => Boolean(item?.id)).map((item) => [item.id, item])),
+      }));
+    });
+    return () => { cancelled = true; };
+  }, [activeThread?.id, activeThread?.messages.length]);
+  const activeThreadExchangeStatusKey = [...new Set((activeThread?.messages || []).map((message) => String(message.exchangeId || '')).filter(Boolean))]
+    .map((id) => `${id}:${agentExchangesById[id]?.status || 'missing'}`)
+    .join('|');
+  useEffect(() => {
+    const activeIds = activeThreadExchangeStatusKey.split('|')
+      .map((item) => item.split(':'))
+      .filter(([, status]) => !status || ['missing', 'created', 'delivered', 'running', 'summarizing'].includes(status))
+      .map(([id]) => id)
+      .filter(Boolean);
+    if (!activeIds.length) return;
+    let cancelled = false;
+    const refresh = async () => {
+      const items = await Promise.all(activeIds.map(async (id) => {
+        const response = await fetch(`/api/agent-exchanges/${encodeURIComponent(id)}`).catch(() => null);
+        if (!response?.ok) return null;
+        return (await response.json().catch(() => ({}))).exchange as AgentExchange | undefined;
+      }));
+      if (cancelled) return;
+      setAgentExchangesById((current) => ({
+        ...current,
+        ...Object.fromEntries(items.filter((item): item is AgentExchange => Boolean(item?.id)).map((item) => [item.id, item])),
+      }));
+    };
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 1200);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [activeThread?.id, activeThreadExchangeStatusKey]);
   useEffect(() => {
     const auth = window.frakioDesktop?.auth;
     if (!auth) return;
@@ -1776,6 +1846,15 @@ function App() {
     activeThreadIdRef.current = activeThread?.id || '';
   }, [activeThread?.id]);
 
+  useLayoutEffect(() => {
+    if (!activeThread) return;
+    const isColleagueThread = activeThread.threadKind === 'home' || activeThread.threadKind === 'colleague-group';
+    const isColleagueSurface = navigationModeRef.current === 'colleagues';
+    if (isColleagueThread === isColleagueSurface) return;
+    setActiveThread(null);
+    setSelectedThreadId('');
+  }, [uiSettings.navigationMode, activeThread?.id, activeThread?.threadKind]);
+
   function pendingMessageIds(threadId: string) {
     return [...(pendingMessageIdsByThreadRef.current.get(threadId) || [])];
   }
@@ -1830,6 +1909,12 @@ function App() {
         ? current
         : { ...current, [threadId]: nextRuns };
     });
+  }
+
+  function applyExchangeUpdate(data: any) {
+    const exchange = data?.exchange as AgentExchange | undefined;
+    if (exchange?.id) setAgentExchangesById((current) => ({ ...current, [exchange.id]: exchange }));
+    if (data?.thread?.id) adoptThreadSnapshot(String(data.thread.id), data.thread as Thread);
   }
 
   function updateRunUi(threadId: string, update: Partial<RunUiState> | ((current: RunUiState) => RunUiState)) {
@@ -1895,7 +1980,7 @@ function App() {
   function applyThreadRunSnapshot(snapshot: ThreadRunStateResponse, adoptThread = true) {
     const { threadId, run, thread, presentation } = snapshot;
     if (adoptThread) adoptThreadSnapshot(threadId, thread);
-    const active = Boolean(run && ['queued', 'running', 'interrupting'].includes(run.status));
+    const active = Boolean(run && isActiveRunStatus(run.status));
     const runIdentity = String(run?.runId || '');
     if (!active) {
       if (runIdentity) updateRunPresentation(threadId, runIdentity, (current) => ({
@@ -2015,7 +2100,7 @@ function App() {
   }
 
   function ensureRecoveredRunSubscription(threadId: string, run: ThreadRunState, initialCursor = 0) {
-    if (!run.turnId || !['queued', 'running', 'interrupting'].includes(run.status)) return;
+    if (!run.turnId || !isActiveRunStatus(run.status)) return;
     const key = runSubscriptionKey(threadId, run.turnId, run.runId);
     if (liveRunSubscriptionKeysRef.current.has(key) || recoveredRunSubscriptionsRef.current.has(key)) return;
     const subscription = { events: null as EventSource | null, retryTimer: null as number | null, lastCursor: 0, presentationCursor: initialCursor, attempts: 0, seenEventKeys: new Set<string>() };
@@ -2037,6 +2122,10 @@ function App() {
         subscription.attempts = 0;
         const data = JSON.parse(event.data || '{}');
         if (!shouldApplyRuntimeEvent(subscription.seenEventKeys, data)) return;
+        if (data.event === 'exchange.updated') {
+          applyExchangeUpdate(data);
+          return;
+        }
         if (data.event === 'run.started') {
           const incomingHostRunId = String(data.hostRunId || data.runId || run.runId);
           const routedAgent = agents.find((agent) => agent.id === data.agentId) || null;
@@ -2177,7 +2266,7 @@ function App() {
         events.close();
         subscription.events = null;
         void reconcileThreadRun(threadId, true).then((snapshot) => {
-          const stillActive = Boolean(snapshot?.run && ['queued', 'running', 'interrupting'].includes(snapshot.run.status));
+          const stillActive = Boolean(snapshot?.run && isActiveRunStatus(snapshot.run.status));
           if (!stillActive || !recoveredRunSubscriptionsRef.current.has(key)) {
             clearRecoveredRunSubscription(key);
             return;
@@ -2193,14 +2282,9 @@ function App() {
   async function reconcileActiveRuns() {
     try {
       const response = await requestJson<ActiveRunsResponse>('/api/runs/active');
-      const activeThreadIds = new Set(response.runs.map((item) => item.threadId));
       for (const snapshot of response.runs) {
         applyThreadRunSnapshot({ ...snapshot, thread: activeThread?.id === snapshot.threadId ? activeThread : ({ id: snapshot.threadId } as Thread) }, false);
       }
-      setRunUiByThreadId((current) => Object.fromEntries(Object.entries(current).map(([threadId, ui]) => [
-        threadId,
-        ui.isRunning && !ui.startPending && !activeThreadIds.has(threadId) ? createRunUiState({ error: ui.error }) : ui,
-      ])));
     } catch { /* A focus refresh must not disturb an active local stream. */ }
   }
 
@@ -2341,6 +2425,24 @@ function App() {
     if (following) setHasNewThreadContent(false);
   }
 
+  function cancelThreadInitialLatestSettling() {
+    threadInitialLatestSettlingRef.current = false;
+    if (threadInitialLatestTimerRef.current !== null) {
+      window.clearTimeout(threadInitialLatestTimerRef.current);
+      threadInitialLatestTimerRef.current = null;
+    }
+  }
+
+  function armThreadInitialLatestSettling() {
+    threadInitialLatestSettlingRef.current = true;
+    if (threadInitialLatestTimerRef.current !== null) window.clearTimeout(threadInitialLatestTimerRef.current);
+    threadInitialLatestTimerRef.current = window.setTimeout(() => {
+      scheduleThreadScrollToLatest();
+      threadInitialLatestSettlingRef.current = false;
+      threadInitialLatestTimerRef.current = null;
+    }, 1600);
+  }
+
   function scheduleThreadScrollToLatest() {
     if (threadScrollFrameRef.current !== null) return;
     threadScrollFrameRef.current = window.requestAnimationFrame(() => {
@@ -2446,7 +2548,11 @@ function App() {
     if (activeView !== 'thread') return;
     threadProgrammaticScrollRef.current = false;
     setThreadFollowState(true);
-    scheduleThreadScrollToLatest();
+    if (threadPositionIntentRef.current === 'latest') {
+      armThreadInitialLatestSettling();
+      scheduleThreadScrollToLatest();
+    } else cancelThreadInitialLatestSettling();
+    threadPositionIntentRef.current = 'latest';
   }, [activeView, activeThread?.id]);
 
   useEffect(() => {
@@ -2475,6 +2581,7 @@ function App() {
       }
     };
     const markUserScrollIntent = () => {
+      cancelThreadInitialLatestSettling();
       threadProgrammaticScrollRef.current = false;
       threadUserScrollIntentRef.current = true;
       clearUserIntentTimer();
@@ -2484,6 +2591,7 @@ function App() {
       }, 420);
     };
     const handlePointerDown = () => {
+      cancelThreadInitialLatestSettling();
       threadProgrammaticScrollRef.current = false;
       threadUserScrollIntentRef.current = true;
       clearUserIntentTimer();
@@ -2501,21 +2609,30 @@ function App() {
     };
     const handleScroll = () => {
       if (threadProgrammaticScrollRef.current) return;
+      if (threadInitialLatestSettlingRef.current) {
+        setThreadFollowState(true);
+        scheduleThreadScrollToLatest();
+        return;
+      }
       if (isThreadNearLatest(root)) {
         setThreadFollowState(true);
         return;
       }
-      if (threadUserScrollIntentRef.current) {
-        setThreadFollowState(false);
-        setHasNewThreadContent(true);
-      }
+      // Any non-programmatic movement away from the bottom is a user choice.
+      // Streaming updates must never pull the viewport back over that choice.
+      setThreadFollowState(false);
+      setHasNewThreadContent(true);
     };
     const handleScrollEnd = () => {
       threadProgrammaticScrollRef.current = false;
       if (isThreadNearLatest(root)) setThreadFollowState(true);
     };
     const resizeObserver = new ResizeObserver(() => {
-      if (isFollowingLatestRef.current) scheduleThreadScrollToLatest();
+      if (threadInitialLatestSettlingRef.current) {
+        armThreadInitialLatestSettling();
+        setThreadFollowState(true);
+        scheduleThreadScrollToLatest();
+      } else if (isFollowingLatestRef.current) scheduleThreadScrollToLatest();
       else if (!isThreadNearLatest(root)) setHasNewThreadContent(true);
     });
 
@@ -2570,7 +2687,9 @@ function App() {
   const permissionMode = activeThread?.permissionMode || 'smart';
   const newChatAgent = agents.find((agent) => agent.id === (newChatAgentId || globalDefaultAgentId)) || agents.find((agent) => agent.id === globalDefaultAgentId) || agents[0] || null;
   const launchWelcomeAvatarUrl = userProfile.avatarUrl || launchUserAvatarSnapshot || '';
-  const activeComposerAgentId = activeThread?.activeAgentId || activeThread?.collaboration?.activeAgentId || activeThread?.defaultAgentId || activeThread?.primaryAgentId || globalDefaultAgentId;
+  const activeComposerAgentId = uiSettings.navigationMode === 'colleagues'
+    ? resolveColleagueComposerAgentId(activeThread, globalDefaultAgentId)
+    : activeThread?.activeAgentId || activeThread?.collaboration?.activeAgentId || activeThread?.defaultAgentId || activeThread?.primaryAgentId || globalDefaultAgentId;
   const activeComposerAgent = agents.find((agent) => agent.id === activeComposerAgentId) || agents[0] || null;
   const activeColleagueGroup = uiSettings.navigationMode === 'colleagues' && activeThread
     ? colleagueGroups.find((group) => group.id === activeThread.id) || null
@@ -2673,6 +2792,7 @@ function App() {
   const pendingProposalQuestion = activeProposal?.questions?.find((batch) => batch.status === 'pending') || null;
   const visibleMessages = colleagueDraftOpen && colleagueDraftNeedsGroup ? [] : (activeThread?.messages || []).filter(isVisibleChatMessage);
   const visibleMessageIds = visibleMessages.map((message) => message.id).join('\u001f');
+  const exchangeMarkerMessageIds = new Set(selectAgentExchangeMarkerMessageIds(visibleMessages));
   const colleagueGroupingMessages = uiSettings.navigationMode === 'colleagues'
     ? visibleMessages.filter((message) => !isHiddenColleagueExchangeEvent(message))
     : visibleMessages;
@@ -3131,6 +3251,7 @@ function App() {
       sidebarCollapsed: Boolean(stateData?.ui?.sidebarCollapsed),
       colleagueSidebarCompact: Boolean(stateData?.ui?.colleagueSidebarCompact),
       colleagueLastThreadId: stateData?.ui?.colleagueLastThreadId || '',
+      workbenchLastThreadId: stateData?.ui?.workbenchLastThreadId || '',
       sidebarWidth: normalizePaneWidth(stateData?.ui?.sidebarWidth ?? defaultSidebarWidth, sidebarWidthBounds.min, sidebarWidthBounds.max),
       macSidebarWidth: normalizePaneWidth(stateData?.ui?.macSidebarWidth ?? defaultMacSidebarWidth, macSidebarWidthBounds.min, macSidebarWidthBounds.max),
       macSidebarWidthVersion: Number(stateData?.ui?.macSidebarWidthVersion || SIDEBAR_WIDTH_VERSION),
@@ -3140,6 +3261,7 @@ function App() {
       telemetryEnabled: stateData?.ui?.telemetryEnabled === true,
       telemetryNoticeSeenAt: stateData?.ui?.telemetryNoticeSeenAt || '',
     });
+    navigationModeRef.current = stateData?.ui?.navigationMode === 'colleagues' ? 'colleagues' : 'workbench';
     setColleagueSections(Array.isArray(stateData?.ui?.colleagueSections) && stateData.ui.colleagueSections.length
       ? stateData.ui.colleagueSections
       : [{ id: 'unassigned', name: '未分组会话', itemIds: [], collapsed: false }]);
@@ -3184,13 +3306,31 @@ function App() {
     setActiveView('new-chat');
     setNewChatAgentId(stateData?.ui?.defaultAgentId || '');
     if (stateData?.ui?.navigationMode === 'colleagues') {
-      const initialColleagueThreadId = String(stateData?.ui?.colleagueLastThreadId || '');
       const initialColleagueAgentId = stateData?.ui?.defaultAgentId || agentData?.agents?.[0]?.id || '';
+      const colleagueCandidates = [
+        ...(colleagueGroupData?.conversations || []).map((thread) => ({ id: thread.id, kind: 'group', updatedAt: thread.updatedAt, latestAgentReplyAt: thread.latestAgentReplyAt })),
+        ...(agentData?.agents || []).filter((agent) => agent.homeThreadId).map((agent) => ({ id: agent.homeThreadId, kind: 'home', updatedAt: agent.homeUpdatedAt, latestAgentReplyAt: agent.homeUpdatedAt, agentId: agent.id })),
+      ].sort((left, right) => {
+        const leftTime = Math.max(Date.parse(left.updatedAt || '') || 0, Date.parse(left.latestAgentReplyAt || '') || 0);
+        const rightTime = Math.max(Date.parse(right.updatedAt || '') || 0, Date.parse(right.latestAgentReplyAt || '') || 0);
+        return rightTime - leftTime || String(right.id).localeCompare(String(left.id));
+      });
+      const savedColleagueThreadId = String(stateData?.ui?.colleagueLastThreadId || '');
+      const initialColleagueThreadId = colleagueCandidates.some((candidate) => candidate.id === savedColleagueThreadId)
+        ? savedColleagueThreadId
+        : colleagueCandidates[0]?.id || '';
       const initialHomeAgent = agentData?.agents?.find((agent) => agent.homeThreadId === initialColleagueThreadId);
       const initialGroupExists = colleagueGroupData?.conversations?.some((thread) => thread.id === initialColleagueThreadId);
       if (initialHomeAgent) window.setTimeout(() => void openAgentHome(initialHomeAgent.id), 0);
       else if (initialColleagueThreadId && initialGroupExists) window.setTimeout(() => void openColleagueGroup(initialColleagueThreadId), 0);
       else if (initialColleagueAgentId) window.setTimeout(() => void openAgentHome(initialColleagueAgentId), 0);
+    } else {
+      const workbenchConversations = conversationData?.conversations || [];
+      const savedWorkbenchThreadId = String(stateData?.ui?.workbenchLastThreadId || '');
+      const initialWorkbenchThreadId = workbenchConversations.some((thread) => thread.id === savedWorkbenchThreadId)
+        ? savedWorkbenchThreadId
+        : latestThreadId(workbenchConversations);
+      if (initialWorkbenchThreadId) window.setTimeout(() => void openThread(initialWorkbenchThreadId, { surface: 'workbench' }), 0);
     }
     if (hermesBootstrapData?.error) {
       const message = hermesBootstrapData.error || 'Hermes 检测失败。';
@@ -3915,9 +4055,10 @@ function App() {
   async function refreshInbox() {
     setInboxLoading(true);
     try {
-      const data = await requestJson<{ items: InboxItem[]; unreadCount: number; actionRequiredCount: number }>('/api/inbox');
+      const data = await requestJson<{ items: InboxItem[]; unreadCount: number; latestUnreadCount?: number; actionRequiredCount: number }>('/api/inbox');
       setInboxItems(data.items || []);
-      setInboxUnreadCount(Number(data.unreadCount || 0));
+      setInboxUnreadCount(Number(data.latestUnreadCount ?? data.unreadCount ?? 0));
+      setInboxLatestUnreadCount(Number(data.latestUnreadCount ?? 0));
       setInboxActionCount(Number(data.actionRequiredCount || 0));
       setInboxError('');
       return data.items || [];
@@ -3931,10 +4072,50 @@ function App() {
 
   async function updateInboxItem(itemId: string, patch: { read?: boolean; resolved?: boolean }) {
     const data = await requestJson<{ item: InboxItem }>(`/api/inbox/${encodeURIComponent(itemId)}`, { method: 'PATCH', body: JSON.stringify(patch) });
+    const previous = inboxItems.find((item) => item.id === itemId);
     setInboxItems((current) => current.map((item) => item.id === itemId ? { ...item, ...data.item } : item));
-    if (patch.read === true) setInboxUnreadCount((count) => Math.max(0, count - (inboxItems.find((item) => item.id === itemId)?.readAt ? 0 : 1)));
-    if (patch.resolved === true) setInboxActionCount((count) => Math.max(0, count - (inboxItems.find((item) => item.id === itemId)?.resolvedAt ? 0 : 1)));
+    if (patch.read === true && previous && !previous.readAt && !previous.actionRequired && !previous.resolvedAt) {
+      setInboxUnreadCount((count) => Math.max(0, count - 1));
+      setInboxLatestUnreadCount((count) => Math.max(0, count - 1));
+    }
+    if (patch.read === false && previous?.readAt && !previous.actionRequired && !previous.resolvedAt) {
+      setInboxUnreadCount((count) => count + 1);
+      setInboxLatestUnreadCount((count) => count + 1);
+    }
+    if (patch.resolved === true && previous?.actionRequired && !previous.resolvedAt) setInboxActionCount((count) => Math.max(0, count - 1));
+    if (patch.resolved === false && previous?.actionRequired && previous.resolvedAt) setInboxActionCount((count) => count + 1);
+    if (patch.resolved === true && previous && !previous.actionRequired && !previous.resolvedAt && !previous.readAt) {
+      setInboxUnreadCount((count) => Math.max(0, count - 1));
+      setInboxLatestUnreadCount((count) => Math.max(0, count - 1));
+    }
+    if (patch.resolved === false && previous && !previous.actionRequired && previous.resolvedAt && !previous.readAt) {
+      setInboxUnreadCount((count) => count + 1);
+      setInboxLatestUnreadCount((count) => count + 1);
+    }
     return data.item;
+  }
+
+  async function resolveInboxItem(item: InboxItem) {
+    try {
+      await updateInboxItem(item.id, { resolved: true });
+      if (inboxUndoTimerRef.current) window.clearTimeout(inboxUndoTimerRef.current);
+      setInboxUndoItem(item);
+      inboxUndoTimerRef.current = window.setTimeout(() => setInboxUndoItem(null), 5000);
+    } catch (error) {
+      setInboxError(error instanceof Error ? error.message : '收件箱状态更新失败');
+    }
+  }
+
+  async function undoInboxItem() {
+    const item = inboxUndoItem;
+    if (!item) return;
+    try {
+      await updateInboxItem(item.id, { resolved: false });
+      if (inboxUndoTimerRef.current) window.clearTimeout(inboxUndoTimerRef.current);
+      setInboxUndoItem(null);
+    } catch (error) {
+      setInboxError(error instanceof Error ? error.message : '撤销收件箱操作失败');
+    }
   }
 
   useEffect(() => {
@@ -3960,7 +4141,29 @@ function App() {
     if (targetId && options.openPreferred !== false) await openThread(targetId);
   }
 
-  async function openThread(threadId: string, options: { preserveInput?: boolean } = {}): Promise<Thread | null> {
+  function latestThreadId(summaries: ThreadSummary[] = []) {
+    return [...summaries]
+      .filter((thread) => !thread.archivedAt)
+      .sort((left, right) => {
+        const leftTime = Math.max(Date.parse(left.updatedAt || '') || 0, Date.parse(left.latestAgentReplyAt || '') || 0);
+        const rightTime = Math.max(Date.parse(right.updatedAt || '') || 0, Date.parse(right.latestAgentReplyAt || '') || 0);
+        return rightTime - leftTime || String(right.id).localeCompare(String(left.id));
+      })[0]?.id || null;
+  }
+
+  function latestColleagueTarget() {
+    const candidates = [
+      ...colleagueGroups.map((thread) => ({ id: thread.id, kind: 'group' as const, updatedAt: thread.updatedAt, latestAgentReplyAt: thread.latestAgentReplyAt })),
+      ...agents.filter((agent) => agent.homeThreadId).map((agent) => ({ id: agent.homeThreadId!, kind: 'home' as const, updatedAt: agent.homeUpdatedAt, latestAgentReplyAt: agent.homeUpdatedAt, agentId: agent.id })),
+    ];
+    return candidates.sort((left, right) => {
+      const leftTime = Math.max(Date.parse(left.updatedAt || '') || 0, Date.parse(left.latestAgentReplyAt || '') || 0);
+      const rightTime = Math.max(Date.parse(right.updatedAt || '') || 0, Date.parse(right.latestAgentReplyAt || '') || 0);
+      return rightTime - leftTime || String(right.id).localeCompare(String(left.id));
+    })[0] || null;
+  }
+
+  async function openThread(threadId: string, options: { preserveInput?: boolean; initialPosition?: 'latest' | 'message'; surface?: 'workbench' | 'colleagues' } = {}): Promise<Thread | null> {
     beginShellSurfaceTransition('council', 'thread', 'conversation');
     const requestRevision = ++openThreadRequestRef.current;
     openThreadAbortRef.current?.abort();
@@ -3968,9 +4171,13 @@ function App() {
     openThreadAbortRef.current = controller;
     setSelectedThreadId(threadId);
     setOpeningThreadId(threadId);
+    threadPositionIntentRef.current = options.initialPosition || 'latest';
+    if (options.initialPosition === 'message') cancelThreadInitialLatestSettling();
     setThreadOpenError('');
     const cachedThread = threadCacheRef.current.get(threadId);
-    if (cachedThread && cachedThread.id !== activeThread?.id) {
+    const cachedIsColleague = cachedThread?.threadKind === 'home' || cachedThread?.threadKind === 'colleague-group';
+    const requestedSurface = options.surface || navigationModeRef.current;
+    if (cachedThread && cachedThread.id !== activeThread?.id && (requestedSurface === 'colleagues') === cachedIsColleague) {
       setActiveThread(cachedThread);
     }
     if (!options.preserveInput) setInput('');
@@ -3982,6 +4189,10 @@ function App() {
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || '对话加载失败');
       if (requestRevision !== openThreadRequestRef.current || controller.signal.aborted) return null;
+      const openedKind = String((data.thread as Thread)?.threadKind || 'workspace');
+      const isColleagueThread = openedKind === 'home' || openedKind === 'colleague-group';
+      const expectedSurface = requestedSurface;
+      if ((expectedSurface === 'colleagues') !== isColleagueThread || navigationModeRef.current !== expectedSurface) return null;
       const confirmedIds = new Set(((data.thread as Thread).messages || []).map((message) => message.id));
       for (const messageId of pendingMessageIds(threadId)) {
         if (confirmedIds.has(messageId)) confirmPendingMessage(threadId, messageId);
@@ -3991,6 +4202,9 @@ function App() {
       threadCacheRef.current.set(threadId, openedThread);
       syncThreadSummary(threadId, data.thread);
       applyThreadRunSnapshot(data as ThreadRunStateResponse, false);
+      void persistUi(expectedSurface === 'colleagues'
+        ? { colleagueLastThreadId: threadId }
+        : { workbenchLastThreadId: threadId });
       scheduleThreadScrollToLatest();
       return openedThread;
     } catch (error) {
@@ -4006,6 +4220,7 @@ function App() {
 
   async function openAgentHome(agentId: string, options: { draftPreview?: boolean } = {}): Promise<Thread | null> {
     try {
+      if (!options.draftPreview) resetColleagueDraftState();
       const response = await fetch(`/api/agents/${encodeURIComponent(agentId)}/home-thread`);
       if (!response.ok) throw new Error('Agent 主线打开失败');
       const data = await response.json();
@@ -4019,9 +4234,10 @@ function App() {
             await Promise.all(unreadItems.map((item) => fetch(`/api/inbox/${encodeURIComponent(item.id)}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ read: true }) })));
             void refreshInbox();
           }
-          await persistUi({ colleagueLastThreadId: data.thread.id });
         }
-        return await openThread(data.thread.id, { preserveInput: options.draftPreview });
+        const opened = await openThread(data.thread.id, { preserveInput: options.draftPreview, surface: 'colleagues' });
+        if (opened && !options.draftPreview) void persistUi({ colleagueLastThreadId: data.thread.id });
+        return opened;
       }
     } catch (error) {
       setThreadOpenError(error instanceof Error ? error.message : 'Agent 主线打开失败');
@@ -4030,7 +4246,8 @@ function App() {
   }
 
   async function openColleagueGroup(threadId: string) {
-    const opened = await openThread(threadId);
+    resetColleagueDraftState();
+    const opened = await openThread(threadId, { surface: 'colleagues' });
     if (opened) {
       setActiveThread((current) => current?.id === threadId ? { ...current, threadKind: 'colleague-group' } : current);
       await persistUi({ colleagueLastThreadId: threadId });
@@ -4184,7 +4401,10 @@ function App() {
     const response = await fetch(`/api/agent-exchanges/${encodeURIComponent(exchangeId)}`);
     if (!response.ok) return;
     const data = await response.json();
-    if (data.exchange) setExchangePreview(data.exchange);
+    if (data.exchange) {
+      setExchangePreview(data.exchange);
+      setAgentExchangesById((current) => ({ ...current, [data.exchange.id]: data.exchange }));
+    }
   }
 
   async function loadVaultSummary(vaultId: string) {
@@ -4210,19 +4430,23 @@ function App() {
     if ('pinnedNav' in next && next.pinnedNav) setPinnedNav(next.pinnedNav);
     if ('colleagueSections' in next && Array.isArray(next.colleagueSections)) setColleagueSections(next.colleagueSections);
     setUiSettings((current) => ({ ...current, ...(next as WorkbenchUiSettings) }));
-    if ('appearance' in next && window.frakioDesktop?.setAppearance) {
-      const state = await window.frakioDesktop.setAppearance(next.appearance || 'system');
-      setDesktopAppearanceDark(Boolean(state?.dark));
-    }
-    await fetch('/api/state/ui', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(next),
+    const write = uiPersistQueueRef.current.then(async () => {
+      if ('appearance' in next && window.frakioDesktop?.setAppearance) {
+        const state = await window.frakioDesktop.setAppearance(next.appearance || 'system');
+        setDesktopAppearanceDark(Boolean(state?.dark));
+      }
+      await fetch('/api/state/ui', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(next),
+      });
+      if ('telemetryEnabled' in next || 'telemetryNoticeSeenAt' in next) {
+        const status = await fetch('/api/telemetry/status').then((res) => res.json()).catch(() => null);
+        if (status) setTelemetryStatus(status);
+      }
     });
-    if ('telemetryEnabled' in next || 'telemetryNoticeSeenAt' in next) {
-      const status = await fetch('/api/telemetry/status').then((res) => res.json()).catch(() => null);
-      if (status) setTelemetryStatus(status);
-    }
+    uiPersistQueueRef.current = write.catch(() => undefined);
+    await write;
   }
 
   function switchNavigationMode(mode: 'workbench' | 'colleagues') {
@@ -4230,19 +4454,27 @@ function App() {
     if (editingAgentId) return;
     if (!closeProfileInspector()) return;
     openThreadAbortRef.current?.abort();
+    openThreadRequestRef.current += 1;
+    navigationModeRef.current = mode;
     setSelectedThreadId('');
     setOpeningThreadId('');
     setThreadOpenError('');
+    setActiveThread(null);
     if (mode === 'colleagues') {
       // Management pages and the composer do not belong to the colleague surface.
       beginShellSurfaceTransition('council', 'thread');
       setActiveNav('council');
       setActiveView('thread');
-      if (uiSettings.colleagueLastThreadId) {
-        const homeAgent = agents.find((agent) => agent.homeThreadId === uiSettings.colleagueLastThreadId);
-        const isKnownGroup = colleagueGroups.some((thread) => thread.id === uiSettings.colleagueLastThreadId);
+      const savedId = String(uiSettings.colleagueLastThreadId || '');
+      const latest = [
+        ...colleagueGroups.map((thread) => ({ id: thread.id, kind: 'group' as const })),
+        ...agents.filter((agent) => agent.homeThreadId).map((agent) => ({ id: agent.homeThreadId!, kind: 'home' as const })),
+      ].find((candidate) => candidate.id === savedId) || latestColleagueTarget();
+      if (latest?.id) {
+        const homeAgent = latest.kind === 'home' ? agents.find((agent) => agent.homeThreadId === latest.id) : null;
+        const isKnownGroup = latest.kind === 'group' && colleagueGroups.some((thread) => thread.id === latest.id);
         if (homeAgent) void openAgentHome(homeAgent.id);
-        else if (isKnownGroup) void openColleagueGroup(uiSettings.colleagueLastThreadId);
+        else if (isKnownGroup) void openColleagueGroup(latest.id);
         else void openAgentHome(globalDefaultAgentId || agents[0]?.id || '');
       }
       else void openAgentHome(globalDefaultAgentId || agents[0]?.id || '');
@@ -4250,10 +4482,15 @@ function App() {
       // A colleague home thread remains resumable, but is hidden from the workbench rail.
       beginShellSurfaceTransition('council', 'new-chat');
       setActiveNav('council');
-      setActiveView('new-chat');
-      setNewChatAgentId(globalDefaultAgentId);
-      setNewChatInput('');
-      newChatInputRef.current = '';
+      const savedId = String(uiSettings.workbenchLastThreadId || '');
+      const latest = conversations.some((thread) => thread.id === savedId) ? savedId : latestThreadId(conversations);
+      if (latest) void openThread(latest, { surface: 'workbench' });
+      else {
+        setActiveView('new-chat');
+        setNewChatAgentId(globalDefaultAgentId);
+        setNewChatInput('');
+        newChatInputRef.current = '';
+      }
     }
     void persistUi({
       navigationMode: mode,
@@ -5105,13 +5342,17 @@ function App() {
         if (terminalReceived) return;
         void reconcileThreadRun(threadId, true).then((snapshot) => {
           if (settled || !snapshot) return;
-          const stillActive = Boolean(snapshot.run && ['queued', 'running', 'interrupting'].includes(snapshot.run.status));
+          const stillActive = Boolean(snapshot.run && isActiveRunStatus(snapshot.run.status));
           if (!stillActive) finish();
         });
       };
       const processTurnEvent = (data: any) => {
         if (terminalReceived) return;
         if (!shouldApplyRuntimeEvent(liveEventKeys, data)) return;
+        if (data.event === 'exchange.updated') {
+          applyExchangeUpdate(data);
+          return;
+        }
         if (data.event === 'run.started') {
           const rawIncomingRunId = String(data.runId || activeStreamRunId);
           const rootIdentityFallback = rawIncomingRunId === activeStreamRunId;
@@ -5557,7 +5798,7 @@ function App() {
       }
     } catch (error) {
       const snapshot = await reconcileThreadRun(threadId, true);
-      const stillActive = Boolean(snapshot?.run && ['queued', 'running', 'interrupting'].includes(snapshot.run.status));
+      const stillActive = Boolean(snapshot?.run && isActiveRunStatus(snapshot.run.status));
       if (stillActive) updateRunUi(threadId, { stopping: snapshot?.run?.status === 'interrupting', error: error instanceof Error ? error.message : '停止运行失败，请重试。' });
     }
   }
@@ -5769,7 +6010,7 @@ function App() {
     if (workspace.spaceId && workspace.spaceId !== activeSpaceId) await switchSpace(workspace.spaceId);
     beginShellSurfaceTransition('council', 'thread');
     setActiveNav('council');
-    await loadThreads(workspace.id, workspace.activeThreadId);
+    await loadThreads(workspace.id, latestThreadId(workspace.threads || []) || workspace.activeThreadId);
   }
 
   async function openConversation(threadId: string) {
@@ -6207,18 +6448,28 @@ function App() {
     };
     addPendingMessage(threadId, clientMessageId);
     setActiveThread(optimisticThread);
+    pendingComposerSendRef.current.set(clientMessageId, { threadId, text, attachments: [...attachments], context: runContext });
+    setInput('');
+    writeThreadDraft(sourceThread, '');
+    setAttachments([]);
+    setAttachmentNotice('');
+    setDraftContext({ browserAnnotations: [], reviewComments: [] });
+    if (colleagueDraftOpen) resetColleagueDraftState();
+    if (collaborationEnabled) setCollaborationIntentByThreadId((current) => ({ ...current, [threadId]: false }));
     let runAccepted = false;
     try {
       try {
-        const runAgentIds = colleagueDraftAgentIds.length ? colleagueDraftAgentIds : (sourceThread.selectedAgents?.length ? sourceThread.selectedAgents : selectedAgentIds);
+        const homeOwnerAgentId = sourceThread.threadKind === 'home'
+          ? resolveColleagueComposerAgentId(sourceThread, activeComposerAgent?.id || globalDefaultAgentId)
+          : '';
+        const runAgentIds = colleagueDraftAgentIds.length
+          ? colleagueDraftAgentIds
+          : homeOwnerAgentId
+            ? [homeOwnerAgentId]
+            : sourceThread.selectedAgents?.length ? sourceThread.selectedAgents : selectedAgentIds;
         const routedThread = await runHermesAgentThread(threadId, text, [...runAgentIds], startedAt, target, runAttachments, () => {
           runAccepted = true;
-          setInput('');
-          writeThreadDraft(sourceThread, '');
           clearAttachmentDrafts();
-          setDraftContext({ browserAnnotations: [], reviewComments: [] });
-          if (colleagueDraftOpen) resetColleagueDraftState();
-          if (collaborationEnabled) setCollaborationIntentByThreadId((current) => ({ ...current, [threadId]: false }));
       }, { messageContext: runContext, clientMessageId, messageIntent: collaborationEnabled ? 'collaboration' : 'chat' });
         if (routedThread) setActiveThread((current) => current?.id === threadId ? routedThread : current);
       } catch (error) {
@@ -6226,14 +6477,26 @@ function App() {
         if (!runAccepted) {
           confirmPendingMessage(threadId, clientMessageId);
           applyTerminalRunUi(threadId, error instanceof Error ? error.message : '本机 Hermes Bridge 未连接。', '', 0, failure.code || '');
-          setInput((current) => current || text);
+          const pending = pendingComposerSendRef.current.get(clientMessageId);
+          if (pending?.threadId === threadId) {
+            if (activeThreadIdRef.current === threadId) {
+              setInput((current) => current || pending.text);
+              if (!inputValueRef.current.trim()) {
+                setAttachments(pending.attachments);
+                setDraftContext(pending.context);
+              }
+            } else writeThreadDraft(sourceThread, pending.text);
+            pendingComposerSendRef.current.delete(clientMessageId);
+          } else if (activeThreadIdRef.current === threadId) setInput((current) => current || text);
         }
         updateRunUi(threadId, { error: error instanceof Error ? error.message : '本机 Hermes Bridge 未连接。', errorCode: failure.code || '' });
         await refreshHermesRuntime();
       }
       await refreshLeftRail();
       if (threadMode === 'workspace' && threadWorkspaceId) await loadThreads(threadWorkspaceId, threadId, { openPreferred: false });
-    } finally { /* Host Run terminal events own composer unlock. */ }
+    } finally { /* Host Run terminal events own composer unlock. */
+      if (runAccepted) pendingComposerSendRef.current.delete(clientMessageId);
+    }
   }
 
   function clearAttachmentDrafts() {
@@ -7067,7 +7330,7 @@ function App() {
                             agent={agent}
                             group={group}
                             agents={agents}
-                            active={!activeColleagueGroup && Boolean(agent && activeThread?.primaryAgentId === agent.id) || Boolean(group && activeThread?.id === group.id)}
+                            active={Boolean(agent && activeThread?.threadKind === 'home' && activeThread.ownerAgentId === agent.id) || Boolean(group && activeThread?.threadKind === 'colleague-group' && activeThread.id === group.id)}
                             onClick={() => {
                               if (colleagueDraftOpen) resetColleagueDraftState();
                               if (agent) void openAgentHome(agent.id);
@@ -7813,7 +8076,7 @@ function App() {
             onRefreshCloud={() => void refreshCloudAccount()}
             onOpenMemorySource={(threadId, messageId) => {
               setActiveNav('council');
-              void openThread(threadId).then(() => setTimeout(() => document.querySelector(`[data-message-id="${CSS.escape(messageId || '')}"]`)?.scrollIntoView({ block: 'center' }), 80));
+              void openThread(threadId, { initialPosition: 'message' }).then(() => setTimeout(() => document.querySelector(`[data-message-id="${CSS.escape(messageId || '')}"]`)?.scrollIntoView({ block: 'center' }), 80));
             }}
           />
         ) : activeNav === 'models' ? (
@@ -7826,7 +8089,7 @@ function App() {
           <WorkspaceSurface><CompanyCenterPage initialTab={companyFocus.tab} focusId={companyFocus.entityId} cloudAccount={cloudAccount} cloudUsage={cloudUsage} onRefreshCloud={() => void refreshCloudAccount()} onOpenWallet={() => openSettingsSection('cloudWallet')} onOpenAgent={(agentId) => { selectOrgAgent(agentId); setActiveNav('org'); }} /></WorkspaceSurface>
         ) : activeNav === 'inbox' ? (
           <WorkspaceSurface>
-            <InboxPage items={inboxItems} loading={inboxLoading} error={inboxError} onRefresh={() => void refreshInbox()} onOpen={async (item) => {
+            <InboxPage items={inboxItems} latestUnreadCount={inboxLatestUnreadCount} loading={inboxLoading} error={inboxError} undoItem={inboxUndoItem} onUndo={() => void undoInboxItem()} onResolve={(item) => void resolveInboxItem(item)} onRefresh={() => void refreshInbox()} onOpen={async (item) => {
               if (!item.readAt) await updateInboxItem(item.id, { read: true }).catch(() => null);
               const company = item.metadata?.company;
               if (company?.nav === 'company' || company?.tab) {
@@ -7951,12 +8214,12 @@ function App() {
                     && message.agentId !== 'system'
                     && !collaborationPlanMessage
                     && !hideColleagueExchangeEvent
-                    && !['exchange_started', 'exchange_received', 'exchange_result'].includes(String(message.messageKind || ''));
+                    && !isColleagueExchangeStatusMessage(message);
                   const messageAnchorContent = <>
                     {isColleagueMode && colleagueNewBoundary?.threadId === activeThread?.id && colleagueNewBoundary?.messageId === message.id && (
                       <div className="colleague-new-divider" role="separator" aria-label="新消息"><span /><b>New</b><span /></div>
                     )}
-                    {!collaborationPlanMessage && !hideColleagueExchangeEvent && <article className={`${['exchange_started', 'exchange_received', 'exchange_result'].includes(String(message.messageKind || '')) ? 'message exchange-event-message' : message.agentId === 'user' ? 'message user has-user-identity' : 'message'}${isColleagueMode ? ` colleague-message colleague-message-${messageGroupPosition}${colleagueMessageContinues ? ' colleague-message-continues' : ''}${isColleagueGroup ? ' colleague-group-message' : ' colleague-home-message'}` : ''}`}>
+                    {!collaborationPlanMessage && !hideColleagueExchangeEvent && <article className={`${isColleagueExchangeStatusMessage(message) ? 'message exchange-event-message' : message.agentId === 'user' ? 'message user has-user-identity' : 'message'}${isColleagueMode ? ` colleague-message colleague-message-${messageGroupPosition}${colleagueMessageContinues ? ' colleague-message-continues' : ''}${isColleagueGroup ? ' colleague-group-message' : ' colleague-home-message'}` : ''}`}>
                       {isColleagueGroup && message.agentId !== 'user' && message.agentId !== 'system' && <ColleagueGroupMessageIdentity message={message} agents={agents} userProfile={userProfile} visible={startsColleagueMessageGroup} />}
                       {!isColleagueMode && message.agentId !== 'user' && !['exchange_started', 'exchange_received', 'exchange_result'].includes(String(message.messageKind || '')) && (messageAgent ? <MessageAgentSessionConfig
                         message={message}
@@ -8054,8 +8317,15 @@ function App() {
                         ? <ColleagueGroupMessageIdentity message={message} agents={agents} userProfile={userProfile} visible={startsColleagueMessageGroup} />
                         : <MessageAvatar message={message} agents={agents} userProfile={userProfile} />)}
                     </article>}
-                    {message.exchangeId && ['exchange_started', 'exchange_received', 'exchange_result'].includes(String(message.messageKind || '')) && (
-                      <AgentExchangeMarker message={message} agents={agents} messages={visibleMessages} onOpen={() => void openAgentExchange(message.exchangeId || '')} />
+                    {message.exchangeId && exchangeMarkerMessageIds.has(message.id) && (
+                      <AgentExchangeMarker
+                        message={message}
+                        exchange={agentExchangesById[message.exchangeId]}
+                        agents={agents}
+                        messages={visibleMessages}
+                        viewerAgentId={activeThread?.ownerAgentId || activeThread?.primaryAgentId}
+                        onOpen={() => void openAgentExchange(message.exchangeId || '')}
+                      />
                     )}
                     {message.agentId !== 'user' && !collaborationPlanResponse && <InlineCollaborationBlock
                       thread={activeThread}
@@ -9694,21 +9964,30 @@ function WorkspaceSurface({ children }: { children: React.ReactNode }) {
   return <section className="workspace-surface-content">{children}</section>;
 }
 
-function InboxPage({ items, loading, error, onRefresh, onOpen }: { items: InboxItem[]; loading: boolean; error: string; onRefresh: () => void; onOpen: (item: InboxItem) => void }) {
+function InboxPage({ items, latestUnreadCount, loading, error, undoItem, onUndo, onResolve, onRefresh, onOpen }: { items: InboxItem[]; latestUnreadCount: number; loading: boolean; error: string; undoItem: InboxItem | null; onUndo: () => void; onResolve: (item: InboxItem) => void; onRefresh: () => void; onOpen: (item: InboxItem) => void }) {
   const pending = items.filter((item) => item.actionRequired && !item.resolvedAt);
-  const updates = items.filter((item) => !item.actionRequired || item.resolvedAt);
-  const renderItem = (item: InboxItem) => <button type="button" className={`inbox-item priority-${item.priority}${item.readAt ? '' : ' unread'}${item.actionRequired && !item.resolvedAt ? ' action-required' : ''}`} key={item.id} onClick={() => onOpen(item)}>
-    <span className="inbox-item-icon">{item.type === 'workflow_completed' ? <CheckCircle2 size={16} /> : item.type === 'approval_required' || item.type === 'answer_required' ? <CircleHelp size={16} /> : <TriangleAlert size={16} />}</span>
-    <span className="inbox-item-copy"><small>{item.threadTitle || '对话'} · {formatTime(item.updatedAt)}</small><strong>{item.title}</strong><p>{item.summary || '点击查看详情'}</p></span>
-    <span className="inbox-item-state">{item.actionRequired && !item.resolvedAt ? '待处理' : !item.readAt ? '未读' : ''}<ChevronRight size={15} /></span>
-  </button>;
+  const latest = items.filter((item) => !item.actionRequired && !item.resolvedAt);
+  const handled = items.filter((item) => Boolean(item.resolvedAt));
+  const [activeGroup, setActiveGroup] = useState<'latest' | 'pending' | 'handled'>('latest');
+  const renderItem = (item: InboxItem) => <article className={`inbox-item priority-${item.priority}${item.readAt ? '' : ' unread'}${item.actionRequired && !item.resolvedAt ? ' action-required' : ''}${item.resolvedAt ? ' handled' : ''}`} key={item.id}>
+    <button type="button" className="inbox-item-main" onClick={() => onOpen(item)}>
+      <span className="inbox-item-icon">{item.type === 'workflow_completed' ? <CheckCircle2 size={16} /> : item.type === 'approval_required' || item.type === 'answer_required' ? <CircleHelp size={16} /> : <TriangleAlert size={16} />}</span>
+      <span className="inbox-item-copy"><small>{item.threadTitle || '对话'} · {formatTime(item.updatedAt)}</small><strong>{item.title}</strong><p>{item.summary || '点击查看详情'}</p></span>
+      <span className="inbox-item-state">{item.resolvedAt ? '已处理' : item.actionRequired ? '待处理' : !item.readAt ? '未读' : ''}<ChevronRight size={15} /></span>
+    </button>
+    {!item.resolvedAt && <button type="button" className="inbox-item-resolve" onClick={() => onResolve(item)} aria-label="标记为已处理" title="标记为已处理"><Check size={15} /></button>}
+  </article>;
+  const groups = [
+    { id: 'latest' as const, title: '最新消息', items: latest, count: latestUnreadCount, emptyText: '暂无最新消息。' },
+    { id: 'pending' as const, title: '待处理', items: pending, count: pending.length, emptyText: '暂无待处理事项。' },
+    { id: 'handled' as const, title: '已处理', items: handled, count: 0, emptyText: '暂无已处理事项。' },
+  ];
+  const active = groups.find((group) => group.id === activeGroup) || groups[0];
   return <section className="inbox-page">
-    <header><div><small>跨会话提醒</small><h1>收件箱</h1><p>协作完成、失败、审批和需要回答的事项会集中在这里。</p></div><button type="button" onClick={onRefresh} disabled={loading}><RefreshCw size={15} className={loading ? 'spin' : ''} />刷新</button></header>
+    <header><div><small>跨会话提醒</small><h1>收件箱</h1><p>协作完成、失败、审批和需要回答的事项会集中在这里。</p><nav className="inbox-group-tabs" aria-label="收件箱分类">{groups.map((group) => <button type="button" key={group.id} className={activeGroup === group.id ? 'active' : ''} onClick={() => setActiveGroup(group.id)} aria-current={activeGroup === group.id ? 'page' : undefined}><span>{group.title}</span>{group.count > 0 && <em className={group.id === 'pending' ? 'attention' : ''}>{group.count}</em>}</button>)}</nav></div><button type="button" onClick={onRefresh} disabled={loading}><RefreshCw size={15} className={loading ? 'spin' : ''} />刷新</button></header>
     {error && <div className="resource-error">{error}</div>}
-    {loading && !items.length ? <div className="inbox-loading"><LoaderCircle size={18} className="spin" />正在读取提醒…</div> : <div className="inbox-groups">
-      {pending.length > 0 && <section><header><strong>待处理</strong><span>{pending.length}</span></header><div>{pending.map(renderItem)}</div></section>}
-      <section><header><strong>最新消息</strong><span>{updates.filter((item) => !item.readAt).length || ''}</span></header><div>{updates.map(renderItem)}{!updates.length && !pending.length && <div className="inbox-empty"><Bell size={24} /><strong>暂时没有提醒</strong><p>协作任务的关键状态会出现在这里。</p></div>}</div></section>
-    </div>}
+    {undoItem && <div className="inbox-undo" role="status"><span>已标记“{undoItem.title}”</span><button type="button" onClick={onUndo}>撤销</button></div>}
+    {loading && !items.length ? <div className="inbox-loading"><LoaderCircle size={18} className="spin" />正在读取提醒…</div> : <div className="inbox-groups"><section className="inbox-group"><div className="inbox-group-heading"><strong>{active.title}</strong><span>{active.items.length || ''}</span></div><div>{active.items.map(renderItem)}{!active.items.length && <div className="inbox-empty"><Bell size={24} /><strong>{active.emptyText}</strong></div>}</div></section></div>}
   </section>;
 }
 
@@ -18222,7 +18501,7 @@ function ColleagueSortableRow({
   agents: Agent[];
   active: boolean;
   onClick: () => void;
-  onContextMenu: (event: React.MouseEvent<HTMLButtonElement>) => void;
+  onContextMenu: (event: React.MouseEvent<HTMLElement>) => void;
 }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: itemId });
   const style: React.CSSProperties = {
@@ -18235,33 +18514,21 @@ function ColleagueSortableRow({
       'padding .3s cubic-bezier(.2, .8, .2, 1)',
     ].filter(Boolean).join(', '),
   };
-  if (agent) return <button
+  if (agent) return <div
     ref={setNodeRef}
-    type="button"
-    {...attributes}
-    {...listeners}
     style={style}
     data-colleague-item={itemId}
-    aria-label={`${agent.name} ${agentRoleLabel(agent)}`}
-    title={`${agent.name} · ${agentRoleLabel(agent)}`}
     className={`${active ? 'rail-agent-row active' : 'rail-agent-row'}${isDragging ? ' is-dragging' : ''}`}
-    onClick={onClick}
     onContextMenu={onContextMenu}
-  ><AgentAvatar agent={agent} size="sm" /><span className="rail-agent-main"><span className="rail-agent-heading"><strong>{agent.name}</strong><em>{agentRoleLabel(agent)}</em></span><small>{agent.homePreview || '还没有消息'}</small></span>{agent.homeUpdatedAt && <time dateTime={agent.homeUpdatedAt}>{formatColleagueTime(agent.homeUpdatedAt)}</time>}{agent.homeUnreadCount ? <i className="colleague-unread-dot" aria-label={`${agent.homeUnreadCount} 条未读`} /> : null}</button>;
+  ><button type="button" className="colleague-row-open" aria-label={`${agent.name} ${agentRoleLabel(agent)}`} title={`${agent.name} · ${agentRoleLabel(agent)}`} onClick={onClick}><AgentAvatar agent={agent} size="sm" /><span className="rail-agent-main"><span className="rail-agent-heading"><strong>{agent.name}</strong><em>{agentRoleLabel(agent)}</em></span><small>{agent.homePreview || '还没有消息'}</small></span>{agent.homeUpdatedAt && <time dateTime={agent.homeUpdatedAt}>{formatColleagueTime(agent.homeUpdatedAt)}</time>}{agent.homeUnreadCount ? <i className="colleague-unread-dot" aria-label={`${agent.homeUnreadCount} 条未读`} /> : null}</button><button type="button" className="colleague-drag-handle" {...attributes} {...listeners} aria-label={`拖动 ${agent.name}`} title="拖动排序"><GripVertical size={13} /></button></div>;
   if (!group) return null;
-  return <button
+  return <div
     ref={setNodeRef}
-    type="button"
-    {...attributes}
-    {...listeners}
     style={style}
     data-colleague-item={itemId}
     className={`${active ? 'rail-agent-row colleague-group-row active' : 'rail-agent-row colleague-group-row'}${isDragging ? ' is-dragging' : ''}`}
-    aria-label={`群组 ${group.title}`}
-    title={group.title}
-    onClick={onClick}
     onContextMenu={onContextMenu}
-  ><ColleagueGroupAvatar group={group} agents={agents} /><span className="rail-agent-main"><strong>{group.title}</strong><small>{group.preview || '还没有消息'}</small></span>{group.updatedAt && <time dateTime={group.updatedAt}>{formatColleagueTime(group.updatedAt)}</time>}</button>;
+  ><button type="button" className="colleague-row-open" aria-label={`群组 ${group.title}`} title={group.title} onClick={onClick}><ColleagueGroupAvatar group={group} agents={agents} /><span className="rail-agent-main"><strong>{group.title}</strong><small>{group.preview || '还没有消息'}</small></span>{group.updatedAt && <time dateTime={group.updatedAt}>{formatColleagueTime(group.updatedAt)}</time>}</button><button type="button" className="colleague-drag-handle" {...attributes} {...listeners} aria-label={`拖动 ${group.title}`} title="拖动排序"><GripVertical size={13} /></button></div>;
 }
 
 function ColleagueDragOverlayRow({ agent, group, agents }: { agent?: Agent | null; group?: ThreadSummary | null; agents: Agent[] }) {
@@ -18998,6 +19265,7 @@ function MentionTextarea({ value, onChange, onSend, sendKey, agents, selectedAge
         }}
         onClick={() => updateMentionState()}
         placeholder={placeholder}
+        aria-label={placeholder}
         data-collaboration={collaborationEnabled ? 'true' : 'false'}
       />
       {mentionActive && options.length > 0 && (
@@ -19344,6 +19612,13 @@ function isHiddenColleagueExchangeEvent(message: ChatEvent) {
     || (message.messageKind === 'exchange_result' && message.agentId === 'system');
 }
 
+function isColleagueExchangeStatusMessage(message: ChatEvent) {
+  const kind = String(message.messageKind || '');
+  if (kind === 'exchange_started' || kind === 'exchange_received') return true;
+  if (kind !== 'exchange_result') return false;
+  return message.agentId === 'system' || message.routeReason !== 'agent_exchange_summary';
+}
+
 function colleagueMessageBlockKey(messageId: string, blockIndex: number) {
   return `${messageId}:${blockIndex}`;
 }
@@ -19353,7 +19628,7 @@ function buildColleagueMessageBubblePositions(messages: ChatEvent[]) {
   messages.forEach((message) => {
     if (isHiddenColleagueExchangeEvent(message)) return;
     const specialContent = ['collaboration_suggestion', 'plan'].includes(String(message.contentType || ''));
-    const specialMessage = ['exchange_started', 'exchange_received', 'exchange_result'].includes(String(message.messageKind || ''));
+    const specialMessage = isColleagueExchangeStatusMessage(message);
     recoverColleagueDisplayBlocks(message).forEach((block, blockIndex) => {
       items.push({
         key: colleagueMessageBlockKey(message.id, blockIndex),
@@ -19376,7 +19651,7 @@ function buildColleagueMessageGroupPositions(messages: ChatEvent[]) {
 function isColleagueMessageIdentityConnectable(message: ChatEvent) {
   if (message.agentId === 'system') return false;
   if (['collaboration_suggestion', 'plan'].includes(String(message.contentType || ''))) return false;
-  if (['exchange_started', 'exchange_received', 'exchange_result'].includes(String(message.messageKind || ''))) return false;
+  if (isColleagueExchangeStatusMessage(message)) return false;
   return recoverColleagueDisplayBlocks(message).every((block) => block.kind === 'text');
 }
 

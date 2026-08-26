@@ -39,7 +39,7 @@ import { resolveInsideRoot } from './lib/path-boundary.mjs';
 import { resolveCommand as resolvePlatformCommand, runtimeNodeCandidate, runtimePlatformDir, runtimePythonCandidates, runtimePythonSitePackagesCandidates } from './lib/platform.mjs';
 import { capabilitiesForModels, mapRunSettings, normalizeCapabilityOverrides, resolveModelCapability } from './lib/model-capabilities.mjs';
 import { createModelRunDiagnostic, finishModelRunDiagnostic, markModelRunSent } from './lib/model-run-diagnostics.mjs';
-import { isMentionNamePresent, mentionDepthAllows, mentionRouteId, normalizeAgentMentionMaxDepth, registerMentionEdge, resolveMentionedAgents, stripMentionRoutingTokens } from './lib/mention-routing.mjs';
+import { isMentionNamePresent, mentionDepthAllows, mentionRouteId, normalizeAgentMentionMaxDepth, registerMentionEdge, resolveDirectContactAgents, resolveMentionedAgents, stripMentionRoutingTokens } from './lib/mention-routing.mjs';
 import {
   CHAT_THINKING_FORMATS,
   candidateModelUrls,
@@ -14057,8 +14057,9 @@ app.get('/api/inbox', async (req, res) => {
     const threadTitles = new Map((state.threads || []).map((thread) => [thread.id, thread.title || '未命名对话']));
     const items = runtimeStore.listInboxItems({ workspaceId, limit: Number(req.query?.limit || 200) }).map((item) => ({ ...item, threadTitle: threadTitles.get(item.threadId) || '未命名对话' }));
     const unreadCount = items.filter((item) => !item.readAt).length;
+    const latestUnreadCount = items.filter((item) => !item.actionRequired && !item.resolvedAt && !item.readAt).length;
     const actionRequiredCount = items.filter((item) => item.actionRequired && !item.resolvedAt).length;
-    res.json({ items, unreadCount, actionRequiredCount, cursor: Math.max(0, ...items.map((item) => item.cursor || 0)) });
+    res.json({ items, unreadCount, latestUnreadCount, actionRequiredCount, cursor: Math.max(0, ...items.map((item) => item.cursor || 0)) });
   } catch (error) {
     res.status(500).json({ error: error.message || '收件箱读取失败。' });
   }
@@ -15088,9 +15089,21 @@ app.get('/api/agent-exchanges', async (req, res) => {
 });
 
 app.get('/api/agent-exchanges/:id', async (req, res) => {
-  const state = await readState();
-  const exchange = (state.agentExchanges || []).find((item) => item.id === req.params.id || item.routeId === req.params.id);
+  let state = await readState();
+  let exchange = (state.agentExchanges || []).find((item) => item.id === req.params.id || item.routeId === req.params.id);
   if (!exchange) return res.status(404).json({ error: 'Agent exchange 不存在。' });
+  if (['created', 'delivered', 'running', 'summarizing'].includes(exchange.status)) {
+    const exchangeRuns = runtimeStore.listRuns({ limit: 1000 })
+      .filter((run) => run.metadata?.exchangeId === exchange.id)
+      .sort((left, right) => String(right.updatedAt || right.createdAt || '').localeCompare(String(left.updatedAt || left.createdAt || '')));
+    const hasActiveRun = exchangeRuns.some((run) => ['queued', 'starting', 'running', 'waiting_approval', 'interrupting'].includes(run.status));
+    const terminalFailure = exchangeRuns.find((run) => ['failed', 'cancelled'].includes(run.status));
+    if (!hasActiveRun && terminalFailure) {
+      await failAgentExchangeFromRun(exchange.id, terminalFailure.error || (terminalFailure.status === 'cancelled' ? '目标 Agent 通讯已取消。' : '目标 Agent 通讯失败。'));
+      state = await readState();
+      exchange = (state.agentExchanges || []).find((item) => item.id === req.params.id || item.routeId === req.params.id);
+    }
+  }
   res.json({ exchange });
 });
 
@@ -15109,7 +15122,7 @@ app.post('/api/agent-exchanges/:id/notify', async (req, res) => {
     const targetHome = state.threads.find((thread) => thread.id === exchange.targetHomeThreadId);
     if (!targetHome || targetHome.ownerAgentId !== exchange.targetAgentId) return { exchange, accepted: false };
     const runId = String(targetHome.activeRunId || '').trim();
-    const run = runId ? runtimeStore.getRun(runId) : null;
+    const run = runId ? resolveHostRun(runId) : null;
     if (!run || run.metadata?.exchangeId !== exchangeId) return { exchange, accepted: false };
     runtimeStore.updateRun(run.id, { metadata: { ...run.metadata, notifyUser: true } });
     return { exchange, accepted: true };
@@ -21041,7 +21054,7 @@ function appendHomeMessage(thread, message) {
 
 async function projectAgentExchange(route, sourceThreadId, phase = 'started', reply = null) {
   if (!route?.routeId || !route.sourceAgentId || !route.targetAgentId) return null;
-  return updateState(async (state) => {
+  const projected = await updateState(async (state) => {
     const sourceAgent = state.agents.find((agent) => agent.id === route.sourceAgentId);
     const targetAgent = state.agents.find((agent) => agent.id === route.targetAgentId);
     const sourceHome = ensureAgentHomeThreadInState(state, route.sourceAgentId);
@@ -21103,10 +21116,11 @@ async function projectAgentExchange(route, sourceThreadId, phase = 'started', re
         exchange.messages = [...(exchange.messages || []), { id: replyId, fromAgentId: targetAgent.id, toAgentId: sourceAgent.id, content: reply.content || '', kind: 'reply', createdAt: now() }];
       }
       exchange.status = reply.summaryPending ? 'summarizing' : 'completed';
-      if (privateExchange) {
-        // The target home keeps the target Agent's own visible reply. The
-        // source home receives only the later source-owned summary.
-          appendHomeMessage(targetHome, {
+      if (privateExchange && reply.notifyUser) {
+        // Internal replies stay in the exchange transcript by default. The
+        // target Agent projects a copy into its home only after explicitly
+        // choosing to notify the user.
+        appendHomeMessage(targetHome, {
             id: replyId,
             agentId: targetAgent.id,
             agentName: targetAgent.name,
@@ -21116,7 +21130,7 @@ async function projectAgentExchange(route, sourceThreadId, phase = 'started', re
           exchangeId: exchange.id,
           routeId: route.routeId,
           routeReason: 'agent_exchange_reply',
-          messageKind: reply.notifyUser ? 'agent_user_notification' : 'normal',
+          messageKind: 'agent_user_notification',
           visibility: 'user',
           parentMessageId: route.sourceMessageId,
         });
@@ -21139,6 +21153,19 @@ async function projectAgentExchange(route, sourceThreadId, phase = 'started', re
     exchange.updatedAt = now();
     return exchange;
   });
+  if (projected) {
+    const current = await readState();
+    const sourceThread = current.threads.find((thread) => thread.id === projected.sourceThreadId);
+    const eventTurnId = sourceThread?.activeRunTurnId || projected.turnId || '';
+    if (sourceThread && eventTurnId) {
+      emitHermesTurnEvent(sourceThread.id, eventTurnId, {
+        event: 'exchange.updated',
+        exchange: projected,
+        thread: sourceThread,
+      });
+    }
+  }
+  return projected;
 }
 
 async function completeAgentExchangeFromRun({ exchangeId, targetThreadId, runId, content, notifyUser = false }) {
@@ -21184,8 +21211,9 @@ async function completeAgentExchangeFromRun({ exchangeId, targetThreadId, runId,
 
   // Ask the source Agent to turn the private result into a user-facing summary.
   const sourceHome = result.sourceHomeThreadId;
+  const source = state.agents.find((agent) => agent.id === result.sourceAgentId);
   const target = state.agents.find((agent) => agent.id === result.targetAgentId);
-  const summaryPrompt = `内部通讯已完成。${target?.name || '目标 Agent'} 的内部回复如下：\n${reply.content}\n\n请用你自己的身份向用户总结结论，不要复制原文，也不要提及内部系统实现。`;
+  const summaryPrompt = `你现在是 ${source?.name || '发起 Agent'}，正在向用户汇报一次已经完成的内部通讯。\n目标 Agent 只有：${target?.name || '目标 Agent'}。\n本次内部回复原文如下：\n${reply.content}\n\n请只基于这段内部回复，用你自己的身份向用户给出简洁、准确的最终总结。不要提及任何其他 Agent，不要重新发起通讯，不要输出“无法联系”之类与这段事实不符的内容，不要提及内部系统实现。`;
   const started = await invokeInternalRuntimeRun(sourceHome, {
     message: summaryPrompt,
     sourceAgentId: 'system',
@@ -21197,17 +21225,14 @@ async function completeAgentExchangeFromRun({ exchangeId, targetThreadId, runId,
     _deferConsumer: false,
   });
   if (started.status >= 400 || !started.payload?.runId) {
-    await updateState(async (next) => {
-      const item = next.agentExchanges.find((candidate) => candidate.id === exchangeId);
-      if (item) { item.status = 'failed'; item.error = started.payload?.error || '交接总结启动失败'; item.updatedAt = now(); }
-    });
+    await failAgentExchangeFromRun(exchangeId, started.payload?.error || '交接总结启动失败');
   }
   return result;
 }
 
 async function failAgentExchangeFromRun(exchangeId, error) {
   if (!exchangeId) return null;
-  return updateState(async (state) => {
+  const failed = await updateState(async (state) => {
     const exchange = state.agentExchanges.find((item) => item.id === exchangeId);
     if (!exchange) return null;
     exchange.status = 'failed';
@@ -21217,11 +21242,18 @@ async function failAgentExchangeFromRun(exchangeId, error) {
     if (sourceHome) appendHomeMessage(sourceHome, { id: `${exchange.routeId}:failed`, agentId: 'system', agentName: '系统', role: 'Exchange', content: exchange.error, exchangeId, routeId: exchange.routeId, routeReason: 'agent_exchange_failed', messageKind: 'exchange_result', visibility: 'user' });
     return exchange;
   });
+  if (failed) {
+    const current = await readState();
+    const sourceThread = current.threads.find((thread) => thread.id === failed.sourceThreadId);
+    const eventTurnId = sourceThread?.activeRunTurnId || failed.turnId || '';
+    if (sourceThread && eventTurnId) emitHermesTurnEvent(sourceThread.id, eventTurnId, { event: 'exchange.updated', exchange: failed, thread: sourceThread });
+  }
+  return failed;
 }
 
 async function completeAgentExchangeSummary(exchangeId, summary, sourceThreadId, runId = '') {
   if (!exchangeId) return null;
-  return updateState(async (state) => {
+  const completed = await updateState(async (state) => {
     const exchange = state.agentExchanges.find((item) => item.id === exchangeId);
     const sourceHome = state.threads.find((thread) => thread.id === (sourceThreadId || exchange?.sourceHomeThreadId));
     if (!exchange || !sourceHome) return null;
@@ -21231,15 +21263,22 @@ async function completeAgentExchangeSummary(exchangeId, summary, sourceThreadId,
       existing.exchangeId = exchangeId;
       existing.routeId = exchange.routeId;
       existing.routeReason = 'agent_exchange_summary';
-      existing.messageKind = 'exchange_result';
+      existing.messageKind = 'normal';
       existing.visibility = 'user';
-    } else if (content) appendHomeMessage(sourceHome, { id: `${exchange.routeId}:summary`, agentId: exchange.sourceAgentId, agentName: state.agents.find((agent) => agent.id === exchange.sourceAgentId)?.name || 'Agent', role: 'Agent exchange result', content, exchangeId, routeId: exchange.routeId, routeReason: 'agent_exchange_summary', messageKind: 'exchange_result', visibility: 'user', sourceAgentId: exchange.sourceAgentId, targetAgentId: exchange.targetAgentId });
+    } else if (content) appendHomeMessage(sourceHome, { id: `${exchange.routeId}:summary`, agentId: exchange.sourceAgentId, agentName: state.agents.find((agent) => agent.id === exchange.sourceAgentId)?.name || 'Agent', role: state.agents.find((agent) => agent.id === exchange.sourceAgentId)?.role || 'Agent', content, exchangeId, routeId: exchange.routeId, routeReason: 'agent_exchange_summary', messageKind: 'normal', visibility: 'user', sourceAgentId: exchange.sourceAgentId, targetAgentId: exchange.targetAgentId });
     sourceHome.messages = (sourceHome.messages || []).filter((message) => message.id !== `${exchange.routeId}:result-pending`);
     exchange.status = content ? 'completed' : 'failed';
     if (!content) exchange.error = '发起 Agent 没有生成总结。';
     exchange.updatedAt = now();
     return exchange;
   });
+  if (completed) {
+    const current = await readState();
+    const sourceThread = current.threads.find((thread) => thread.id === (sourceThreadId || completed.sourceThreadId));
+    const eventTurnId = sourceThread?.activeRunTurnId || completed.turnId || '';
+    if (sourceThread && eventTurnId) emitHermesTurnEvent(sourceThread.id, eventTurnId, { event: 'exchange.updated', exchange: completed, thread: sourceThread });
+  }
+  return completed;
 }
 
 async function prepareCompanyProjectLaunch(projectId, { sourceEventId = '' } = {}) {
@@ -21982,7 +22021,8 @@ async function runAgentRoomChat(req, res) {
   res.json({ taskType, turnId, thread, contextPacket, events, proposals, workflow, vaultSummary: summary, notice: providerNotice ? `${providerNotice}。已回退到本地 Agent 编排。` : '' });
 }
 
-async function threadHistoryForHermes(thread, targetAgent = null, contextPacket = null) {
+async function threadHistoryForHermes(thread, targetAgent = null, contextPacket = null, options = {}) {
+  if (options.isolated) return [];
   const checkpoint = contextPacket?.contextCheckpoint || null;
   const packetMessages = contextPacket?.schemaVersion >= 2
     ? [...(contextPacket.relevantHistory || []), ...(contextPacket.recentConversation || [])]
@@ -22869,7 +22909,7 @@ async function appendHermesRunResult(threadId, output, runId, usage = {}, conten
         mentionDepth: Number(thread.activeRunMentionDepth || 0),
         parentMessageId: thread.activeRunParentMessageId || '',
         routeReason: thread.activeRunRouteReason || '',
-        ...(exchangeId ? { exchangeId, messageKind: exchangeSummary ? 'exchange_result' : 'agent_user_notification', visibility: 'user' } : {}),
+        ...(exchangeId ? { exchangeId, messageKind: exchangeSummary ? 'normal' : 'agent_user_notification', visibility: 'user', ...(exchangeSummary ? { routeReason: 'agent_exchange_summary' } : {}) } : {}),
         ...(thread.activeRunHandoff ? { handoff: thread.activeRunHandoff } : {}),
         ...(processingDurationMs ? { processingDurationMs } : {}),
         ...(colleaguePresentation ? {
@@ -23404,15 +23444,19 @@ async function collectHermesMentionRoutes(threadId, turnId, completedRunId) {
       }
     };
 
+    const completedIndex = (thread.messages || []).findIndex((message) => message.id === completedMessage.id);
+    const userMessage = [...(thread.messages || []).slice(0, Math.max(0, completedIndex))].reverse().find((message) => message.agentId === 'user');
+    const directContactTargets = userMessage
+      ? resolveDirectContactAgents(userMessage.content, state.agents)
+      : [];
+
     if (Number(completedMessage.mentionDepth || 0) === 0 && completedMessage.routeReason !== 'agent_mention') {
-      const completedIndex = (thread.messages || []).findIndex((message) => message.id === completedMessage.id);
-      const userMessage = [...(thread.messages || []).slice(0, Math.max(0, completedIndex))].reverse().find((message) => message.agentId === 'user');
       if (userMessage) {
         const targets = resolveMentionedAgents(userMessage.content, state.agents, {
           senderAgentId: 'user',
           selectedAgentIds: thread.selectedAgents || [],
           fallbackAgentId: resolveDefaultAgentId(state),
-        }).filter((target) => target.id !== completedMessage.agentId);
+        }).filter((target) => target.id !== completedMessage.agentId && !directContactTargets.some((directTarget) => directTarget.id === target.id));
         appendMentionTargets(userMessage, targets, 0, () => userMessage.content);
       }
     }
@@ -23428,7 +23472,15 @@ async function collectHermesMentionRoutes(threadId, turnId, completedRunId) {
       const details = structuredHandoffInput(handoff);
       return target && details ? { target, handoff: details } : null;
     }).filter(Boolean);
-    const toolTargets = structuredHandoffs.map(({ target }) => target);
+    const directHandoffs = directContactTargets.map((target) => ({
+      target,
+      handoff: {
+        objective: String(userMessage?.content || completedMessage.content || '').trim().slice(0, 3000),
+        reason: `用户明确要求 ${completedMessage.agentName || '当前 Agent'} 联系 ${target.name}。`,
+      },
+    }));
+    const allStructuredHandoffs = [...structuredHandoffs, ...directHandoffs];
+    const toolTargets = allStructuredHandoffs.map(({ target }) => target);
     if (thread.executionMode === 'work') {
       for (const target of [...new Map([...targets, ...toolTargets].map((item) => [item.id, item])).values()]) {
         const routeId = mentionRouteId(turnId, completedMessage.id, target.id);
@@ -23457,7 +23509,7 @@ async function collectHermesMentionRoutes(threadId, turnId, completedRunId) {
       thread.updatedAt = now();
       return [];
     }
-    appendStructuredHandoffTargets(completedMessage, structuredHandoffs, nextDepth, (target, handoff) => {
+    appendStructuredHandoffTargets(completedMessage, allStructuredHandoffs, nextDepth, (target, handoff) => {
       return `群聊系统：${completedMessage.agentName} 将任务转交给你（${target.name}）。\n\n任务目标：${handoff.objective}\n\n转交原因：${handoff.reason}\n\n来源回复：${completedMessage.content}`;
     });
     appendMentionTargets(completedMessage, targets, nextDepth, (target) => {
@@ -23596,9 +23648,13 @@ async function startNextHermesMentionRoute(threadId, turnId) {
     currentGroup.status = 'routing';
     currentGroup.updatedAt = now();
   });
-  emitHermesTurnEvent(threadId, turnId, { event: 'mention.route', route: { ...route, status: 'starting' } });
   const colleagueExchange = thread.threadKind === 'home' && routeIsStructuredHandoff(route);
   const exchange = colleagueExchange ? await projectAgentExchange(route, threadId, 'started') : null;
+  emitHermesTurnEvent(threadId, turnId, {
+    event: 'mention.route',
+    route: { ...route, status: 'starting' },
+    ...(exchange ? { exchangeId: exchange.id, exchange } : {}),
+  });
   const targetThreadId = colleagueExchange ? exchange?.targetHomeThreadId || threadId : threadId;
   const selectedAgents = colleagueExchange ? [route.targetAgentId] : Array.from(new Set([...(thread.selectedAgents || []), route.targetAgentId]));
   let result;
@@ -23693,10 +23749,10 @@ function ensureHermesRunConsumer({ threadId, turnId, runId, sessionId = '', agen
           const exchangeSummary = Boolean(stored?.metadata?.exchangeSummary);
           if (exchangeRunId && exchangeSummary) {
             if (!result.failed) await completeAgentExchangeSummary(exchangeRunId, result.output || outputState.text, threadId, runId);
-            else await failAgentExchangeFromRun(exchangeRunId, result.error || 'Agent exchange summary failed');
+            else await failAgentExchangeFromRun(exchangeRunId, result.error || 'Agent 通讯结果整理失败。');
           } else if (exchangeRunId) {
             if (!result.failed) await completeAgentExchangeFromRun({ exchangeId: exchangeRunId, targetThreadId: threadId, runId, content: result.output || outputState.text, notifyUser: Boolean(stored?.metadata?.notifyUser) });
-            else await failAgentExchangeFromRun(exchangeRunId, result.error || 'Agent exchange failed');
+            else await failAgentExchangeFromRun(exchangeRunId, result.error || '目标 Agent 没有返回有效回复。');
             if (exchangeSourceThreadId) await startNextHermesMentionRoute(exchangeSourceThreadId, turnId);
           } else if (!result.failed) await routeCompletedHermesRun(threadId, turnId, runId);
           else await startNextHermesMentionRoute(threadId, turnId);
@@ -25199,6 +25255,12 @@ export async function processCanonicalRuntimeEvent(runId, event, options = {}) {
         }
       }
     }
+    const exchangeId = String(run.metadata?.exchangeId || '').trim();
+    if (exchangeId) {
+      await failAgentExchangeFromRun(exchangeId, String(payload.error || (type === 'run.cancelled' ? '目标 Agent 通讯已取消。' : '目标 Agent 通讯失败。')));
+      const exchangeSourceThreadId = String(run.metadata?.exchangeSourceThreadId || '').trim();
+      if (exchangeSourceThreadId) await startNextHermesMentionRoute(exchangeSourceThreadId, run.turnId);
+    }
     const thread = run.metadata?.taskDispatch
       ? await updateState(async (state) => {
         const current = state.threads.find((item) => item.id === run.threadId);
@@ -25867,6 +25929,7 @@ async function startHermesRunRequest(req, res) {
   let runTurnId = '';
   const requestedPlanRunId = String(req.body?.planExecutionId || '').trim();
   const taskDispatch = Boolean(req.body?.taskDispatch && req.body?.taskId);
+  const exchangeSummaryRun = Boolean(req.body?.exchangeSummary && req.body?.exchangeId);
   try {
     const state = await readState();
     const thread = state.threads.find((item) => item.id === req.params.id);
@@ -26039,7 +26102,9 @@ async function startHermesRunRequest(req, res) {
         workRoot = rootResult.task;
       }
     }
-    const sessionId = hermesAgentSessionId(thread, primaryAgent.id);
+    const sessionId = exchangeSummaryRun
+      ? `exchange-summary-${thread.id}-${primaryAgent.id}-${turnId}`
+      : hermesAgentSessionId(thread, primaryAgent.id);
     const userMessage = { id: String(req.body?.clientMessageId || '').trim() || id('msg'), agentId: 'user', agentName: '你', role: 'Workspace Owner', content: message, attachments: attachmentMetadata.map(attachmentStore.publicAttachment) };
     const relayMessage = req.body?.sourceAgentId ? {
       id: id('msg'),
@@ -26058,13 +26123,13 @@ async function startHermesRunRequest(req, res) {
       }
     }
     runDiagnosticId = id('model_run');
-    thread.agentSessionIds = { ...(thread.agentSessionIds || {}), [primaryAgent.id]: sessionId };
+    if (!exchangeSummaryRun) thread.agentSessionIds = { ...(thread.agentSessionIds || {}), [primaryAgent.id]: sessionId };
     if (!taskDispatch) {
       thread.runStatus = 'running';
       thread.workflowState = [{ title: 'Hermes Agent 开始执行', status: 'running', source: 'run', detail: (message || attachmentMetadata.map((item) => item.name).join('、')).slice(0, 80), updatedAt: now() }];
       thread.workflow = thread.workflowState.map((step) => step.title);
       thread.selectedAgents = selectedAgentIds;
-      thread.externalSessionId = thread.externalSessionId || hermesAgentSessionId(thread, resolveThreadDefaultAgent(state, thread)?.id || primaryAgent.id);
+      if (!exchangeSummaryRun) thread.externalSessionId = thread.externalSessionId || hermesAgentSessionId(thread, resolveThreadDefaultAgent(state, thread)?.id || primaryAgent.id);
       thread.activeRunId = '';
       thread.activeSessionId = sessionId;
       thread.activeRunStartedAt = now();
@@ -26223,7 +26288,7 @@ async function startHermesRunRequest(req, res) {
             messages: relayMessage || planExecution || req.body?.suppressUserMessage
               ? preparedThread.messages
               : (preparedThread.messages || []).slice(0, -1),
-          }, primaryAgent, latestPrepared.contextPacket),
+          }, primaryAgent, latestPrepared.contextPacket, { isolated: exchangeSummaryRun }),
         },
       }),
       brokerRequest: {
@@ -26238,7 +26303,7 @@ async function startHermesRunRequest(req, res) {
         messages: relayMessage || planExecution || req.body?.suppressUserMessage
           ? preparedThread.messages
           : (preparedThread.messages || []).slice(0, -1),
-      }, primaryAgent, preparedHermesRun.contextPacket),
+      }, primaryAgent, preparedHermesRun.contextPacket, { isolated: exchangeSummaryRun }),
       profile: profileName,
       model: runModel.model || undefined,
       provider: runModel.provider || undefined,
@@ -26281,8 +26346,8 @@ async function startHermesRunRequest(req, res) {
         threadAfterStart.activeRuntimeId = 'hermes';
         threadAfterStart.runtimeId = 'hermes';
       }
-      threadAfterStart.agentSessionIds = { ...(threadAfterStart.agentSessionIds || {}), [primaryAgent.id]: started.session_id || sessionId };
-      threadAfterStart.runtimeSessionIds = { ...(threadAfterStart.runtimeSessionIds || {}), [`${primaryAgent.id}:hermes`]: hermesRuntimeSession.id };
+      if (!exchangeSummaryRun) threadAfterStart.agentSessionIds = { ...(threadAfterStart.agentSessionIds || {}), [primaryAgent.id]: started.session_id || sessionId };
+      if (!exchangeSummaryRun) threadAfterStart.runtimeSessionIds = { ...(threadAfterStart.runtimeSessionIds || {}), [`${primaryAgent.id}:hermes`]: hermesRuntimeSession.id };
       if (taskDispatch) {
         threadAfterStart.activeWorkRuns = {
           ...(threadAfterStart.activeWorkRuns || {}),

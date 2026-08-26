@@ -118,6 +118,19 @@ test('thinking presence stays in the reply slot until the first buffered body is
   assert.match(stylesSource, /\.run-reply-transition-slot > \.processing-presence\.is-exiting\s*\{[\s\S]*?position:\s*absolute;[\s\S]*?animation:\s*processing-presence-exit \.11s/);
 });
 
+test('streaming scroll yields to user history navigation and thread entry targets latest by default', () => {
+  assert.match(mainSource, /Any non-programmatic movement away from the bottom is a user choice/);
+  assert.match(mainSource, /threadPositionIntentRef\.current === 'latest'/);
+  assert.match(mainSource, /function latestThreadId\(summaries/);
+  assert.match(mainSource, /latestColleagueTarget\(\)/);
+  assert.match(mainSource, /const savedWorkbenchThreadId = String\(stateData\?\.ui\?\.workbenchLastThreadId \|\| ''\)/);
+  assert.match(mainSource, /const initialWorkbenchThreadId = workbenchConversations\.some\(\(thread\) => thread\.id === savedWorkbenchThreadId\)[\s\S]*?: latestThreadId\(workbenchConversations\)/);
+  assert.match(mainSource, /const savedId = String\(uiSettings\.workbenchLastThreadId \|\| ''\);[\s\S]*?const latest = conversations\.some\(\(thread\) => thread\.id === savedId\) \? savedId : latestThreadId\(conversations\)/);
+  assert.match(mainSource, /const uiPersistQueueRef = useRef<Promise<void>>\(Promise\.resolve\(\)\)/);
+  assert.match(mainSource, /const write = uiPersistQueueRef\.current\.then\(async \(\) => \{/);
+  assert.match(mainSource, /uiPersistQueueRef\.current = write\.catch\(\(\) => undefined\)/);
+});
+
 test('completed replies merge into history without blocking the next Agent start', () => {
   assert.match(mainSource, /adoptThreadSnapshot\(threadId, nextThread\);/);
   assert.match(mainSource, /ensureRunPresentation\(threadId, incomingHostRunId, identity\);/);

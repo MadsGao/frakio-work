@@ -5,6 +5,7 @@ import {
   canApplyRunSnapshot,
   canApplyRuntimeCursor,
   dedupeThreadMessages,
+  isActiveRunStatus,
   mergeThreadWithPendingMessages,
   normalizeApprovalPresentation,
   normalizeClarificationPresentation,
@@ -53,6 +54,12 @@ test('run UI rejects old revisions and duplicate runtime cursors', () => {
   assert.equal(canApplyRunSnapshot('run-1', 'run-1', 'running'), false);
   assert.equal(canApplyRunSnapshot('run-1', 'run-1', 'completed'), true);
   assert.equal(canApplyRunSnapshot('run-1', 'run-2', 'running'), true);
+});
+
+test('run UI treats startup and approval waits as active runs', () => {
+  assert.equal(isActiveRunStatus('starting'), true);
+  assert.equal(isActiveRunStatus('waiting_approval'), true);
+  assert.equal(isActiveRunStatus('completed'), false);
 });
 
 test('live and recovered SSE share one native event idempotency rule', () => {
@@ -108,4 +115,12 @@ test('identical replies from separate runs remain visible', () => {
     { id: 'run-2', agentId: 'max', content: '收到', externalRunId: 'run-2' },
   ]);
   assert.equal(messages.length, 2);
+});
+
+test('identical exchange markers from separate exchanges remain visible', () => {
+  const messages = dedupeThreadMessages([
+    { id: 'exchange-1:start', agentId: 'system', content: '正在联系 Max', exchangeId: 'exchange-1', messageKind: 'exchange_started' },
+    { id: 'exchange-2:start', agentId: 'system', content: '正在联系 Max', exchangeId: 'exchange-2', messageKind: 'exchange_started' },
+  ]);
+  assert.deepEqual(messages.map((message) => message.id), ['exchange-1:start', 'exchange-2:start']);
 });

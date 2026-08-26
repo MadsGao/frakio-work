@@ -1,3 +1,5 @@
+export const ACTIVE_RUN_STATUSES: Set<string>;
+export function isActiveRunStatus(status: unknown): boolean;
 export function normalizeApprovalPresentation(value: any): { approval: any | null; missingId: boolean };
 export function normalizeClarificationPresentation(value: any): { clarification: any | null; missingId: boolean };
 export function mergeThreadWithPendingMessages<T>(current: T, incoming: T, pendingMessageIds?: string[]): T;
