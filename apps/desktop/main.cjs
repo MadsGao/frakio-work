@@ -32,6 +32,7 @@ let mainWindow = null;
 let apiProcess = null;
 let apiPort = DEFAULT_PORT;
 let apiUrl = `http://127.0.0.1:${DEFAULT_PORT}`;
+let lastHealthDiagnostic = null;
 let rendererUrl = apiUrl;
 let quitting = false;
 let startupError = '';
@@ -54,7 +55,7 @@ const managedServicePath = path.join(userHome, 'runtime', 'service.json');
 const browserBroker = createBrowserBroker({ home: userHome, getWindow: () => mainWindow });
 registerBrowserBrokerIpc(ipcMain, browserBroker);
 const desktopSessionSecretPath = path.join(userHome, 'runtime', 'desktop-session-secret');
-const SERVICE_PROTOCOL = 1;
+const SERVICE_PROTOCOL = 2;
 const AUTH_ENDPOINT = 'https://auth.frakio.com';
 const AUTH_CLIENT_ID = '1a5s6n6oa6luffyguii9g';
 const AUTH_LEGACY_REDIRECT_URI = 'frakio-work://auth/callback';
@@ -596,15 +597,31 @@ function isPortFree(port) {
   });
 }
 
-async function findPort(preferred) {
-  for (let offset = 0; offset < 20; offset += 1) {
-    const candidate = preferred + offset;
-    if (await isPortFree(candidate)) return candidate;
-  }
-  throw new Error('No free local port found for Frakio Work.');
+function getEphemeralPort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : null;
+      server.close((error) => error ? reject(error) : port ? resolve(port) : reject(new Error('Unable to allocate local port.')));
+    });
+  });
 }
 
-function requestHealth(url) {
+async function findPort(preferred) {
+  try {
+    return await getEphemeralPort();
+  } catch {
+    for (let offset = 0; offset < 20; offset += 1) {
+      const candidate = preferred + offset;
+      if (await isPortFree(candidate)) return candidate;
+    }
+    throw new Error('No free local port found for Frakio Work.');
+  }
+}
+
+function requestHealth(url, expectedLaunchId = '') {
   return new Promise((resolve) => {
     const target = new URL('/api/health', `${url}/`);
     const client = target.protocol === 'https:' ? https : http;
@@ -614,7 +631,19 @@ function requestHealth(url) {
       res.on('end', () => {
         let body = {};
         try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch {}
-        resolve(res.statusCode >= 200 && res.statusCode < 500 && Number(body.apiProtocol || 0) >= 2);
+        lastHealthDiagnostic = {
+          status: res.statusCode,
+          phase: body.startupPhase || null,
+          error: body.startupError || null,
+          port: body.port || null,
+          pid: body.pid || null,
+          launchId: body.launchId || null,
+        };
+        const launchMatches = !expectedLaunchId || String(body.launchId || '') === expectedLaunchId;
+        resolve(res.statusCode >= 200 && res.statusCode < 500
+          && Number(body.apiProtocol || 0) >= 2
+          && body.httpReady !== false
+          && launchMatches);
       });
     });
     req.once('error', () => resolve(false));
@@ -714,7 +743,7 @@ async function waitForHealthOrExit(url, child) {
     if (child.exitCode !== null || child.signalCode) {
       return { healthy: false, exited: true, code: child.exitCode, signal: child.signalCode };
     }
-    if (await requestHealth(url)) return { healthy: true, exited: false, code: null, signal: null };
+    if (await requestHealth(url, desktopLaunchId)) return { healthy: true, exited: false, code: null, signal: null };
     await wait(HEALTH_INTERVAL_MS);
   }
   return { healthy: false, exited: false, code: null, signal: null };
@@ -782,6 +811,7 @@ async function startApi() {
 
   startingPromise = (async () => {
     startupError = '';
+    lastHealthDiagnostic = null;
     apiPort = await findPort(DEFAULT_PORT);
     apiUrl = `http://127.0.0.1:${apiPort}`;
 
@@ -840,7 +870,8 @@ async function startApi() {
         throw new Error(startupError);
       }
       startupError = 'Frakio Work 本地服务启动超时。';
-      writeDesktopLog(startupError);
+      writeDesktopLog(`${startupError} port=${apiPort} health=${JSON.stringify(lastHealthDiagnostic || {})}`);
+      await stopApi();
       throw new Error(startupError);
     }
     writeDesktopLog(`API ready at ${apiUrl}`);
@@ -956,6 +987,9 @@ function showErrorPage() {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
+  const diagnosticText = lastHealthDiagnostic
+    ? `启动阶段：${lastHealthDiagnostic.phase || '未知'}；端口：${lastHealthDiagnostic.port || apiPort}；PID：${lastHealthDiagnostic.pid || '未知'}`
+    : `目标端口：${apiPort}`;
   const developmentStartup = !app.isPackaged && Boolean(String(process.env.FRAKIO_WORK_DEV_SERVER_URL || '').trim());
   const errorTitle = developmentStartup ? 'Frakio Work 开发服务器没有启动' : 'Frakio Work 本地服务没有启动';
   const retryLabel = developmentStartup ? '重新检测' : '重试启动';
@@ -979,6 +1013,7 @@ function showErrorPage() {
   <main>
     <h1>${errorTitle}</h1>
     <p>${cleanError}</p>
+    <p>${diagnosticText}</p>
     <p>可以重试启动，或者打开日志目录查看 <code>desktop.log</code> 和 <code>api.log</code>。</p>
     <div class="actions">
       <button class="primary" onclick="window.frakioDesktop.restartService()">${retryLabel}</button>

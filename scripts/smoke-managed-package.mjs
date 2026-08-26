@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -31,7 +32,13 @@ await execFileAsync('tar', [process.platform === 'win32' ? '-xf' : '-xzf', archi
 const root = path.join(temporary, 'frakio-work');
 const runtimeRoot = path.join(root, 'runtime', 'hermes');
 const versions = (await import('node:fs/promises')).readdir(runtimeRoot, { withFileTypes: true });
-const version = (await versions).find((entry) => entry.isDirectory());
+const candidates = (await versions)
+  .filter((entry) => entry.isDirectory())
+  .sort((left, right) => right.name.localeCompare(left.name));
+const version = candidates.find((entry) => {
+  const candidate = path.join(runtimeRoot, entry.name, platformName(), 'node', process.platform === 'win32' ? 'node.exe' : 'bin/node');
+  return existsSync(candidate);
+});
 assert.ok(version);
 const node = path.join(runtimeRoot, version.name, platformName(), 'node', process.platform === 'win32' ? 'node.exe' : 'bin/node');
 const cli = path.join(root, 'bin', 'frakio-work-service.mjs');
@@ -55,6 +62,7 @@ try {
   assert.match(startOutput, /ready/);
   const health = await fetch(`http://127.0.0.1:${port}/api/health`).then((response) => response.json());
   assert.equal(health.deploymentMode, 'managed-web');
+  assert.equal(health.startupPhase, 'ready');
   const login = await fetch(`http://127.0.0.1:${port}/api/auth/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

@@ -46,7 +46,7 @@ function alive(pid) {
   }
 }
 
-async function waitForHealth(target, timeout = 45_000) {
+async function waitForHealth(target, timeout = 45_000, requireStartupReady = false) {
   const url = typeof target === 'string' && target.includes('://')
     ? target
     : `http://127.0.0.1:${target}`;
@@ -54,7 +54,8 @@ async function waitForHealth(target, timeout = 45_000) {
   while (Date.now() < deadline) {
     try {
       const response = await fetch(`${url}/api/health`, { signal: AbortSignal.timeout(1200) });
-      if (response.ok) return true;
+      const health = await response.json().catch(() => null);
+      if (response.ok && (!requireStartupReady || health?.startupPhase === 'ready')) return true;
     } catch {}
     await new Promise((resolve) => setTimeout(resolve, 400));
   }
@@ -92,7 +93,7 @@ async function start() {
   child.unref();
   const loopbackUrl = String(process.env.FRAKIO_WORK_TLS_LOOPBACK_URL || '').trim()
     || `${process.env.FRAKIO_WORK_TLS_CERT && process.env.FRAKIO_WORK_TLS_KEY ? 'https://localhost' : 'http://127.0.0.1'}:${port}`;
-  if (!await waitForHealth(loopbackUrl)) throw new Error(`Frakio Work did not become ready. See ${logPath}.`);
+  if (!await waitForHealth(loopbackUrl, 45_000, true)) throw new Error(`Frakio Work did not become ready. See ${logPath}.`);
   console.log(`Frakio Work is ready at ${loopbackUrl}.`);
   const log = await readFile(logPath, 'utf8').catch(() => '');
   const generated = [...log.matchAll(/administrator password: ([^\s]+)/g)].at(-1)?.[1];

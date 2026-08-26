@@ -122,6 +122,7 @@ import { BrowserClientError, createBrowserClient } from './browser/client.mjs';
 
 const app = express();
 const port = Number(process.env.PORT || 8787);
+const launchId = String(process.env.FRAKIO_WORK_LAUNCH_ID || '').trim();
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(__dirname, '../..');
@@ -702,6 +703,25 @@ const managedWebAuth = createManagedWebAuth({
 });
 app.use(cors(localSecurity.corsOptions));
 app.use(express.json({ limit: '10mb' }));
+// The desktop shell needs a minimal health response before the heavier
+// state/runtime recovery finishes. Keep this route before auth middleware so
+// startup diagnostics never depend on a restored user session.
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    service: 'frakio-work-api',
+    port,
+    deploymentMode: isManagedWebMode ? 'managed-web' : isDesktopMode ? 'desktop' : 'source',
+    apiProtocol: FRAKIO_SERVICE_PROTOCOL,
+    httpReady,
+    startupPhase,
+    startupError: startupError || null,
+    launchId: launchId || null,
+    pid: process.pid,
+    startedAt: startupStartedAt,
+    readyAt: httpReadyAt,
+  });
+});
 // Runtime Harnesses authenticate with their short-lived Realm token. They do
 // not have access to the renderer's HttpOnly desktop session cookie.
 app.post('/api/runtime-model-gateway/:token/v1/:operation', (req, res) => runtimeModelGateway.handle(req, res));
@@ -11400,16 +11420,6 @@ app.delete('/api/hermes-modules', async (req, res) => {
   } catch (error) {
     res.status(error.status || 500).json({ error: error.message || '模块删除失败。', ...(error.code ? { code: error.code } : {}), ...(error.details ? { details: error.details } : {}) });
   }
-});
-
-app.get('/api/health', (_req, res) => {
-  res.json({
-    ok: true,
-    service: 'frakio-work-api',
-    port,
-    deploymentMode: isManagedWebMode ? 'managed-web' : isDesktopMode ? 'desktop' : 'source',
-    apiProtocol: FRAKIO_SERVICE_PROTOCOL,
-  });
 });
 
 app.get('/api/hermes-local/status', async (_req, res) => {
@@ -26800,6 +26810,11 @@ if ((isDesktopMode || isManagedWebMode) && existsSync(webDistPath)) {
 }
 
 let appInitialized = false;
+let httpReady = false;
+let startupPhase = 'initializing';
+let startupError = '';
+const startupStartedAt = new Date().toISOString();
+let httpReadyAt = null;
 let httpServer = null;
 let releaseManagedServiceLock = null;
 
@@ -26963,30 +26978,10 @@ export async function createApp() {
 
 export async function startServer() {
   if (httpServer) return httpServer;
-  const readyApp = await createApp();
   const bindHost = isManagedWebMode ? String(process.env.FRAKIO_WORK_BIND_HOST || '0.0.0.0') : '127.0.0.1';
   const appVersion = await readFrakioPackageVersion();
   const scheme = tlsEnabled ? 'https' : 'http';
-  const onListening = () => {
-    console.log(`Frakio Work API listening on ${scheme}://${bindHost}:${port}`);
-    if (isManagedWebMode) {
-      const loopbackUrl = String(process.env.FRAKIO_WORK_TLS_LOOPBACK_URL || '').trim()
-        || `${scheme}://${tlsEnabled ? 'localhost' : '127.0.0.1'}:${port}`;
-      void writeServiceDescriptor(frakioWorkHome, {
-        deploymentMode: 'managed-web',
-        appVersion,
-        apiProtocol: FRAKIO_SERVICE_PROTOCOL,
-        pid: process.pid,
-        port,
-        bindHost,
-        loopbackUrl,
-        startedAt: new Date().toISOString(),
-      }).catch((error) => console.warn('Unable to write managed service descriptor:', error?.message || error));
-    }
-    const launchId = String(process.env.FRAKIO_WORK_LAUNCH_ID || '').trim();
-    if (launchId) {
-      captureTelemetry('app_opened', { startup_ms: Math.max(0, Date.now() - Number(process.env.FRAKIO_WORK_LAUNCH_STARTED_AT || Date.now())) }, { dedupeKey: `launch_${launchId}` });
-    }
+  const schedulePostStartupTasks = () => {
     if (process.env.FRAKIO_WORK_DISABLE_AUTOSTART !== '1') setTimeout(() => {
       ensureHermesRuntimeReady().then(async (result) => {
         if (result.status === 'failed') throw new Error(result.error || 'Hermes Runtime startup verification failed.');
@@ -27012,13 +27007,54 @@ export async function startServer() {
     }, 250);
     setTimeout(() => void refreshStaleProviderCatalogs().catch(() => {}), 400);
   };
+  const onListening = () => {
+    httpReady = true;
+    httpReadyAt = new Date().toISOString();
+    startupPhase = appInitialized ? 'ready' : 'http_ready';
+    console.log(`Frakio Work API listening on ${scheme}://${bindHost}:${port}`);
+    if (isManagedWebMode) {
+      const loopbackUrl = String(process.env.FRAKIO_WORK_TLS_LOOPBACK_URL || '').trim()
+        || `${scheme}://${tlsEnabled ? 'localhost' : '127.0.0.1'}:${port}`;
+      void writeServiceDescriptor(frakioWorkHome, {
+        deploymentMode: 'managed-web',
+        appVersion,
+        apiProtocol: FRAKIO_SERVICE_PROTOCOL,
+        pid: process.pid,
+        port,
+        bindHost,
+        loopbackUrl,
+        startedAt: new Date().toISOString(),
+      }).catch((error) => console.warn('Unable to write managed service descriptor:', error?.message || error));
+    }
+    if (launchId) {
+      captureTelemetry('app_opened', { startup_ms: Math.max(0, Date.now() - Number(process.env.FRAKIO_WORK_LAUNCH_STARTED_AT || Date.now())) }, { dedupeKey: `launch_${launchId}` });
+    }
+  };
+  const deferredInitialization = isDesktopMode || isManagedWebMode;
+  if (!deferredInitialization) {
+    await createApp();
+  }
+  const listenApp = app;
   if (tlsEnabled) {
     httpServer = createHttpsServer({
       cert: await readFile(tlsCertPath),
       key: await readFile(tlsKeyPath),
-    }, readyApp).listen(port, bindHost, onListening);
+    }, listenApp).listen(port, bindHost, onListening);
   } else {
-    httpServer = readyApp.listen(port, bindHost, onListening);
+    httpServer = listenApp.listen(port, bindHost, onListening);
+  }
+  if (deferredInitialization) {
+    void createApp().then(() => {
+      startupPhase = 'ready';
+      schedulePostStartupTasks();
+    }).catch((error) => {
+      startupPhase = 'failed';
+      startupError = String(error?.message || error);
+      console.error('Frakio Work background initialization failed:', startupError);
+    });
+  } else {
+    schedulePostStartupTasks();
+    startupPhase = 'ready';
   }
   return httpServer;
 }
